@@ -109,6 +109,15 @@ def metadata_fixture(zorite_manifest: Path | None = None) -> dict:
 
 
 class ReleaseMetadataTests(unittest.TestCase):
+    def setUp(self) -> None:
+        # Keep fixture provenance independent of the runner's own CI identity.
+        # Tests that exercise accepted CI metadata set their fixture values.
+        environment = mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "false"})
+        environment.start()
+        self.addCleanup(environment.stop)
+        for name in ("INKLING_SOURCE_REVISION", "INKLING_BUILD_ID"):
+            os.environ.pop(name, None)
+
     def make_repository(self, root: Path) -> None:
         (root / "src").mkdir()
         (root / "src/main.rs").write_text("fn main() {}\n", encoding="utf-8")
