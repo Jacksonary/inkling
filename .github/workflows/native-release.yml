@@ -1,0 +1,443 @@
+# Protected tag build and publication. Ordinary builds use native-build.yml.
+name: native-release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      mirror_only:
+        description: Repair the Gitee mirror for the selected, already published tag
+        type: boolean
+        required: true
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  INKLING_SOURCE_REVISION: ${{ github.sha }}
+  INKLING_BUILD_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+
+jobs:
+  validate:
+    if: github.repository == 'Jacksonary/inkling' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out the tag
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify the tag, source revision, and reviewed default branch
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          test "$GITHUB_REF_TYPE" = tag
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse --verify "${GITHUB_REF}^{commit}")" = "$GITHUB_SHA"
+          git merge-base --is-ancestor HEAD "refs/remotes/origin/$DEFAULT_BRANCH"
+          python3 scripts/prepare-release.py tag --tag "$GITHUB_REF_NAME"
+
+      - name: Test package, publication, and QA scripts
+        run: python3 -m unittest discover -s tests/qa -p 'test_*.py'
+
+  package:
+    needs: validate
+    if: github.event_name == 'push'
+    name: release-package-${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    environment: release-${{ matrix.platform }}
+    env:
+      CARGO_TERM_COLOR: always
+      INKLING_PYTHON: ${{ matrix.python }}
+      INKLING_RELEASE_UPDATES: '1'
+      INKLING_PACKAGE_MODE: public-release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: macos-arm64
+            platform: macos
+            runner: macos-15
+            python: python3
+            archive: target/macos/*.zip
+          - target: linux-x86_64
+            platform: linux
+            runner: ubuntu-22.04
+            python: python3
+            archive: target/linux/*.tar.gz
+          - target: windows-x64
+            platform: windows
+            runner: windows-2022
+            python: python
+            archive: target/windows/*.zip
+    steps:
+      - name: Check out exact release source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+
+      - name: Install the pinned Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal --component rustfmt --component clippy
+          rustup default 1.100.0
+
+      - name: Install Linux native prerequisites
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libfontconfig-dev libfreetype-dev \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev \
+            libgl1-mesa-dev libegl1-mesa-dev libvulkan1 mesa-vulkan-drivers \
+            libgl1-mesa-dri libegl-mesa0 fonts-dejavu-core fonts-noto-cjk \
+            poppler-utils xvfb xauth
+
+      - name: Check source formatting and release lints
+        if: runner.os == 'Linux'
+        run: |
+          cargo fmt --all --check
+          cargo clippy --locked --all-targets --all-features -- \
+            -D warnings -D clippy::correctness -D clippy::suspicious \
+            --force-warn clippy::style --force-warn clippy::complexity --force-warn clippy::perf
+
+      - name: Test release and build the binary to distribute
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$INKLING_SOURCE_REVISION"
+          cargo test --release --locked
+          cargo build --release --locked --bin inkling
+
+      - name: Exercise packaged export formats
+        if: runner.os == 'macOS'
+        run: python3 scripts/check-full-integration.py --exports-only --no-build
+
+      - name: Import Apple signing and notarization credentials
+        if: runner.os == 'macOS'
+        env:
+          APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_NOTARY_KEY_BASE64: ${{ secrets.APPLE_NOTARY_KEY_BASE64 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER: ${{ secrets.APPLE_NOTARY_ISSUER }}
+          INKLING_MACOS_SIGN_IDENTITY: ${{ vars.INKLING_MACOS_SIGN_IDENTITY }}
+          INKLING_MACOS_TEAM_ID: ${{ vars.INKLING_MACOS_TEAM_ID }}
+          INKLING_MACOS_BUILD_NUMBER: ${{ vars.INKLING_MACOS_BUILD_NUMBER }}
+        run: |
+          if [ -n "$INKLING_MACOS_BUILD_NUMBER" ]; then
+            python3 scripts/release_semver.py --build-number "$INKLING_MACOS_BUILD_NUMBER" build-number
+            printf 'INKLING_BUILD_NUMBER=%s\n' "$INKLING_MACOS_BUILD_NUMBER" >> "$GITHUB_ENV"
+          fi
+          if [ -z "$APPLE_CERTIFICATE_BASE64$APPLE_CERTIFICATE_PASSWORD$APPLE_NOTARY_KEY_BASE64$APPLE_NOTARY_KEY_ID$APPLE_NOTARY_ISSUER$INKLING_MACOS_SIGN_IDENTITY$INKLING_MACOS_TEAM_ID" ]; then
+            echo "Using ad-hoc macOS signing"
+            exit 0
+          fi
+          : "${APPLE_CERTIFICATE_BASE64:?Missing Apple signing certificate}"
+          : "${APPLE_CERTIFICATE_PASSWORD:?Missing Apple signing certificate password}"
+          : "${APPLE_NOTARY_KEY_BASE64:?Missing Apple notarization key}"
+          : "${APPLE_NOTARY_KEY_ID:?Missing Apple notarization key ID}"
+          : "${APPLE_NOTARY_ISSUER:?Missing Apple notarization issuer}"
+          umask 077
+          keychain="$RUNNER_TEMP/inkling-release.keychain-db"
+          keychain_password="$(openssl rand -hex 32)"
+          cert="$RUNNER_TEMP/inkling-developer-id.p12"
+          notary_key="$RUNNER_TEMP/inkling-notary.p8"
+          trap 'rm -f -- "$cert" "$notary_key"' EXIT
+          printf '%s' "$APPLE_CERTIFICATE_BASE64" | base64 -D > "$cert"
+          printf '%s' "$APPLE_NOTARY_KEY_BASE64" | base64 -D > "$notary_key"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 7200 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security list-keychains -d user -s "$keychain"
+          security import "$cert" -t cert -f pkcs12 -P "$APPLE_CERTIFICATE_PASSWORD" -k "$keychain" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain"
+          # A temporary keychain containing one imported Developer ID identity
+          # gives the default signer and team pin. Optional explicit pins must
+          # match that identity.
+          python3 - "$keychain" <<'PY'
+          import os, re, subprocess, sys
+          result = subprocess.check_output(
+              ["security", "find-identity", "-v", "-p", "codesigning", sys.argv[1]],
+              text=True,
+          )
+          identities = re.findall(
+              r'^\s*\d+\) ([0-9A-Fa-f]{40}) "(Developer ID Application: .* \(([A-Z0-9]{10})\))"$',
+              result, re.MULTILINE,
+          )
+          if len(identities) != 1:
+              sys.exit("Expected one valid Developer ID Application signing identity")
+          fingerprint, name, team = identities[0]
+          configured_identity = os.environ["INKLING_MACOS_SIGN_IDENTITY"]
+          if configured_identity and configured_identity not in (name, fingerprint.upper(), fingerprint.lower()):
+              sys.exit("Imported certificate differs from the configured Developer ID identity")
+          configured_team = os.environ["INKLING_MACOS_TEAM_ID"]
+          if configured_team and configured_team != team:
+              sys.exit("Imported certificate differs from the configured Team ID")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as output:
+              output.write(f"INKLING_MACOS_SIGN_IDENTITY={fingerprint}\n")
+              output.write(f"INKLING_MACOS_TEAM_ID={team}\n")
+          PY
+          xcrun notarytool store-credentials inkling-ci --key "$notary_key" \
+            --key-id "$APPLE_NOTARY_KEY_ID" --issuer "$APPLE_NOTARY_ISSUER" --keychain "$keychain"
+          {
+            printf 'INKLING_MACOS_NOTARY_PROFILE=inkling-ci\n'
+            printf 'INKLING_MACOS_NOTARY_KEYCHAIN=%s\n' "$keychain"
+          } >> "$GITHUB_ENV"
+
+      - name: Import Windows signing certificate
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE_BASE64: ${{ secrets.WINDOWS_CERTIFICATE_BASE64 }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+          INKLING_WINDOWS_EXPECTED_THUMBPRINT: ${{ vars.INKLING_WINDOWS_EXPECTED_THUMBPRINT }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not ($env:WINDOWS_CERTIFICATE_BASE64 -or $env:WINDOWS_CERTIFICATE_PASSWORD -or
+              $env:INKLING_WINDOWS_EXPECTED_THUMBPRINT)) {
+            Write-Host 'Using an unsigned Windows executable'
+            exit 0
+          }
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_CERTIFICATE_BASE64)) {
+            throw 'Missing Windows signing certificate'
+          }
+          if ([string]::IsNullOrEmpty($env:WINDOWS_CERTIFICATE_PASSWORD)) {
+            throw 'Missing Windows signing certificate password'
+          }
+          if ($env:INKLING_WINDOWS_EXPECTED_THUMBPRINT -and
+              $env:INKLING_WINDOWS_EXPECTED_THUMBPRINT -notmatch '^[0-9A-Fa-f]{40}$') {
+            throw 'Invalid pinned Windows certificate thumbprint'
+          }
+          $pfx = Join-Path $env:RUNNER_TEMP 'inkling-authenticode.pfx'
+          try {
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE_BASE64))
+            $password = ConvertTo-SecureString $env:WINDOWS_CERTIFICATE_PASSWORD -AsPlainText -Force
+            $certificates = @(Import-PfxCertificate -FilePath $pfx -Password $password -CertStoreLocation Cert:\CurrentUser\My |
+              Where-Object HasPrivateKey)
+            if ($certificates.Count -ne 1) { throw 'Expected one code signing certificate with a private key' }
+            "INKLING_WINDOWS_SIGN_THUMBPRINT=$($certificates[0].Thumbprint)" >> $env:GITHUB_ENV
+            if ($env:INKLING_WINDOWS_EXPECTED_THUMBPRINT -and
+                $certificates[0].Thumbprint -ine $env:INKLING_WINDOWS_EXPECTED_THUMBPRINT) {
+              throw 'Imported Windows certificate differs from the configured publisher'
+            }
+            "INKLING_WINDOWS_EXPECTED_THUMBPRINT=$($certificates[0].Thumbprint)" >> $env:GITHUB_ENV
+            $sdkBin = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+            $signTool = Get-ChildItem -LiteralPath $sdkBin -Directory |
+              Where-Object { $_.Name -match '^\d+\.\d+\.\d+\.\d+$' } |
+              Sort-Object { [version]$_.Name } -Descending |
+              ForEach-Object { Join-Path $_.FullName 'x64\signtool.exe' } |
+              Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
+              Select-Object -First 1
+            if (-not $signTool) { throw 'Windows SDK signtool.exe was not installed' }
+            "INKLING_WINDOWS_SIGNTOOL=$signTool" >> $env:GITHUB_ENV
+          } finally {
+            Remove-Item -LiteralPath $pfx -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Package macOS app
+        if: runner.os == 'macOS'
+        run: sh scripts/bundle-macos.sh --skip-build
+
+      - name: Package Linux archive
+        if: runner.os == 'Linux'
+        run: sh scripts/bundle-linux.sh --skip-build
+
+      - name: Package Windows archive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/bundle-windows.ps1 -SkipBuild
+
+      - name: Verify native archive, publisher signature, and unpacked CLI
+        shell: bash
+        run: |
+          extra=()
+          case "$RUNNER_OS" in
+            macOS)
+              if [ -n "${INKLING_MACOS_TEAM_ID:-}" ]; then
+                extra+=(--expected-macos-team-id "$INKLING_MACOS_TEAM_ID")
+              fi ;;
+            Windows)
+              if [ -n "${INKLING_WINDOWS_EXPECTED_THUMBPRINT:-}" ]; then
+                extra+=(--expected-windows-thumbprint "$INKLING_WINDOWS_EXPECTED_THUMBPRINT")
+              fi ;;
+          esac
+          ${{ matrix.python }} scripts/check-ci-package.py \
+            --platform ${{ matrix.platform }} --archive ${{ matrix.archive }} \
+            --source-revision "$INKLING_SOURCE_REVISION" --evidence-dir target/evidence --public-release "${extra[@]}"
+
+      - name: Remove Apple signing keychain
+        if: always() && runner.os == 'macOS'
+        run: |
+          keychain="$RUNNER_TEMP/inkling-release.keychain-db"
+          if [ -f "$keychain" ]; then
+            security delete-keychain "$keychain"
+          fi
+
+      - name: Remove imported Windows certificate
+        if: always() && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if ($env:INKLING_WINDOWS_SIGN_THUMBPRINT) {
+            $certificate = Join-Path 'Cert:\CurrentUser\My' $env:INKLING_WINDOWS_SIGN_THUMBPRINT
+            Remove-Item -LiteralPath $certificate -DeleteKey
+          }
+
+      - name: Verify the Linux window in Xvfb
+        if: runner.os == 'Linux'
+        run: |
+          icd=$(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print -quit)
+          test -n "$icd"
+          xvfb-run -a -s '-screen 0 1600x1000x24' \
+            env LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe VK_ICD_FILENAMES="$icd" \
+            python3 scripts/check-ci-package.py --platform linux --archive target/linux/*.tar.gz \
+              --public-release --smoke-only --smoke-timeout 240
+
+      - name: Upload this platform's archive and evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: inkling-release-${{ github.run_attempt }}-${{ matrix.target }}
+          path: |
+            ${{ matrix.archive }}
+            target/evidence/*.evidence.json
+          if-no-files-found: error
+          retention-days: 7
+
+  sign:
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: release-signing
+    steps:
+      - name: Check out the updater public key
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Download all three verified packages
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: target/release-inputs
+          pattern: inkling-release-${{ github.run_attempt }}-*
+
+      - name: Stage assets after validating checker evidence
+        run: |
+          python3 scripts/prepare-release.py stage --tag "$GITHUB_REF_NAME" \
+            --packages target/release-inputs --directory target/release-assets \
+            --revision "$INKLING_SOURCE_REVISION" --build-id "$INKLING_BUILD_ID"
+
+      - name: Install the updater signer and independent verifier
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends minisign
+          sh scripts/install-release-signer.sh "$RUNNER_TEMP/inkling-tauri-signer"
+          "$RUNNER_TEMP/inkling-tauri-signer" --version
+
+      - name: Sign the manifest with the shared updater key
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          : "${TAURI_SIGNING_PRIVATE_KEY:?Missing updater signing key}"
+          "$RUNNER_TEMP/inkling-tauri-signer" signer sign \
+            --app-version "${GITHUB_REF_NAME#v}" target/release-assets/inkling-update.json
+          python3 scripts/prepare-release.py verify --tag "$GITHUB_REF_NAME" --directory target/release-assets
+
+      - name: Upload the signed asset set for promotion
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: inkling-signed-assets-${{ github.run_attempt }}
+          path: target/release-assets/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: sign
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    environment: release
+    concurrency:
+      group: inkling-github-release-publish
+      cancel-in-progress: false
+    steps:
+      - name: Check out the updater public key
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Download this attempt's signed assets
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: inkling-signed-assets-${{ github.run_attempt }}
+          path: target/release-assets
+
+      - name: Install the signature verifier
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends minisign
+
+      - name: Verify, upload and promote a complete draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 scripts/prepare-release.py publish --tag "$GITHUB_REF_NAME" --directory target/release-assets
+
+  mirror-gitee:
+    needs: [validate, publish]
+    if: >-
+      always() && needs.validate.result == 'success' &&
+      (needs.publish.result == 'success' || (github.event_name == 'workflow_dispatch' && inputs.mirror_only))
+    name: Mirror the published GitHub release to Gitee
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: release-gitee
+    steps:
+      - name: Check for the optional Gitee token
+        id: mirror
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+        run: |
+          if [ -n "$GITEE_TOKEN" ]; then
+            echo 'enabled=true' >> "$GITHUB_OUTPUT"
+          else
+            echo "No Gitee token configured"
+          fi
+
+      - name: Check out the updater public key
+        if: steps.mirror.outputs.enabled == 'true'
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Download canonical public assets and install minisign
+        if: steps.mirror.outputs.enabled == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends minisign
+          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --pattern '*' --dir target/release-assets
+
+      - name: Verify and mirror selected exact release assets
+        if: steps.mirror.outputs.enabled == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+        run: |
+          python3 scripts/prepare-release.py mirror-gitee --tag "$GITHUB_REF_NAME" --directory target/release-assets

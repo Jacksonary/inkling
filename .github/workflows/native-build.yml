@@ -1,0 +1,304 @@
+# Build and verify 轻墨 on native GitHub runners.
+#
+# This workflow produces CI artifacts only. It does not create a release,
+# publish a package, upload to a registry, or use signing credentials. Each
+# runner tests and builds the locked release binary, asks the repository
+# packager to package that exact binary with --skip-build, verifies the archive
+# and its unpacked CLI, uploads the artifact, and only then optionally runs
+# diagnostic desktop smoke tests.
+
+name: native-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      desktop_smoke:
+        description: Also run the optional macOS or Windows desktop --smoke-test
+        required: false
+        type: boolean
+        default: false
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Every package records the same checkout and workflow attempt. The package
+  # verifier rejects a BUILD-INFO.txt that does not match this revision.
+  INKLING_SOURCE_REVISION: ${{ github.sha }}
+  INKLING_BUILD_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+
+jobs:
+  debug-offscreen:
+    name: debug-offscreen-macos
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      # Exercise the oldest supported release-script interpreter in a real
+      # subprocess instead of relying on whatever python3 is first on PATH.
+      INKLING_PYTHON39: /usr/bin/python3
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      # Reuse the registry warmed by the locked Cargo test in the offline QA run.
+      - name: Set the shared Cargo cache directory
+        run: |
+          printf 'CARGO_HOME=%s/cargo-home\nINKLING_QA_CARGO_HOME=%s/cargo-home\n' \
+            "$RUNNER_TEMP" "$RUNNER_TEMP" >> "$GITHUB_ENV"
+
+      - name: Install Rust 1.100.0
+        run: rustup toolchain install 1.100.0 --profile minimal
+
+      - name: Test package and QA scripts
+        run: python3 -m unittest discover -s tests/qa -p 'test_*.py'
+
+      # GPUI debug selectors are compiled out of the release test binary.
+      # Build debug tests on a separate runner so neither profile takes up
+      # space on the other's runner.
+      - name: Test debug assertions, editor caret and scrollbar, and offscreen layouts
+        run: cargo test --locked --bin inkling
+
+      # Build a disposable Debug child from the production StateStore, SIGKILL
+      # its exact PID three times, and restore exact draft bytes through the
+      # production startup path. No display, external service, or release build.
+      - name: Verify workspace crash recovery and restore
+        run: python3 tests/qa/workspace-harness/crash_recovery_verify.py --rounds 3
+
+      # This creates disposable crates from the production sources. It covers
+      # the 121-row and 50,000-row Native tables, task clicks, editor mode and
+      # selection paths, 10 MiB Source, 1 and 5 MiB Native Rich, and named p95
+      # evidence without building the product release binary or requiring a GUI.
+      # Product p95 targets are reported as GAP here; the Rust tests retain
+      # deliberately generous regression ceilings to avoid timing-noise flakes.
+      - name: Run non-GUI editor, large-table, and harness probes
+        run: python3 scripts/check-full-integration.py --quick --perf
+
+  package:
+    name: package-${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    env:
+      # Package scripts and the verifier use the same interpreter as the job.
+      # The supported floor is Python 3.9; macOS's /usr/bin/python3 is 3.9.
+      INKLING_PYTHON: ${{ matrix.python }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macos-arm64
+            os: macos-15
+            platform: macos
+            python: python3
+            archive: target/macos/*.zip
+          - name: linux-x86_64
+            os: ubuntu-22.04
+            platform: linux
+            python: python3
+            archive: target/linux/*.tar.gz
+          - name: windows-x64
+            os: windows-2022
+            platform: windows
+            python: python
+            archive: target/windows/*.zip
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Rust 1.100.0
+        shell: bash
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal --component rustfmt --component clippy
+          rustup default 1.100.0
+          rustc --version
+          cargo --version
+
+      # gpui-pre-linux 0.3.12 links xkbcommon/xkbcommon-x11 and fontconfig;
+      # freetype2 is found through pkg-config. Wayland, EGL, and Vulkan load
+      # dynamically at runtime. Poppler provides the independent PDF text and
+      # image extraction checks. Xvfb and Mesa software rendering provide the
+      # normal-runner window smoke test without a GPU.
+      - name: Install Linux native prerequisites
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            pkg-config \
+            libfontconfig-dev \
+            libfreetype-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libx11-xcb-dev \
+            libgl1-mesa-dev \
+            libegl1-mesa-dev \
+            libvulkan1 \
+            mesa-vulkan-drivers \
+            libgl1-mesa-dri \
+            libegl-mesa0 \
+            fonts-dejavu-core \
+            fonts-noto-cjk \
+            poppler-utils \
+            xvfb \
+            xauth
+
+      - name: Report native runner
+        shell: bash
+        run: |
+          rustc -vV
+          ${{ matrix.python }} --version
+
+      # One Linux job proves formatting and the scoped lint gate. Rust compiler
+      # warnings and Clippy's correctness/suspicious categories are blocking.
+      # `-D warnings` also promotes Clippy warnings, so `--force-warn` explicitly
+      # keeps the default style/complexity/perf groups non-failing. Suspicious
+      # findings remain blocking. Running this in all three release jobs would
+      # repeat the same large compile graph; platform-specific cfg paths remain
+      # covered by the three release test/build steps below.
+      - name: Check formatting and scoped Clippy gate
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          cargo fmt --all --check
+          cargo clippy --locked --all-targets --all-features -- \
+            -D warnings \
+            -D clippy::correctness \
+            -D clippy::suspicious \
+            --force-warn clippy::style \
+            --force-warn clippy::complexity \
+            --force-warn clippy::perf
+
+      # Test in the same optimized graph used by the package step. This also
+      # exercises the Windows SDK shader compiler path before packaging.
+      - name: Test locked dependency set
+        shell: bash
+        run: cargo test --release --locked
+
+      - name: Build the single release binary
+        shell: bash
+        run: cargo build --release --locked --bin inkling
+
+      # Reuse that exact optimized binary for the complete CLI HTML/PDF/Mermaid
+      # export suite. Exports-only mode implies --no-build, rejects a Debug or
+      # unstamped binary through its compiled profile marker, and leaves the
+      # fixture, editor/table harness, performance, parity, and GUI probes to
+      # the debug-offscreen job or their existing opt-in gates.
+      - name: Verify full CLI export suite
+        if: runner.os == 'macOS'
+        shell: bash
+        run: python3 scripts/check-full-integration.py --exports-only --no-build
+
+      - name: Package macOS arm64 app
+        if: runner.os == 'macOS'
+        shell: bash
+        run: sh scripts/bundle-macos.sh --skip-build
+
+      - name: Package Linux x86_64 archive
+        if: runner.os == 'Linux'
+        shell: bash
+        run: sh scripts/bundle-linux.sh --skip-build
+
+      # gpui-pre-windows release builds invoke the Windows SDK fxc.exe from
+      # build.rs. The windows-2022 image includes the SDK and MSVC toolchain.
+      - name: Package Windows x64 ZIP
+        if: runner.os == 'Windows'
+        shell: bash
+        run: pwsh -NoProfile -File scripts/bundle-windows.ps1 -SkipBuild
+
+      - name: Verify archive, native metadata, and headless CLI exports
+        shell: bash
+        run: |
+          ${{ matrix.python }} scripts/check-ci-package.py \
+            --platform ${{ matrix.platform }} \
+            --archive ${{ matrix.archive }} \
+            --source-revision "${INKLING_SOURCE_REVISION}" \
+            --evidence-dir target/evidence
+
+      # The normal Linux job uses Xvfb with Mesa's CPU Vulkan driver. The app
+      # still opens a real X11 window and runs its full GUI self-check.
+      - name: Linux Xvfb window smoke
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          icd=$(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print -quit)
+          if [ -z "$icd" ]; then
+            echo "Mesa lavapipe Vulkan ICD was not installed" >&2
+            exit 1
+          fi
+          xvfb-run -a -s "-screen 0 1600x1000x24" \
+            env LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe VK_ICD_FILENAMES="$icd" \
+            ${{ matrix.python }} scripts/check-ci-package.py \
+              --platform linux \
+              --archive ${{ matrix.archive }} \
+              --smoke-only \
+              --smoke-timeout 240
+
+      - name: Upload verified CI package
+        uses: actions/upload-artifact@v4
+        with:
+          name: inkling-${{ matrix.name }}
+          path: |
+            ${{ matrix.archive }}
+            ${{ matrix.archive }}.sha256
+            target/evidence/*
+          if-no-files-found: error
+          retention-days: 7
+
+      # Hosted macOS and Windows images do not guarantee an interactive desktop
+      # or GPU. These opt-in diagnostics run after the verified archive upload,
+      # so a smoke-test failure cannot suppress the artifact.
+      - name: Optional macOS desktop smoke
+        if: runner.os == 'macOS' && inputs.desktop_smoke == true
+        shell: bash
+        run: |
+          ${{ matrix.python }} scripts/check-ci-package.py \
+            --platform macos \
+            --archive ${{ matrix.archive }} \
+            --smoke-only \
+            --smoke-timeout 240 \
+            --source-revision "${INKLING_SOURCE_REVISION}" \
+            --evidence-dir target/desktop-evidence
+
+      - name: Optional Windows desktop smoke
+        if: runner.os == 'Windows' && inputs.desktop_smoke == true
+        shell: bash
+        run: |
+          ${{ matrix.python }} scripts/check-ci-package.py \
+            --platform windows \
+            --archive ${{ matrix.archive }} \
+            --smoke-only \
+            --smoke-timeout 240 \
+            --source-revision "${INKLING_SOURCE_REVISION}" \
+            --evidence-dir target/desktop-evidence
+
+      - name: Upload optional desktop smoke evidence
+        if: inputs.desktop_smoke == true && runner.os != 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: inkling-${{ matrix.name }}-desktop-evidence
+          path: target/desktop-evidence/*
+          if-no-files-found: error
+          retention-days: 7

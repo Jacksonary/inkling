@@ -1,0 +1,71 @@
+[package]
+name = "inkling-qa-editor"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Keep this probe outside the product package's implicit workspace.
+[workspace]
+
+# Expose read-only editor internals to the disposable QA probe.
+[features]
+default = ["harness-observability"]
+harness-observability = []
+
+
+[dependencies]
+gpui = { package = "gpui-pre", version = "=0.3.12", features = ["test-support"] }
+gpui-bidi = "=0.1.1"
+tempfile = "3"
+unicode-linebreak = { package = "merman-unicode-linebreak", version = "0.11" }
+unicode-segmentation = "1"
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
+url = "2.5"
+zorite-editor = { path = "vendor/zorite-editor" }
+pulldown-cmark = { version = "0.13", default-features = false }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff", "ico"] }
+pdf-writer = "0.15"
+subsetter = { version = "0.2.3", default-features = false }
+ttf-parser = "=0.25.1"
+resvg = { version = "0.46", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+base64 = "0.22"
+serde_json = "1"
+ratex-parser = { version = "0.1.16", default-features = false }
+ratex-layout = { version = "0.1.16", default-features = false }
+ratex-svg = { version = "0.1.16", default-features = false, features = ["embed-fonts"] }
+merman = { version = "0.11", default-features = false, features = [
+    "svg",
+    "layout-cytoscape",
+    "diagram-flowchart",
+    "diagram-sequence",
+    "diagram-class",
+    "diagram-state",
+    "diagram-er",
+    "diagram-gantt",
+    "diagram-pie",
+    "diagram-mindmap",
+    "diagram-git-graph",
+    "diagram-timeline",
+    "diagram-quadrant-chart",
+    "diagram-xychart",
+    "diagram-journey",
+    "diagram-sankey",
+    "diagram-block",
+    "diagram-packet",
+] }
+zorite-markdown = { version = "=0.10.1", default-features = false }
+
+# Mirror the product's macOS dependency graph: copied i18n and workspace
+# modules may use the same Foundation APIs as the production binary.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.5"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSBundle", "NSDictionary", "NSEnumerator", "NSLocale", "NSError", "NSProcessInfo", "NSUserDefaults", "NSFileManager", "NSNotification", "NSDistributedNotificationCenter", "NSOperation", "NSString", "NSURL", "block2"] }
+block2 = "0.6.2"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "=0.62.2", features = ["Win32_Foundation", "Win32_Globalization", "Win32_UI_Shell"] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+gpui_apple = { package = "gpui-pre-apple", version = "=0.3.12", features = ["font-kit", "runtime_shaders"] }
+

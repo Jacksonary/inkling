@@ -1,0 +1,24 @@
+{
+  "schema": "inkling-canonical-license-texts/v1",
+  "retrieved": "2026-12-04",
+  "licenses": [
+    {
+      "id": "MIT",
+      "file": "MIT.txt",
+      "source": "https://raw.githubusercontent.com/spdx/license-list-data/main/text/MIT.txt",
+      "sha256": "b85dcd3e453d05982552c52b5fc9e0bdd6d23c6f8e844b984a88af32570b0cc0"
+    },
+    {
+      "id": "Apache-2.0",
+      "file": "Apache-2.0.txt",
+      "source": "https://raw.githubusercontent.com/spdx/license-list-data/main/text/Apache-2.0.txt",
+      "sha256": "c54f36967a5d87b165f3e789436c583a868099625113fce1a0035fd0317a44aa"
+    },
+    {
+      "id": "Zlib",
+      "file": "Zlib.txt",
+      "source": "https://raw.githubusercontent.com/spdx/license-list-data/main/text/Zlib.txt",
+      "sha256": "e3ed248d8e59d593b209bdd3abb42d58e3a3829538c1e1983a00ba4bfd0693b6"
+    }
+  ]
+}

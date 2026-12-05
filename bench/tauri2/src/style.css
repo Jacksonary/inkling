@@ -1,0 +1,35 @@
+:root { color: #29332f; background: #faf9f6; font: 17px/1.5 system-ui, sans-serif; }
+* { box-sizing: border-box; }
+body { display: grid; height: 100vh; margin: 0; grid-template-rows: 48px minmax(0, 1fr) 32px; }
+header, footer { display: flex; padding: 0 16px; align-items: center; border-color: #e5e5de; }
+header { border-bottom: 1px solid #e5e5de; justify-content: space-between; color: #326b60; }
+footer { border-top: 1px solid #e5e5de; font-size: 12px; }
+#mode { font-size: 14px; }
+main { min-width: 0; min-height: 0; }
+body[data-mode="rich"] main { overflow: auto; }
+.muya-host { width: min(780px, calc(100% - 48px)); margin: 32px auto; }
+.muya-host [contenteditable] { outline: none; }
+.muya-host table { border-collapse: collapse; }
+.muya-host th, .muya-host td { padding: 4px 12px; border: 1px solid #d8dfd9; vertical-align: top; }
+.muya-host pre { white-space: pre-wrap; background: #f0f1ec; }
+.muya-host blockquote { border-left: 3px solid #b9cec4; margin-left: 0; padding-left: 12px; }
+.ink-heading { color: #215247; font-weight: 700; }
+.ink-h1 { font-size: 1.42em; }
+.ink-h2 { font-size: 1.25em; }
+.ink-strong { font-weight: 700; }
+.ink-emphasis { font-style: italic; }
+.ink-code { font-family: monospace; background: #edf1ec; }
+.ink-quote { color: #527168; }
+.ink-table-source { font-family: monospace; background: #eef3ef; }
+.grid-shell { height: 100%; max-width: 780px; margin: 0 auto; display: flex; flex-direction: column; }
+.grid-toolbar { display: flex; gap: 9px; align-items: center; padding: 4px 0; flex: none; }
+.grid-toolbar button { border: 0; background: #e3ede7; color: #215247; padding: 4px 8px; cursor: pointer; }
+.grid-toolbar span { min-width: 0; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.table-scroll, .table-raw { min-height: 0; flex: 1; }
+.table-scroll { overflow-y: auto; }
+.table-items { position: relative; }
+.table-row { position: absolute; display: flex; width: 100%; height: 32px; }
+.table-row:nth-child(even) { background: #f1f5ef; }
+.table-row[data-row="0"] { background: #dfece4; }
+.table-cell { flex: 1; min-width: 0; padding: 0 8px; border-right: 1px solid #d7e2d8; line-height: 32px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: text; }
+.table-cell input { display: block; width: 100%; height: 30px; font: inherit; }

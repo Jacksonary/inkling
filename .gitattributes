@@ -1,0 +1,2 @@
+# Keep the source-tree provenance hash stable across native checkout runners.
+* text=auto eol=lf

@@ -1,0 +1,429 @@
+#!/usr/bin/env python3
+"""Stage and verify the release assets, then promote a complete GitHub draft."""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+import release_gitee
+from release_semver import package_version, parse_release_version
+
+ROOT = Path(__file__).resolve().parents[1]
+REPO = "Jacksonary/inkling"
+MANIFEST = "inkling-update.json"
+SIGNATURE = MANIFEST + ".sig"
+CHECKSUMS = "SHA256SUMS.txt"
+MAX_ARCHIVE_SIZE = 512 * 1024 * 1024
+MAX_MANIFEST_SIZE = 32 * 1024
+MAX_SIGNATURE_SIZE = 8 * 1024
+PLATFORMS = {
+    "macos-arm64": ("macos", "zip"),
+    "linux-x86_64": ("linux", "tar.gz"),
+    "windows-x64": ("windows", "zip"),
+}
+HEX_DIGEST = re.compile(r"[0-9a-f]{64}")
+
+
+def require(condition: bool, message: str) -> None:
+    if not condition:
+        raise ValueError(message)
+
+
+def release_version(tag: str) -> str:
+    version = package_version(ROOT)
+    require(tag == f"v{version}", "release tag must match the Cargo.toml version exactly")
+    parse_release_version(version).windows_parts()
+    return version
+
+
+def archive_files(version: str) -> dict[str, str]:
+    return {
+        target: f"Inkling-{version}-{target}.{extension}"
+        for target, (_, extension) in PLATFORMS.items()
+    }
+
+
+def file_record(path: Path) -> dict[str, str | int]:
+    require(path.is_file() and not path.is_symlink(), f"missing release file: {path.name}")
+    digest = hashlib.sha256()
+    size = 0
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+            size += len(chunk)
+    require(size > 0, f"empty release file: {path.name}")
+    return {"file": path.name, "size": size, "sha256": digest.hexdigest()}
+
+
+def build_manifest(directory: Path, version: str) -> dict:
+    artifacts = {}
+    for target, name in archive_files(version).items():
+        path = directory / name
+        require(path.stat().st_size <= MAX_ARCHIVE_SIZE, f"update archive exceeds 512 MiB: {name}")
+        artifacts[target] = file_record(path)
+    return {
+        "schema": 1,
+        "product": "inkling",
+        "version": version,
+        "artifacts": artifacts,
+    }
+
+
+def json_bytes(data: dict) -> bytes:
+    return (json.dumps(data, sort_keys=True, indent=2) + "\n").encode("utf-8")
+
+
+def checksum_bytes(manifest: dict) -> bytes:
+    return "".join(
+        f"{archive['sha256']}  {archive['file']}\n"
+        for archive in manifest["artifacts"].values()
+    ).encode("ascii")
+
+
+def single_file(directory: Path, name: str) -> Path:
+    paths = list(directory.rglob(name))
+    require(len(paths) == 1, f"expected exactly one {name} in {directory.name}")
+    return paths[0]
+
+
+def verify_package_evidence(
+    directory: Path, archive: Path, target: str, version: str, revision: str, build_id: str
+) -> tuple[str, dict]:
+    evidence_path = single_file(directory, archive.name + ".evidence.json")
+    evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
+    platform, _ = PLATFORMS[target]
+    require(archive.stat().st_size <= MAX_ARCHIVE_SIZE, f"update archive exceeds 512 MiB: {archive.name}")
+    record = file_record(archive)
+    require(
+        evidence["schema"] == 1
+        and evidence["project"] == "Inkling"
+        and evidence["package_version"] == version
+        and evidence["package_mode"] == "public-release"
+        and evidence["platform"] == platform
+        and evidence["evidence_scope"] == "ci"
+        and evidence["acceptance"] is True
+        and evidence["build"]["id"] == build_id
+        and evidence["source"]["revision"] == revision
+        and evidence["source"]["source_state"] == "exact"
+        and evidence["source"]["expected_revision"] == revision
+        and evidence["source"]["source_set"] == "git-tracked"
+        and evidence["source"]["revision_verifiable"] is True
+        and evidence["source"]["dirty_tracked_files"] is False
+        and evidence["archive"]["name"] == record["file"]
+        and evidence["archive"]["size"] == record["size"]
+        and evidence["archive"]["sha256"] == record["sha256"]
+        and evidence["binding"]["archive_sha256"] == record["sha256"]
+        and evidence["checks"]["native_metadata"] == "pass"
+        and evidence["checks"]["headless_exports"] == "native_process",
+        f"native evidence does not match the candidate: {target}",
+    )
+    require(evidence["checks"]["updates_enabled"] is True, f"updates not enabled: {target}")
+    tree = evidence["source"]["source_tree_sha256"]
+    require(
+        HEX_DIGEST.fullmatch(tree) is not None
+        and evidence["binding"]["source_tree_sha256"] == tree,
+        f"missing source tree binding: {target}",
+    )
+    signing = evidence["signing"]
+    identity = signing["publisher_identity"]
+    require(identity == signing["expected_publisher_identity"], f"publisher pin differs: {target}")
+    if platform == "macos":
+        require(
+            (signing["code_signing"] == "ad-hoc" and signing["notarized"] == "no" and identity is None)
+            or (
+                signing["code_signing"] == "developer-id"
+                and signing["notarized"] == "yes"
+                and isinstance(identity, str)
+                and re.fullmatch(r"[A-Z0-9]{10}", identity) is not None
+            ),
+            "macOS release needs coherent ad-hoc or verified notarized Developer ID evidence",
+        )
+    if platform == "windows":
+        require(
+            signing["notarized"] == "not-applicable"
+            and (
+                (signing["code_signing"] == "none" and identity is None)
+                or (
+                    signing["code_signing"] == "authenticode"
+                    and isinstance(identity, str)
+                    and re.fullmatch(r"[A-F0-9]{40}", identity) is not None
+                )
+            ),
+            "Windows release needs coherent unsigned or verified Authenticode evidence",
+        )
+    if platform == "linux":
+        require(
+            identity is None and signing["code_signing"] == "none" and signing["notarized"] == "not-applicable",
+            "unexpected Linux signing",
+        )
+    return tree, record
+
+
+def stage(
+    packages: Path, output: Path, version: str, revision: str, build_id: str
+) -> None:
+    require(
+        re.fullmatch(r"[0-9a-f]{40}", revision) is not None,
+        "release requires the checked-out Git commit SHA",
+    )
+    build = re.fullmatch(r"[0-9]+-([1-9][0-9]*)", build_id)
+    require(build is not None, "release requires the GitHub run id and attempt")
+    attempt = build[1]
+    archives = {}
+    records = {}
+    trees = set()
+    for target, name in archive_files(version).items():
+        directory = packages / f"inkling-release-{attempt}-{target}"
+        archive = single_file(directory, name)
+        tree, records[target] = verify_package_evidence(
+            directory, archive, target, version, revision, build_id
+        )
+        trees.add(tree)
+        archives[target] = archive
+    require(len(trees) == 1, "release packages were made from different source trees")
+    # Keep incomplete staging out of the directory uploaded to the next job.
+    output.parent.mkdir(parents=True, exist_ok=True)
+    require(not output.exists(), f"release stage already exists: {output}")
+    with tempfile.TemporaryDirectory(dir=output.parent, prefix=".inkling-release-") as work:
+        staging = Path(work) / "assets"
+        staging.mkdir()
+        for archive in archives.values():
+            shutil.copyfile(archive, staging / archive.name)
+        manifest = build_manifest(staging, version)
+        require(manifest["artifacts"] == records, "a release archive changed during staging")
+        (staging / MANIFEST).write_bytes(json_bytes(manifest))
+        (staging / CHECKSUMS).write_bytes(checksum_bytes(manifest))
+        staging.rename(output)
+
+
+def verify(directory: Path, version: str) -> dict[str, dict]:
+    manifest = build_manifest(directory, version)
+    manifest_path = directory / MANIFEST
+    signature_path = directory / SIGNATURE
+    require(manifest_path.stat().st_size <= MAX_MANIFEST_SIZE, "release manifest is too large")
+    require(signature_path.stat().st_size <= MAX_SIGNATURE_SIZE, "release signature is too large")
+    require(
+        manifest_path.read_bytes() == json_bytes(manifest), "release manifest changed"
+    )
+    require(
+        (directory / CHECKSUMS).read_bytes() == checksum_bytes(manifest), "release checksums changed"
+    )
+    # Tauri wraps the ordinary minisign public key and signature in base64.
+    # minisign validates the actual payload and global signature on the comment.
+    public_key = (ROOT / "assets/update-public-key.txt").read_bytes()
+    signature = signature_path.read_bytes()
+    decoded_signature = base64.b64decode(signature.strip(), validate=True)
+    lines = decoded_signature.splitlines()
+    require(
+        len(lines) == 4 and base64.b64decode(lines[1], validate=True).startswith(b"ED"),
+        "updater requires a modern prehashed minisign signature",
+    )
+    with tempfile.TemporaryDirectory(prefix="inkling-release-verify-") as work:
+        public_path = Path(work) / "key.pub"
+        signature_path = Path(work) / "manifest.minisig"
+        public_path.write_bytes(base64.b64decode(public_key.strip(), validate=True))
+        signature_path.write_bytes(decoded_signature)
+        subprocess.run(
+            [
+                "minisign", "-V", "-q", "-p", str(public_path), "-x", str(signature_path),
+                "-m", str(directory / MANIFEST),
+            ],
+            check=True,
+        )
+    names = [*archive_files(version).values(), MANIFEST, SIGNATURE, CHECKSUMS]
+    require(set(p.name for p in directory.iterdir()) == set(names), "unexpected files in release")
+    return {name: file_record(directory / name) for name in names}
+
+
+def gh_api(endpoint: str, *args: str) -> object:
+    result = subprocess.run(
+        ["gh", "api", endpoint, *args], check=True, stdout=subprocess.PIPE, text=True
+    )
+    return json.loads(result.stdout)
+
+
+def published_stable_versions(releases: list[dict]) -> list[tuple[int, ...]]:
+    versions = []
+    for release in releases:
+        if release["draft"] or release["prerelease"]:
+            continue
+        tag = release["tag_name"]
+        if not tag.startswith("v"):
+            continue
+        try:
+            version = parse_release_version(tag[1:])
+        except ValueError:
+            continue
+        if version.prerelease is None:
+            versions.append(tuple(map(int, version.core.split("."))))
+    return versions
+
+
+def verify_uploaded_assets(remote_assets: list[dict], files: dict[str, dict]) -> None:
+    require(
+        len(remote_assets) == len(files) and {asset["name"] for asset in remote_assets} == set(files),
+        "draft asset names are incomplete or unexpected",
+    )
+    for asset in remote_assets:
+        local = files[asset["name"]]
+        require(
+            asset["state"] == "uploaded"
+            and asset["size"] == local["size"]
+            and asset["digest"] == "sha256:" + local["sha256"],
+            f"draft asset failed remote SHA-256 verification: {asset['name']}",
+        )
+
+
+def verify_remote_tag(tag: str, expected_commit: str) -> None:
+    require(
+        re.fullmatch(r"[0-9a-f]{40}", expected_commit) is not None,
+        "release needs the exact Git checkout SHA",
+    )
+    target = gh_api(f"repos/{REPO}/git/ref/tags/{tag}")["object"]
+    for _ in range(8):
+        if target["type"] == "commit":
+            require(target["sha"] == expected_commit, "release tag moved since packaging")
+            return
+        require(target["type"] == "tag", "release tag must resolve to a commit")
+        object_id = target["sha"]
+        require(re.fullmatch(r"[0-9a-f]{40}", object_id) is not None, "invalid signed tag object")
+        target = gh_api(f"repos/{REPO}/git/tags/{object_id}")["object"]
+    raise ValueError("release tag has too many annotations")
+
+
+def publish(directory: Path, tag: str, version: str) -> None:
+    require(
+        os.environ.get("GITHUB_ACTIONS") == "true"
+        and os.environ.get("GITHUB_REPOSITORY") == REPO
+        and os.environ.get("GITHUB_REF") == f"refs/tags/{tag}"
+        and os.environ.get("GITHUB_EVENT_NAME") == "push",
+        "publication requires the authorized native-release workflow",
+    )
+    revision = os.environ.get("GITHUB_SHA", "")
+    files = verify(directory, version)
+    verify_remote_tag(tag, revision)
+    endpoint = f"repos/{REPO}/releases"
+    pages = gh_api(endpoint + "?per_page=100", "--paginate", "--slurp")
+    releases = [release for page in pages for release in page]
+    require(
+        all(release["tag_name"] != tag for release in releases), f"release {tag} already exists"
+    )
+    parsed = parse_release_version(version)
+    prerelease = parsed.prerelease is not None
+    existing = published_stable_versions(releases)
+    latest = not prerelease and (
+        not existing or tuple(map(int, parsed.core.split("."))) > max(existing)
+    )
+
+    # Create as a draft. The immutable public release is created only after
+    # every asset has been uploaded and checked against its local SHA-256.
+    subprocess.run(
+        [
+            "gh", "release", "create", tag, "--repo", REPO, "--verify-tag", "--draft",
+            "--title", f"Inkling {tag}", "--generate-notes", "--latest=false",
+            *(["--prerelease"] if prerelease else []),
+            *(str(directory / name) for name in files),
+        ],
+        check=True,
+    )
+    pages = gh_api(endpoint + "?per_page=100", "--paginate", "--slurp")
+    drafts = [release for page in pages for release in page if release["tag_name"] == tag]
+    require(
+        len(drafts) == 1 and drafts[0]["draft"] is True and drafts[0]["prerelease"] is prerelease,
+        "could not identify the new draft with the expected channel",
+    )
+    draft_endpoint = f"{endpoint}/{int(drafts[0]['id'])}"
+    assets = gh_api(draft_endpoint + "/assets?per_page=100")
+    verify_uploaded_assets(assets, files)
+    verify_remote_tag(tag, revision)
+    released = gh_api(
+        draft_endpoint, "--method", "PATCH", "-F", "draft=false",
+        "-f", f"make_latest={'true' if latest else 'false'}",
+    )
+    require(
+        released["tag_name"] == tag
+        and released["draft"] is False
+        and released["prerelease"] is prerelease,
+        "GitHub did not promote the release on the expected channel",
+    )
+    if latest:
+        selected = gh_api(f"{endpoint}/latest")
+        require(selected["tag_name"] == tag, "GitHub did not select this stable release as Latest")
+    print(f"Published {tag} on GitHub")
+
+
+def mirror_gitee(directory: Path, tag: str, version: str) -> None:
+    require(
+        os.environ.get("GITHUB_ACTIONS") == "true"
+        and os.environ.get("GITHUB_REPOSITORY") == REPO
+        and os.environ.get("GITHUB_REF") == f"refs/tags/{tag}"
+        and os.environ.get("GITHUB_EVENT_NAME") in ("push", "workflow_dispatch"),
+        "mirroring requires the authorized Gitee release environment",
+    )
+    token = os.environ.get("GITEE_TOKEN", "")
+    if not token:
+        print("No Gitee token configured")
+        return
+    revision = os.environ.get("GITHUB_SHA", "")
+    files = verify(directory, version)
+    verify_remote_tag(tag, revision)
+    endpoint = f"repos/{REPO}/releases"
+    upstream = gh_api(f"{endpoint}/tags/{tag}")
+    prerelease = parse_release_version(version).prerelease is not None
+    require(
+        upstream["draft"] is False
+        and upstream["tag_name"] == tag
+        and upstream["prerelease"] is prerelease,
+        "Gitee mirror needs a published GitHub release on the same channel",
+    )
+    verify_uploaded_assets(upstream["assets"], files)
+    release_gitee.mirror(
+        directory, tag, revision, prerelease, token, files,
+        list(archive_files(version).values()), MANIFEST, SIGNATURE, CHECKSUMS,
+    )
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    subcommands = parser.add_subparsers(dest="command", required=True)
+    for command in ("tag", "stage", "verify", "publish", "mirror-gitee"):
+        subcommand = subcommands.add_parser(command)
+        subcommand.add_argument("--tag", required=True)
+        if command != "tag":
+            subcommand.add_argument("--directory", type=Path, required=True)
+        if command == "stage":
+            subcommand.add_argument("--packages", type=Path, required=True)
+            subcommand.add_argument("--revision", required=True)
+            subcommand.add_argument("--build-id", required=True)
+    args = parser.parse_args()
+    try:
+        version = release_version(args.tag)
+        if args.command == "tag":
+            print(version)
+        elif args.command == "stage":
+            stage(args.packages, args.directory, version, args.revision, args.build_id)
+        elif args.command == "verify":
+            verify(args.directory, version)
+            print(f"Verified the signed manifest and all assets for {args.tag}")
+        elif args.command == "publish":
+            publish(args.directory.resolve(), args.tag, version)
+        else:
+            mirror_gitee(args.directory.resolve(), args.tag, version)
+    except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
+        print(f"Release failed: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

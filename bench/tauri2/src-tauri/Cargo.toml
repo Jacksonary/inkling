@@ -1,0 +1,16 @@
+[package]
+name = "inkling-tauri-benchmark"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[build-dependencies]
+tauri-build = "=2.7.4"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "=2.12.5", features = ["custom-protocol"] }
+
+[profile.release]
+strip = "symbols"

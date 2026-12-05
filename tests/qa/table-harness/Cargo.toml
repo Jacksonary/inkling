@@ -1,0 +1,19 @@
+[package]
+name = "inkling-qa-tables"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# The probe is copied to a disposable directory and only needs the pure table
+# model. Absolute/relative source paths are supplied by the generated test root.
+[workspace]
+
+# Mirror the product's macOS dependency graph: copied i18n and workspace
+# modules may use the same Foundation APIs as the production binary.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.5"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSBundle", "NSDictionary", "NSEnumerator", "NSLocale", "NSError", "NSProcessInfo", "NSUserDefaults", "NSFileManager", "NSNotification", "NSDistributedNotificationCenter", "NSOperation", "NSString", "NSURL", "block2"] }
+block2 = "0.6.2"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "=0.62.2", features = ["Win32_Globalization"] }

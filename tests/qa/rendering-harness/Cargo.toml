@@ -1,0 +1,8 @@
+[package]
+name = "inkling-qa-rendering"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Source-level rendering probes stay outside the product workspace.
+[workspace]

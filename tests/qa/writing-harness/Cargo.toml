@@ -1,0 +1,18 @@
+[package]
+name = "inkling-qa-writing"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# The runner compiles the production preference module through src/lib.rs and
+# exercises real temporary state directories without starting the desktop app.
+[workspace]
+
+[dependencies]
+# The harness library includes the production module in every build, so the
+# atomic-write dependency must be available outside the test target too.
+tempfile = "3"
+
+# The included production module needs its dev-dependency during unit tests.
+[lib]
+doctest = false

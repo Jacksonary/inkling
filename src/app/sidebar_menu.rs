@@ -1,0 +1,1285 @@
+//! Context actions for workspace entries and document tabs.
+use super::{
+    Inkling, SearchEvent, SearchInput, header, sidebar::SidebarRowKind, ui_accent, ui_border,
+    ui_ink, ui_muted, ui_panel, ui_panel_hover,
+};
+use crate::{editor::Mode, workspace};
+use gpui::{
+    AnyElement, ClipboardItem, Context, Entity, FocusHandle, IntoElement, KeyDownEvent,
+    MouseButton, Pixels, Point, Role, SharedString, Window, deferred, div, prelude::*, px,
+    relative, rgb,
+};
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
+
+#[derive(Clone)]
+pub(super) enum SidebarTarget {
+    Tree(PathBuf, SidebarRowKind),
+    Opened(u64),
+}
+
+pub(super) struct SidebarMenu {
+    target: SidebarTarget,
+    position: Point<Pixels>,
+    previous_focus: Option<FocusHandle>,
+    pub(super) focus_handles: Vec<Option<FocusHandle>>,
+}
+
+#[derive(Clone)]
+enum NameOperation {
+    Create { parent: PathBuf, directory: bool },
+    Rename(PathBuf, bool),
+}
+
+impl NameOperation {
+    fn title(&self) -> &'static str {
+        match self {
+            Self::Create {
+                directory: true, ..
+            } => tr!("新建文件夹", "New Folder"),
+            Self::Create { .. } => tr!("新建文件", "New File"),
+            Self::Rename(..) => tr!("重命名", "Rename"),
+        }
+    }
+}
+
+pub(super) struct SidebarNamePrompt {
+    root: PathBuf,
+    operation: NameOperation,
+    input: Entity<SearchInput>,
+    error: Option<String>,
+    _input_subscription: gpui::Subscription,
+}
+
+pub(super) struct RecyclePrompt {
+    root: PathBuf,
+    path: PathBuf,
+    previous_focus: Option<FocusHandle>,
+    cancel_focus: FocusHandle,
+    confirm_focus: FocusHandle,
+    recycling: bool,
+}
+
+#[derive(Clone)]
+pub(super) struct TreeClipboard {
+    root: PathBuf,
+    path: PathBuf,
+    cut: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Action {
+    NewFile,
+    NewFolder,
+    Copy,
+    Cut,
+    Paste,
+    Rename,
+    Trash,
+    CopyPath,
+    RevealSystem,
+    RemoveRoot,
+    CloseOthers,
+    RevealTree,
+}
+
+impl Action {
+    fn label(self) -> &'static str {
+        match self {
+            Self::NewFile => tr!("新建文件…", "New File…"),
+            Self::NewFolder => tr!("新建文件夹…", "New Folder…"),
+            Self::Copy => tr!("复制", "Copy"),
+            Self::Cut => tr!("剪切", "Cut"),
+            Self::Paste => tr!("粘贴", "Paste"),
+            Self::Rename => tr!("重命名…", "Rename…"),
+            Self::Trash => workspace::recycle_action_label(),
+            Self::CopyPath => tr!("复制路径", "Copy Path"),
+            Self::RevealSystem => {
+                if cfg!(target_os = "macos") {
+                    tr!("在访达中显示", "Reveal in Finder")
+                } else if cfg!(target_os = "windows") {
+                    tr!("在文件资源管理器中显示", "Show in File Explorer")
+                } else {
+                    tr!("在文件管理器中显示", "Show in File Manager")
+                }
+            }
+            Self::RemoveRoot => tr!("从侧边栏移除文件夹", "Remove Folder from Sidebar"),
+            Self::CloseOthers => tr!("关闭其他标签页", "Close Other Tabs"),
+            Self::RevealTree => tr!("在侧边栏中显示", "Reveal in Sidebar"),
+        }
+    }
+}
+
+type MenuRow = Option<(Action, bool)>;
+const MENU_WIDTH: f32 = 260.;
+const ROW_HEIGHT: f32 = 27.;
+const RULE_HEIGHT: f32 = 9.;
+
+fn leaf_name(
+    parent: &Path,
+    name: &str,
+    extension: Option<&std::ffi::OsStr>,
+) -> io::Result<PathBuf> {
+    let name = name.trim();
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains(['/', '\\'])
+        || name.chars().any(char::is_control)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            tr!(
+                "请输入有效的文件或文件夹名称。",
+                "Enter a valid file or folder name."
+            ),
+        ));
+    }
+    let mut path = parent.join(name);
+    if path.extension().is_none()
+        && let Some(extension) = extension
+    {
+        path.set_extension(extension);
+    }
+    Ok(path)
+}
+
+impl Inkling {
+    pub(super) fn open_sidebar_menu(
+        &mut self,
+        target: SidebarTarget,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.prompting || self.sidebar_name_prompt.is_some() {
+            return;
+        }
+        if let SidebarTarget::Tree(path, _) = &target {
+            self.sidebar.select(Some(path.clone()));
+        }
+        let focus_handles = self
+            .menu_rows(&target)
+            .into_iter()
+            .map(|row| match row {
+                Some(_) => Some(cx.focus_handle().tab_stop(true)),
+                _ => None,
+            })
+            .collect();
+        let previous_focus = self
+            .sidebar_menu
+            .take()
+            .and_then(|menu| menu.previous_focus)
+            .or_else(|| window.focused(cx));
+        self.outline_popover.after_outside_click();
+        self.sidebar_menu = Some(SidebarMenu {
+            target,
+            position,
+            previous_focus,
+            focus_handles,
+        });
+        window.focus(&self.sidebar_menu_focus, cx);
+        cx.notify();
+    }
+
+    fn dismiss_sidebar_menu(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<SidebarTarget> {
+        let menu = self.sidebar_menu.take()?;
+        if let Some(focus) = menu.previous_focus {
+            window.focus(&focus, cx);
+        }
+        cx.notify();
+        Some(menu.target)
+    }
+
+    fn move_sidebar_menu_focus(
+        &mut self,
+        backwards: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(menu) = self.sidebar_menu.as_ref() else {
+            return;
+        };
+        let rows = self.menu_rows(&menu.target);
+        let handles = &menu.focus_handles;
+        let enabled = rows
+            .iter()
+            .enumerate()
+            .filter_map(|(index, row)| row.as_ref().filter(|(_, enabled)| *enabled).map(|_| index))
+            .collect::<Vec<_>>();
+        if enabled.is_empty() {
+            return;
+        }
+        let current = enabled.iter().position(|index| {
+            handles
+                .get(*index)
+                .and_then(Option::as_ref)
+                .is_some_and(|handle| handle.is_focused(window))
+        });
+        let next = match (backwards, current) {
+            (false, Some(current)) => (current + 1) % enabled.len(),
+            (true, Some(0)) => enabled.len() - 1,
+            (true, Some(current)) => current - 1,
+            (false, None) => 0,
+            (true, None) => enabled.len() - 1,
+        };
+        if let Some(handle) = handles.get(enabled[next]).and_then(Option::as_ref) {
+            window.focus(handle, cx);
+        }
+    }
+
+    fn activate_focused_sidebar_menu_item(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(menu) = self.sidebar_menu.as_ref() else {
+            return;
+        };
+        let target = menu.target.clone();
+        let rows = self.menu_rows(&target);
+        let index = menu
+            .focus_handles
+            .iter()
+            .position(|handle| {
+                handle
+                    .as_ref()
+                    .is_some_and(|handle| handle.is_focused(window))
+            })
+            .or_else(|| {
+                rows.iter()
+                    .position(|row| row.as_ref().is_some_and(|(_, enabled)| *enabled))
+            });
+        let Some(action) = index
+            .and_then(|index| rows.get(index))
+            .and_then(Option::as_ref)
+            .filter(|(_, enabled)| *enabled)
+            .map(|(action, _)| *action)
+        else {
+            return;
+        };
+        if let Some(target) = self.dismiss_sidebar_menu(window, cx) {
+            self.run_sidebar_action(target, action, window, cx);
+        }
+    }
+
+    fn menu_rows(&self, target: &SidebarTarget) -> Vec<MenuRow> {
+        use Action::*;
+        let item = |action| Some((action, true));
+        let enabled = |action, flag| Some((action, flag));
+        let can_paste = self
+            .sidebar_clipboard
+            .as_ref()
+            .is_some_and(|cb| self.folder.as_deref() == Some(&cb.root));
+        match target {
+            SidebarTarget::Tree(_, SidebarRowKind::Root) => vec![
+                item(NewFile),
+                item(NewFolder),
+                enabled(Paste, can_paste),
+                None,
+                item(CopyPath),
+                item(RevealSystem),
+                None,
+                item(RemoveRoot),
+            ],
+            SidebarTarget::Tree(..) => vec![
+                item(NewFile),
+                item(NewFolder),
+                None,
+                item(Copy),
+                item(Cut),
+                enabled(Paste, can_paste),
+                None,
+                item(Rename),
+                item(Trash),
+                None,
+                item(CopyPath),
+                item(RevealSystem),
+            ],
+            SidebarTarget::Opened(id) => {
+                let tab = self.tabs.iter().find(|tab| tab.id == *id);
+                let in_tree = tab
+                    .and_then(|tab| tab.path())
+                    .is_some_and(|path| self.entries.iter().any(|entry| entry.path == path));
+                vec![
+                    enabled(CloseOthers, tab.is_some() && self.tabs.len() > 1),
+                    enabled(RevealTree, in_tree),
+                ]
+            }
+        }
+    }
+
+    pub(super) fn render_sidebar_name_dialog(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let prompt = self.sidebar_name_prompt.as_ref()?;
+        Some(
+            deferred(
+                div()
+                    .id("sidebar-name-dialog-layout")
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .p_4()
+                    .child(
+                        div()
+                            .id("sidebar-name-dialog")
+                            .w_full()
+                            .max_w(px(460.))
+                            .min_w_0()
+                            .max_h(relative(1.))
+                            .min_h_0()
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .gap_4()
+                            .rounded(px(12.))
+                            .border_1()
+                            .border_color(rgb(ui_border()))
+                            .bg(rgb(ui_panel()))
+                            .shadow_lg()
+                            .p_5()
+                            .text_color(rgb(ui_ink()))
+                            .text_size(px(14.))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(17.))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child(prompt.operation.title()),
+                            )
+                            .child(div().flex_none().child(prompt.input.clone()))
+                            .when_some(prompt.error.clone(), |dialog, error| {
+                                dialog.child(
+                                    div()
+                                        .id("sidebar-name-error")
+                                        .min_h_0()
+                                        .overflow_y_scroll()
+                                        .text_color(rgb(super::ui_shell().danger))
+                                        .child(error),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_none()
+                                    .justify_end()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .id("sidebar-name-cancel")
+                                            .role(Role::Button)
+                                            .px_3()
+                                            .py_1()
+                                            .rounded(px(5.))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(rgb(ui_panel_hover())))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.dismiss_sidebar_name(window, cx)
+                                            }))
+                                            .child(tr!("取消", "Cancel")),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("sidebar-name-submit")
+                                            .role(Role::Button)
+                                            .px_3()
+                                            .py_1()
+                                            .rounded(px(5.))
+                                            .cursor_pointer()
+                                            .text_color(rgb(ui_accent()))
+                                            .hover(|s| s.bg(rgb(ui_panel_hover())))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.submit_sidebar_name(window, cx)
+                                            }))
+                                            .child(tr!("确定", "OK")),
+                                    ),
+                            ),
+                    ),
+            )
+            .with_priority(12)
+            .into_any_element(),
+        )
+    }
+
+    pub(super) fn render_sidebar_overlays(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if self.sidebar_name_prompt.is_some() {
+            // The backdrop still covers the whole window; the dialog's layout
+            // is anchored separately to the document pane.
+            return Some(
+                deferred(header::window_overlay("sidebar-name-overlap").bg(super::ui_scrim()))
+                    .with_priority(11)
+                    .into_any_element(),
+            );
+        }
+        let menu = self.sidebar_menu.as_ref()?;
+        let rows = self.menu_rows(&menu.target);
+        let focus_handles = &menu.focus_handles;
+        let needed = 10.
+            + rows
+                .iter()
+                .map(|row| {
+                    if row.is_some() {
+                        ROW_HEIGHT
+                    } else {
+                        RULE_HEIGHT
+                    }
+                })
+                .sum::<f32>();
+        let viewport = window.viewport_size();
+        let bottom_limit = viewport.height.as_f32() - 4.;
+        let (top, height) = match &menu.target {
+            SidebarTarget::Opened(_) => {
+                // Tabs are in the fixed row immediately after the window header.
+                // Keep the whole row visible even when right-clicking its title.
+                let top = header::editor_header_height() + header::second_row_height() + 4.;
+                (top, needed.min((bottom_limit - top).max(1.)))
+            }
+            SidebarTarget::Tree(..) => {
+                let height = needed.min((bottom_limit - 4.).max(1.));
+                let top = menu
+                    .position
+                    .y
+                    .as_f32()
+                    .clamp(4., (bottom_limit - height).max(4.));
+                (top, height)
+            }
+        };
+        let width = MENU_WIDTH.min((viewport.width.as_f32() - 8.).max(1.));
+        let left = menu
+            .position
+            .x
+            .as_f32()
+            .clamp(4., (viewport.width.as_f32() - width - 4.).max(4.));
+        let items = rows
+            .into_iter()
+            .enumerate()
+            .map(|(i, row)| match row {
+                Some((action, enabled)) => {
+                    let label = action.label();
+                    let focus_handle = focus_handles.get(i).and_then(Option::as_ref).cloned();
+                    div()
+                        .id(SharedString::from(format!("sidebar-context-item-{i}")))
+                        .debug_selector(move || format!("sidebar-context-item-{i}"))
+                        .role(Role::MenuItem)
+                        .aria_label(label)
+                        .h(px(ROW_HEIGHT))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .rounded(px(4.))
+                        .px_2()
+                        .text_color(if enabled {
+                            rgb(ui_ink()).into()
+                        } else {
+                            rgb(ui_muted()).opacity(0.55)
+                        })
+                        .when_some(enabled.then_some(focus_handle).flatten(), |row, handle| {
+                            row.track_focus(&handle)
+                                .focusable()
+                                .tab_stop(true)
+                                .focus_visible(|s| s.bg(rgb(ui_panel_hover())))
+                        })
+                        .when(enabled, |row| {
+                            row.cursor_pointer()
+                                .hover(|s| s.bg(rgb(ui_panel_hover())))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if let Some(target) = this.dismiss_sidebar_menu(window, cx) {
+                                        this.run_sidebar_action(target, action, window, cx);
+                                    }
+                                }))
+                        })
+                        .child(label)
+                        .into_any_element()
+                }
+                None => div()
+                    .h(px(RULE_HEIGHT))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .px_2()
+                    .child(div().w_full().h(px(1.)).bg(rgb(ui_border())))
+                    .into_any_element(),
+            })
+            .collect::<Vec<_>>();
+        Some(
+            deferred(
+                header::window_overlay("sidebar-context-overlay")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            this.dismiss_sidebar_menu(window, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, _, window, cx| {
+                            this.dismiss_sidebar_menu(window, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .id("sidebar-context-menu")
+                            .debug_selector(|| "sidebar-context-menu".to_owned())
+                            .role(Role::Menu)
+                            .aria_label(match &menu.target {
+                                SidebarTarget::Tree(..) => tr!("文件操作", "File Actions"),
+                                SidebarTarget::Opened(..) => tr!("标签页操作", "Tab Actions"),
+                            })
+                            .track_focus(&self.sidebar_menu_focus)
+                            .tab_group()
+                            .absolute()
+                            .left(px(left))
+                            .top(px(top))
+                            .w(px(width))
+                            .max_h(px(height))
+                            .flex()
+                            .flex_col()
+                            .overflow_y_scroll()
+                            .occlude()
+                            .p_1()
+                            .rounded(px(7.))
+                            .border_1()
+                            .border_color(rgb(ui_border()))
+                            .bg(rgb(ui_panel()))
+                            .shadow_lg()
+                            .text_size(px(13.))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                            // The app keymap resolves Escape before raw key handlers.
+                            .on_action(cx.listener(|this, _: &super::CloseOverlay, window, cx| {
+                                this.dismiss_sidebar_menu(window, cx);
+                            }))
+                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                                match event.keystroke.key.as_str() {
+                                    "up" => this.move_sidebar_menu_focus(true, window, cx),
+                                    "down" => this.move_sidebar_menu_focus(false, window, cx),
+                                    "enter" | "space" => {
+                                        this.activate_focused_sidebar_menu_item(window, cx)
+                                    }
+                                    _ => return,
+                                }
+                                window.prevent_default();
+                                cx.stop_propagation();
+                            }))
+                            .children(items),
+                    ),
+            )
+            .with_priority(11)
+            .into_any_element(),
+        )
+    }
+
+    fn run_sidebar_action(
+        &mut self,
+        target: SidebarTarget,
+        action: Action,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (path, kind) = match target {
+            SidebarTarget::Tree(path, kind) => (path, kind),
+            SidebarTarget::Opened(id) => {
+                let Some(index) = self.tab_index(id) else {
+                    return;
+                };
+                match action {
+                    Action::CloseOthers => self.close_other_tabs(id, window, cx),
+                    Action::RevealTree => {
+                        if let Some(path) = self.tabs[index].path().map(Path::to_path_buf)
+                            && self.entries.iter().any(|entry| entry.path == path)
+                        {
+                            if !self.sidebar_visible {
+                                self.show_sidebar_toggle(cx);
+                            }
+                            self.reveal_sidebar_path(&path, window, cx);
+                        }
+                    }
+                    _ => {}
+                }
+                return;
+            }
+        };
+        match action {
+            Action::CopyPath => {
+                cx.write_to_clipboard(ClipboardItem::new_string(
+                    path.to_string_lossy().into_owned(),
+                ));
+                return;
+            }
+            Action::RevealSystem => {
+                cx.reveal_path(&path);
+                return;
+            }
+            _ => {}
+        }
+        let root = self.folder.clone().filter(|root| path.starts_with(root));
+        let Some(root) = root else { return };
+        let directory = kind != SidebarRowKind::File;
+        let parent = if directory {
+            path.clone()
+        } else {
+            path.parent().unwrap_or(&root).to_path_buf()
+        };
+        match action {
+            Action::NewFile | Action::NewFolder => self.prompt_sidebar_name(
+                root,
+                NameOperation::Create {
+                    parent,
+                    directory: action == Action::NewFolder,
+                },
+                window,
+                cx,
+            ),
+            Action::Rename if path != root => {
+                self.prompt_sidebar_name(root, NameOperation::Rename(path, directory), window, cx)
+            }
+            Action::Copy | Action::Cut if path != root => {
+                self.sidebar_clipboard = Some(TreeClipboard {
+                    root,
+                    path,
+                    cut: action == Action::Cut,
+                })
+            }
+            Action::Paste => self.paste_sidebar_entry(root, parent, window, cx),
+            Action::Trash if path != root => self.trash_sidebar_entry(root, path, window, cx),
+            Action::RemoveRoot if path == root => {
+                self.folder_scan_generation += 1;
+                self.busy = false;
+                self.folder = None;
+                self.entries = Default::default();
+                self.sidebar.set_workspace(None);
+                self.sidebar_clipboard = None;
+                self.sidebar_browse_scroll = None;
+                self.reset_sidebar_search_after_workspace_scan(window, cx);
+                self.persist_session(cx);
+                self.update_title(window);
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
+    fn prompt_sidebar_name(
+        &mut self,
+        root: PathBuf,
+        operation: NameOperation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let initial = match &operation {
+            NameOperation::Rename(path, _) => path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            _ => String::new(),
+        };
+        let input = cx.new(|cx| {
+            let mut input = SearchInput::new_with(
+                "sidebar-name-input",
+                tr!("输入名称…", "Enter a name…"),
+                tr!("文件或文件夹名称", "File or folder name"),
+                window,
+                cx,
+            )
+            .with_field_size(px(36.), px(14.));
+            input.set_content(&initial, cx);
+            let end = match &operation {
+                NameOperation::Rename(path, false) => path
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .map_or(initial.len(), str::len),
+                _ => initial.len(),
+            };
+            input.selected_range = 0..end;
+            input
+        });
+        let subscription =
+            cx.subscribe_in(&input, window, |this, _, event, window, cx| match event {
+                SearchEvent::Submitted => this.submit_sidebar_name(window, cx),
+                SearchEvent::Cancelled => this.dismiss_sidebar_name(window, cx),
+                SearchEvent::Changed => {
+                    if let Some(prompt) = &mut this.sidebar_name_prompt {
+                        if prompt.error.take().is_some() {
+                            cx.notify();
+                        }
+                    }
+                }
+                _ => {}
+            });
+        self.sidebar_name_prompt = Some(SidebarNamePrompt {
+            root,
+            operation,
+            input,
+            error: None,
+            _input_subscription: subscription,
+        });
+        cx.notify();
+    }
+
+    fn dismiss_sidebar_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar_name_prompt = None;
+        window.focus(&self.sidebar_focus, cx);
+        cx.notify();
+    }
+
+    fn submit_sidebar_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(prompt) = &self.sidebar_name_prompt else {
+            return;
+        };
+        let root = prompt.root.clone();
+        let operation = prompt.operation.clone();
+        let name = prompt.input.read(cx).content.clone();
+        let destination = match &operation {
+            NameOperation::Create { parent, directory } => leaf_name(
+                parent,
+                &name,
+                (!directory).then_some(std::ffi::OsStr::new("md")),
+            ),
+            NameOperation::Rename(path, directory) => leaf_name(
+                path.parent().unwrap_or(&root),
+                &name,
+                if *directory { None } else { path.extension() },
+            ),
+        };
+        let destination = match destination {
+            Ok(path) => path,
+            Err(error) => {
+                if let Some(prompt) = &mut self.sidebar_name_prompt {
+                    prompt.error = Some(error.to_string());
+                }
+                cx.notify();
+                return;
+            }
+        };
+        self.dismiss_sidebar_name(window, cx);
+        if self.folder.as_deref() != Some(&root) {
+            return;
+        }
+        match operation {
+            NameOperation::Rename(path, _) if path != destination => {
+                self.move_sidebar_entry(&root, &path, &destination, window, cx)
+            }
+            NameOperation::Rename(..) => {}
+            NameOperation::Create { directory, .. } => {
+                let Ok(relative) = destination.strip_prefix(&root).map(Path::to_path_buf) else {
+                    return;
+                };
+                let create_root = root.clone();
+                let task = cx.background_spawn(async move {
+                    if directory {
+                        workspace::create_folder(&create_root, &relative)
+                    } else {
+                        workspace::create_note(&create_root, &relative)
+                    }
+                });
+                cx.spawn_in(window, async move |this, cx| {
+                    let result = task.await;
+                    let _ = cx.update(|window, cx| {
+                        this.update(cx, |this, cx| match result {
+                            Ok(path) if this.folder.as_deref() == Some(&root) => {
+                                if directory {
+                                    this.refresh_folder_revealing(path, window, cx);
+                                } else {
+                                    this.sidebar.reveal_path(&root, &path);
+                                    this.open_tree_selection(path, window, cx);
+                                    this.refresh_folder(window, cx);
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(error) => this.show_alert(
+                                tr!("新建失败", "Couldn't create the item"),
+                                error.to_string(),
+                                window,
+                                cx,
+                            ),
+                        })
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    fn paste_sidebar_entry(
+        &mut self,
+        root: PathBuf,
+        parent: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(copy) = self
+            .sidebar_clipboard
+            .clone()
+            .filter(|copy| copy.root == root)
+        else {
+            return;
+        };
+        if copy.cut {
+            let Some(name) = copy.path.file_name() else {
+                return;
+            };
+            let destination = parent.join(name);
+            if destination != copy.path {
+                self.move_sidebar_entry(&root, &copy.path, &destination, window, cx);
+            }
+            return;
+        }
+        let (Ok(from), Ok(to)) = (
+            copy.path.strip_prefix(&root).map(Path::to_path_buf),
+            parent.strip_prefix(&root).map(Path::to_path_buf),
+        ) else {
+            return;
+        };
+        let copy_root = root.clone();
+        let task =
+            cx.background_spawn(async move { workspace::copy_entry(&copy_root, &from, &to) });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = cx.update(|window, cx| {
+                this.update(cx, |this, cx| match result {
+                    Ok(path) if this.folder.as_deref() == Some(&root) => {
+                        this.sidebar.reveal_path(&root, &path);
+                        this.refresh_folder(window, cx);
+                    }
+                    Ok(_) => {}
+                    Err(error) => this.show_alert(
+                        tr!("粘贴失败", "Couldn't paste"),
+                        error.to_string(),
+                        window,
+                        cx,
+                    ),
+                })
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn move_sidebar_entry(
+        &mut self,
+        root: &Path,
+        source: &Path,
+        destination: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Ok(from), Ok(to)) = (source.strip_prefix(root), destination.strip_prefix(root)) else {
+            return;
+        };
+        // Keep disk writes and path changes serialized with editor events.
+        if self.finish_table_editor(window, cx) == super::TableFinish::Rejected {
+            return;
+        }
+        if self
+            .tabs
+            .iter()
+            .any(|tab| tab.saving && tab.path().is_some_and(|path| path.starts_with(source)))
+        {
+            self.show_alert(
+                tr!("文件仍在保存", "Still saving"),
+                tr!(
+                    "请等保存完成后再移动或重命名。",
+                    "Wait for the save to finish before moving or renaming."
+                ),
+                window,
+                cx,
+            );
+            return;
+        }
+        match workspace::rename_entry_with_notice(root, from, to) {
+            Ok(notice) => {
+                if let Some(clipboard) = &mut self.sidebar_clipboard
+                    && let Some(path) = workspace::reroot_path(&clipboard.path, source, destination)
+                {
+                    if clipboard.cut {
+                        self.sidebar_clipboard = None;
+                    } else {
+                        clipboard.path = path;
+                    }
+                }
+                let mut refresh_active_outline = false;
+                for (index, tab) in self.tabs.iter_mut().enumerate() {
+                    let Some(path) = tab
+                        .path()
+                        .and_then(|path| workspace::reroot_path(path, source, destination))
+                    else {
+                        continue;
+                    };
+                    if let Some(document) = &mut tab.document {
+                        document.path = path.clone();
+                    }
+                    if let Some(kind) = crate::document::DocumentKind::from_path(&path) {
+                        if tab.document_kind != kind {
+                            tab.semantics.invalidate();
+                            tab.outline.clear();
+                            tab.outline_revision = None;
+                            tab.outline_pending = None;
+                        }
+                        tab.document_kind = kind;
+                    }
+                    tab.external_reload_generation += 1;
+                    tab.path_hint = Some(path.clone());
+                    tab.editor.update(cx, |editor, cx| {
+                        editor.set_document_path(Some(path), window, cx)
+                    });
+                    refresh_active_outline |= self.active == Some(index);
+                }
+                self.sidebar.rebase_paths(source, destination);
+                self.sidebar.reveal_path(root, destination);
+                if self
+                    .unsupported
+                    .as_ref()
+                    .is_some_and(|file| file.path.starts_with(source))
+                {
+                    self.dismiss_unsupported(window, cx);
+                }
+                if let Some(index) = self.active
+                    && self.tabs[index].mode(cx) == Mode::Reading
+                {
+                    self.ensure_reader(index, window, cx);
+                } else if let Some(index) = self.active.filter(|_| refresh_active_outline) {
+                    self.request_open_semantics(index, window, cx);
+                    self.refresh_quick_outline(index, cx);
+                }
+                self.update_title(window);
+                if self.tabs.iter().any(|tab| tab.dirty) {
+                    self.schedule_recovery_snapshot(window, cx);
+                }
+                if !notice.is_dir {
+                    self.warn_after_note_move(source, destination, window, cx);
+                }
+                self.refresh_folder(window, cx);
+            }
+            Err(error) => self.show_alert(
+                tr!("无法移动或重命名", "Couldn't move or rename"),
+                error.to_string(),
+                window,
+                cx,
+            ),
+        }
+    }
+
+    pub(super) fn trash_sidebar_entry(
+        &mut self,
+        root: PathBuf,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.prompting || self.sidebar_name_prompt.is_some() {
+            return;
+        }
+        if path == root || !path.starts_with(&root) {
+            self.show_alert(
+                trf!(
+                    "无法移到{destination}",
+                    "Couldn't move to {destination}",
+                    destination = workspace::recycle_destination()
+                ),
+                tr!(
+                    "只能处理当前工作区内的项目。",
+                    "You can only move items inside the current workspace."
+                ),
+                window,
+                cx,
+            );
+            return;
+        }
+        let cancel_focus = cx.focus_handle();
+        self.recycle_prompt = Some(RecyclePrompt {
+            root,
+            path,
+            previous_focus: window.focused(cx),
+            cancel_focus: cancel_focus.clone(),
+            confirm_focus: cx.focus_handle(),
+            recycling: false,
+        });
+        self.prompting = true;
+        window.focus(&cancel_focus, cx);
+        cx.notify();
+    }
+
+    fn dismiss_recycle_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(prompt) = self.recycle_prompt.take() else {
+            return;
+        };
+        if let Some(focus) = prompt.previous_focus {
+            window.focus(&focus, cx);
+        }
+        self.prompting = false;
+        self.schedule_alert_pump(window, cx);
+        cx.notify();
+    }
+
+    fn confirm_recycle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(prompt) = self
+            .recycle_prompt
+            .as_ref()
+            .filter(|prompt| !prompt.recycling)
+        else {
+            return;
+        };
+        let (root, path) = (prompt.root.clone(), prompt.path.clone());
+        if self.folder.as_deref() != Some(&root)
+            || self.finish_table_editor(window, cx) == super::TableFinish::Rejected
+        {
+            self.dismiss_recycle_dialog(window, cx);
+            return;
+        }
+        if self.tabs.iter().any(|tab| {
+            (tab.dirty || tab.saving) && tab.path().is_some_and(|open| open.starts_with(&path))
+        }) {
+            self.dismiss_recycle_dialog(window, cx);
+            self.show_alert(
+                tr!("存在未保存的文件", "Unsaved files"),
+                tr!(
+                    "请先保存工作区内打开的文件。",
+                    "Save the open files in this workspace first."
+                ),
+                window,
+                cx,
+            );
+            return;
+        }
+        let Ok(relative) = path.strip_prefix(&root).map(Path::to_path_buf) else {
+            self.dismiss_recycle_dialog(window, cx);
+            return;
+        };
+        if let Some(prompt) = &mut self.recycle_prompt {
+            prompt.recycling = true;
+            window.focus(&prompt.confirm_focus, cx);
+        }
+        cx.notify();
+        let recycle_root = root.clone();
+        let task =
+            cx.background_spawn(async move { workspace::recycle_entry(&recycle_root, &relative) });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = cx.update(|window, cx| {
+                this.update(cx, |this, cx| {
+                    this.dismiss_recycle_dialog(window, cx);
+                    match result {
+                        Ok(()) => {
+                            if this
+                                .sidebar_clipboard
+                                .as_ref()
+                                .is_some_and(|clip| clip.path.starts_with(&path))
+                            {
+                                this.sidebar_clipboard = None;
+                            }
+                            let ids = this
+                                .tabs
+                                .iter()
+                                .filter_map(|tab| {
+                                    (!tab.dirty
+                                        && !tab.saving
+                                        && tab.path().is_some_and(|open| open.starts_with(&path)))
+                                    .then_some(tab.id)
+                                })
+                                .collect::<Vec<_>>();
+                            for id in ids {
+                                this.remove_tab(id, window, cx);
+                            }
+                            if this.folder.as_deref() == Some(&root) {
+                                this.sidebar.select(None);
+                                this.refresh_folder(window, cx);
+                            }
+                        }
+                        Err(error) => {
+                            this.show_alert(
+                                trf!(
+                                    "移到{destination}失败",
+                                    "Couldn't move to {destination}",
+                                    destination = workspace::recycle_destination()
+                                ),
+                                error.to_string(),
+                                window,
+                                cx,
+                            );
+                        }
+                    }
+                })
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn render_recycle_dialog(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let prompt = self.recycle_prompt.as_ref()?;
+        let title = trf!(
+            "将「{name}」移到{destination}？",
+            "Move “{name}” to {destination}?",
+            name = prompt
+                .path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy(),
+            destination = workspace::recycle_destination(),
+        );
+        let button = |id, label, focus: &FocusHandle| {
+            div()
+                .id(id)
+                .role(Role::Button)
+                .track_focus(focus)
+                .h(px(32.))
+                .min_w(px(68.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.))
+                .border_1()
+                .border_color(rgb(ui_border()))
+                .focus_visible(|s| s.border_color(rgb(ui_accent())))
+                .when(!prompt.recycling, |s| s.cursor_pointer())
+                .child(label)
+        };
+        Some(
+            deferred(
+                header::window_overlay("recycle-dialog-overlay")
+                    .bg(super::ui_scrim())
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .p_4()
+                    .on_action(cx.listener(|this, _: &super::CloseOverlay, window, cx| {
+                        if this
+                            .recycle_prompt
+                            .as_ref()
+                            .is_some_and(|prompt| !prompt.recycling)
+                        {
+                            this.dismiss_recycle_dialog(window, cx);
+                        }
+                    }))
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                        if let Some(prompt) = this
+                            .recycle_prompt
+                            .as_ref()
+                            .filter(|prompt| !prompt.recycling)
+                        {
+                            let confirm = prompt.confirm_focus.is_focused(window);
+                            match event.keystroke.key.as_str() {
+                                "escape" => this.dismiss_recycle_dialog(window, cx),
+                                "enter" | "space" if confirm => this.confirm_recycle(window, cx),
+                                "enter" | "space" => this.dismiss_recycle_dialog(window, cx),
+                                "tab" => window.focus(
+                                    if confirm {
+                                        &prompt.cancel_focus
+                                    } else {
+                                        &prompt.confirm_focus
+                                    },
+                                    cx,
+                                ),
+                                _ => {}
+                            }
+                        }
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }))
+                    .child(
+                        div()
+                            .id("recycle-dialog")
+                            .role(Role::Group)
+                            .aria_label(title.clone())
+                            .w_full()
+                            .max_w(px(420.))
+                            .min_w_0()
+                            .max_h(relative(1.))
+                            .min_h_0()
+                            .overflow_hidden()
+                            .occlude()
+                            .flex()
+                            .flex_col()
+                            .gap_4()
+                            .rounded(px(12.))
+                            .border_1()
+                            .border_color(rgb(ui_border()))
+                            .bg(rgb(ui_panel()))
+                            .shadow_lg()
+                            .p_5()
+                            .text_color(rgb(ui_ink()))
+                            .text_size(px(14.))
+                            .child(
+                                div()
+                                    .id("recycle-dialog-message")
+                                    .min_h_0()
+                                    .overflow_y_scroll()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_size(px(17.))
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_none()
+                                    .justify_end()
+                                    .gap_2()
+                                    .child(
+                                        button(
+                                            "recycle-cancel",
+                                            tr!("取消", "Cancel"),
+                                            &prompt.cancel_focus,
+                                        )
+                                        .hover(|s| s.bg(rgb(ui_panel_hover())))
+                                        .on_click(
+                                            cx.listener(|this, _, window, cx| {
+                                                if this
+                                                    .recycle_prompt
+                                                    .as_ref()
+                                                    .is_some_and(|prompt| !prompt.recycling)
+                                                {
+                                                    this.dismiss_recycle_dialog(window, cx);
+                                                }
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        button(
+                                            "recycle-confirm",
+                                            workspace::recycle_confirm_label(),
+                                            &prompt.confirm_focus,
+                                        )
+                                        .border_color(rgb(super::ui_shell().danger))
+                                        .text_color(rgb(super::ui_shell().danger))
+                                        .hover(|style| style.bg(rgb(ui_panel_hover())))
+                                        .focus_visible(|style| {
+                                            style.border_color(rgb(super::ui_shell().danger))
+                                        })
+                                        .on_click(
+                                            cx.listener(|this, _, window, cx| {
+                                                this.confirm_recycle(window, cx)
+                                            }),
+                                        ),
+                                    ),
+                            ),
+                    ),
+            )
+            .with_priority(20)
+            .into_any_element(),
+        )
+    }
+
+    fn close_other_tabs(&mut self, keep_id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.prompting || self.finish_table_editor(window, cx) == super::TableFinish::Rejected {
+            return;
+        }
+        let ids = self
+            .tabs
+            .iter()
+            .filter(|tab| tab.id != keep_id)
+            .map(|tab| tab.id)
+            .collect::<Vec<_>>();
+        // Saved tabs can close immediately; remaining tabs go through the
+        // same save/discard flow as an individual close, one at a time.
+        self.close_tab_queue = ids.into();
+        self.advance_close_tab_queue(window, cx);
+    }
+}

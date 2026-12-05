@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="220" viewBox="0 0 640 220" role="img" aria-labelledby="title desc">
+  <title id="title">Inkling local fixture mark</title>
+  <desc id="desc">A simple offline illustration of a paper sheet, an ink drop, and a nested path for the Inkling full-demo fixture.</desc>
+  <defs>
+    <linearGradient id="paper" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#fffaf0"/>
+      <stop offset="1" stop-color="#f4ead7"/>
+    </linearGradient>
+  </defs>
+  <rect width="640" height="220" rx="24" fill="#17352f"/>
+  <rect x="18" y="18" width="604" height="184" rx="18" fill="url(#paper)" stroke="#c7b58f" stroke-width="2"/>
+  <path d="M92 58h78l32 32v72a12 12 0 0 1-12 12H92a12 12 0 0 1-12-12V70a12 12 0 0 1 12-12Z" fill="#fffdf8" stroke="#21483f" stroke-width="3"/>
+  <path d="M170 58v32h32" fill="none" stroke="#21483f" stroke-width="3" stroke-linejoin="round"/>
+  <path d="M112 122h54M112 138h42M112 154h48" stroke="#8ba49a" stroke-width="5" stroke-linecap="round"/>
+  <path d="M248 105c18-38 50-58 70-30 14 20 5 40-8 54-14 15-25 27-25 43 0 23 17 36 38 36 24 0 42-17 42-42 0-20-11-35-31-49-15-11-22-20-22-31 0-13 11-22 26-22 15 0 24 9 27 21" fill="none" stroke="#d7623f" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="345" cy="161" r="9" fill="#d7623f"/>
+  <path d="M438 80h128v14H438zM438 108h100v10H438zM438 132h118v10H438zM438 156h76v10H438z" fill="#315d53" rx="5"/>
+  <text x="438" y="66" fill="#17352f" font-family="PingFang SC, Noto Sans CJK SC, sans-serif" font-size="30" font-weight="700">INKLING</text>
+  <text x="438" y="194" fill="#6f6250" font-family="PingFang SC, Noto Sans CJK SC, sans-serif" font-size="18">轻墨 · local fixture</text>
+</svg>

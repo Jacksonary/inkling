@@ -1,0 +1,33 @@
+[package]
+name = "inkling-qa-workspace"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# The runner copies the production workspace module beside this template and
+# executes its runtime filesystem tests without building the desktop app.
+[workspace]
+
+[dependencies]
+tempfile = "3"
+
+# Mirror the product's macOS dependency graph: copied i18n and workspace
+# modules may use the same Foundation APIs as the production binary.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.5"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSBundle", "NSDictionary", "NSEnumerator", "NSLocale", "NSError", "NSProcessInfo", "NSUserDefaults", "NSFileManager", "NSNotification", "NSDistributedNotificationCenter", "NSOperation", "NSString", "NSURL", "block2"] }
+block2 = "0.6.2"
+
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "=0.62.2", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_UI_Shell"] }
+
+# The crash-recovery verifier builds this process in a disposable target.
+# The library test runner still uses `cargo test --lib` and does not run it.
+[[bin]]
+name = "inkling-recovery-child"
+path = "src/bin/inkling-recovery-child.rs"
+test = false
+bench = false
