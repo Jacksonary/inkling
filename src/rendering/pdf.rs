@@ -2752,6 +2752,7 @@ mod tests {
         // executable skips the cross-check; a nonzero conversion is a failure
         // of either the generated PDF or the installed extractor.
         let output = match std::process::Command::new("pdftotext")
+            .args(["-enc", "UTF-8"])
             .args(args)
             .arg(path)
             .arg("-")

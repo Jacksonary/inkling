@@ -381,19 +381,31 @@ fn markdown_link(document_dir: &Path, asset_path: &Path) -> io::Result<String> {
 }
 
 fn encode_url_path(path: &Path) -> io::Result<String> {
-    let text = path.to_str().ok_or_else(|| {
-        invalid(tr!(
-            "图片路径包含无法识别的字符，请重命名文件后重试",
-            "The image path contains unrecognized characters; rename the file and try again"
-        ))
-    })?;
-    let mut encoded = String::with_capacity(text.len());
-    for byte in text.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/') {
-            encoded.push(byte as char);
-        } else {
-            use std::fmt::Write as _;
-            write!(&mut encoded, "%{byte:02X}").expect("writing to a String cannot fail");
+    use std::fmt::Write as _;
+
+    let mut encoded = String::new();
+    for (index, component) in path.components().enumerate() {
+        let std::path::Component::Normal(component) = component else {
+            return Err(invalid(tr!(
+                "图片保存路径无效，请检查文档位置后重试",
+                "The image save path is invalid; check the document location and try again"
+            )));
+        };
+        let text = component.to_str().ok_or_else(|| {
+            invalid(tr!(
+                "图片路径包含无法识别的字符，请重命名文件后重试",
+                "The image path contains unrecognized characters; rename the file and try again"
+            ))
+        })?;
+        if index > 0 {
+            encoded.push('/');
+        }
+        for byte in text.bytes() {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+                encoded.push(byte as char);
+            } else {
+                write!(&mut encoded, "%{byte:02X}").expect("writing to a String cannot fail");
+            }
         }
     }
     Ok(encoded)

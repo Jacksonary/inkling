@@ -3,7 +3,7 @@ INKLING THIRD-PARTY NOTICES
 
 Product: Inkling 0.0.1-alpha.2
 Generated at: 1980-01-01T00:00:00Z (SOURCE_DATE_EPOCH=315532800; fixed default 1980-01-01T00:00:00Z)
-Candidate source manifest SHA-256: ca5b7640354485ea07434a8d9a3a80ce8cb9038680973b2677fd1864a0f39ee1
+Candidate source manifest SHA-256: 54c453371a177807e7e52a8e428f611b68c4f659b420245508ed87f92d60faa1
 Scope: Locked Cargo normal and build dependencies across all target conditions. This includes platform-specific build tools and does not imply that each component is present in every distributed binary. Dev-only packages are excluded.
 This file is generated from Cargo.lock/cargo metadata, the locked registry sources, vendor/zorite-editor, embedded KaTeX fonts, the Mermaid attribution shipped by merman-render, and repository assets.
 
