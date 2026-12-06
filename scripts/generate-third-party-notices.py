@@ -4,8 +4,8 @@
 Inputs are facts, not guesses:
 
 * ``cargo metadata`` supplies component versions and SPDX license expressions.
-* ``cargo tree`` (normal+build, union of macOS arm64, Linux x86_64, and Windows
-  x64) supplies the release component set. Dev-only packages are excluded.
+* ``cargo tree --target all --edges normal,build`` supplies a conservative
+  package inventory across target conditions. Dev-only packages are excluded.
 * ``Cargo.lock`` supplies registry checksums.
 * Each registry/vendored package directory supplies its own license files.
 * ``merman-render``'s ``THIRD_PARTY_LICENSES`` directory supplies bundled
@@ -40,7 +40,6 @@ from urllib.parse import quote
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from dist_common import (  # noqa: E402
-    TARGETS,
     canonical_json_bytes,
     fail,
     generated_at,
@@ -85,6 +84,11 @@ LICENSE_FILE_PREFIXES = (
 NON_TEXT_SUFFIXES = {".rs", ".toml", ".json", ".lock", ".html", ".css", ".js", ".map"}
 FONT_SUFFIXES = {".ttf", ".otf", ".woff", ".woff2"}
 SPDX_OPERATORS = {"AND", "OR", "WITH"}
+CARGO_INVENTORY_SCOPE = (
+    "Locked Cargo normal and build dependencies across all target conditions. "
+    "This includes platform-specific build tools and does not imply that each "
+    "component is present in every distributed binary. Dev-only packages are excluded."
+)
 
 
 class GenerationError(Exception):
@@ -144,41 +148,27 @@ def load_components(
         pairs = raw["components"] if isinstance(raw, dict) else raw
         return sorted({(item["name"], item["version"]) for item in pairs})
 
+    # Cargo applies the host's cfg to build dependencies even when --target
+    # names a different platform. A finite union of deploy targets can
+    # therefore omit build tools when generated on another host. The all-target
+    # graph includes those tools without guessing which host built an archive.
+    text = run_cargo(
+        cargo,
+        [
+            "tree", "--locked", "--prefix", "none", "--no-dedupe",
+            "--edges", "normal,build", "--target", "all", "--format", "{p}",
+        ],
+        cwd=root,
+    )
     pairs: set[tuple[str, str]] = set()
-    for target in TARGETS:
-        text = run_cargo(
-            cargo,
-            [
-                "tree",
-                "--locked",
-                "--prefix",
-                "none",
-                "--no-dedupe",
-                "--edges",
-                "normal,build",
-                "--target",
-                target,
-                "--format",
-                "{p}",
-            ],
-            cwd=root,
-        )
-        for line in text.splitlines():
-            # ``{p}`` renders as ``name vversion`` optionally followed by one or
-            # more annotations such as ``(proc-macro)``, ``(build)``, or a
-            # ``(path+file:///...)`` source. Path dependencies are part of the
-            # release graph, so strip every trailing annotation before parsing;
-            # otherwise vendored crates would be silently omitted.
-            line = line.strip()
-            while True:
-                stripped = re.sub(r"\s+\([^()]*\)$", "", line)
-                if stripped == line:
-                    break
-                line = stripped
-            match = re.fullmatch(r"(.+) v(\S+)", line)
-            if match is None:
-                continue
-            pairs.add((match.group(1), match.group(2)))
+    for line in text.splitlines():
+        # ``{p}`` renders as ``name vversion`` optionally followed by annotations
+        # such as ``(proc-macro)``, ``(build)``, or a ``(path+file:///...)`` source.
+        # Preserve vendored crates and strip all trailing annotations.
+        line = re.sub(r"(\s+\([^()]*\))+$", "", line.strip())
+        match = re.fullmatch(r"(.+) v(\S+)", line)
+        if match is not None:
+            pairs.add((match[1], match[2]))
     return sorted(pairs)
 
 
@@ -401,11 +391,7 @@ def render_notices(
         f"(SOURCE_DATE_EPOCH={epoch}; fixed default 1980-01-01T00:00:00Z)"
     )
     lines.append(f"Candidate source manifest SHA-256: {manifest_digest}")
-    lines.append(
-        "Scope: release dependency graph for aarch64-apple-darwin, "
-        "x86_64-unknown-linux-gnu, and x86_64-pc-windows-msvc "
-        "(normal+build dependencies; dev-only packages excluded)."
-    )
+    lines.append(f"Scope: {CARGO_INVENTORY_SCOPE}")
     lines.append(
         "This file is generated from Cargo.lock/cargo metadata, the locked "
         "registry sources, vendor/zorite-editor, embedded KaTeX fonts, the "
@@ -582,6 +568,7 @@ def build_sbom(
         "SPDXID": "SPDXRef-DOCUMENT",
         "name": f"Inkling-{version}",
         "documentNamespace": f"https://inkling.invalid/spdx/{manifest_digest}",
+        "comment": CARGO_INVENTORY_SCOPE,
         "creationInfo": {
             "created": generated_at(epoch),
             "creators": [

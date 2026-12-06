@@ -828,6 +828,31 @@ def write_text(path: Path, text: str) -> None:
         output.write(text)
 
 
+def detect_rustc_version() -> str:
+    try:
+        result = subprocess.run(
+            ["rustc", "--version"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            check=False,
+        )
+    except OSError as error:
+        raise MetadataError("could not obtain a valid rustc version") from error
+    output = result.stdout.decode("utf-8", "replace")
+    version_lines = [
+        line.strip()
+        for line in output.splitlines()
+        if re.fullmatch(
+            r"rustc \d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?"
+            r" \([0-9a-f]+ \d{4}-\d{2}-\d{2}\)",
+            line.strip(),
+        )
+    ]
+    if result.returncode != 0 or not version_lines:
+        raise MetadataError("could not obtain a valid rustc version")
+    return version_lines[-1]
+
+
 def verified_revision(
     root: Path, requested: str | None, evidence_scope: str
 ) -> tuple[str, str, str]:
@@ -881,12 +906,7 @@ def build_info(
     build_id = os.environ.get("INKLING_BUILD_ID", "local-unassigned")
     if not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", build_id):
         raise MetadataError(f"INKLING_BUILD_ID contains unsupported characters: {build_id!r}")
-    rustc_result = subprocess.run(
-        ["rustc", "--version"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False
-    )
-    rustc_version = rustc_result.stdout.decode("utf-8", "replace").strip()
-    if rustc_result.returncode != 0 or not rustc_version.startswith("rustc "):
-        raise MetadataError("could not obtain a valid rustc version")
+    rustc_version = detect_rustc_version()
     build_host = f"{platform.system().lower()}-{platform.machine().lower()}"
     if not build_host.strip("-") or "\n" in build_host:
         raise MetadataError("could not determine a non-empty build host")

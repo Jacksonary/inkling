@@ -15,6 +15,18 @@
       "sha256": "c54f36967a5d87b165f3e789436c583a868099625113fce1a0035fd0317a44aa"
     },
     {
+      "id": "LGPL-2.1-or-later",
+      "file": "LGPL-2.1-or-later.txt",
+      "source": "https://raw.githubusercontent.com/spdx/license-list-data/v3.27.0/text/LGPL-2.1-or-later.txt",
+      "sha256": "5749785c8bdefafcb5d798270ed0a967036fe2ca63dcedade1627565dfef81d2"
+    },
+    {
+      "id": "MPL-2.0",
+      "file": "MPL-2.0.txt",
+      "source": "https://raw.githubusercontent.com/spdx/license-list-data/v3.27.0/text/MPL-2.0.txt",
+      "sha256": "66a3107d5ad6a058aab753eaac2047ccb2ed0e39465dd0fe5844da3e300d5172"
+    },
+    {
       "id": "Zlib",
       "file": "Zlib.txt",
       "source": "https://raw.githubusercontent.com/spdx/license-list-data/main/text/Zlib.txt",

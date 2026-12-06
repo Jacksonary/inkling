@@ -199,6 +199,16 @@ checksum = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
             (root / "src/main.rs").write_text("fn main() { changed(); }\n", encoding="utf-8")
             self.assertNotEqual(release.source_tree_hash(root), before)
 
+    def test_rustc_version_ignores_rustup_output(self) -> None:
+        version = "rustc 1.100.0 (0ef1bc386 2026-11-09)"
+        completed = subprocess.CompletedProcess(
+            ["rustc", "--version"],
+            0,
+            stdout=f"info: syncing channel updates\n{version}\n".encode(),
+        )
+        with mock.patch.object(release.subprocess, "run", return_value=completed):
+            self.assertEqual(release.detect_rustc_version(), version)
+
     def test_custom_outputs_and_bench_generated_files_do_not_change_provenance(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -289,7 +299,11 @@ checksum = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 
             with mock.patch.dict(
                 release.os.environ,
-                {"INKLING_SOURCE_REVISION": head, "INKLING_BUILD_ID": "git-local"},
+                {
+                    "INKLING_SOURCE_REVISION": head,
+                    "INKLING_BUILD_ID": "git-local",
+                    "GITHUB_ACTIONS": "false",
+                },
             ):
                 local_info = release.build_info(
                     root,
@@ -383,7 +397,10 @@ checksum = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
                         binary=binary,
                         binary_relative="Contents/MacOS/Inkling",
                     )
-            with mock.patch.dict(release.os.environ, {"INKLING_BUILD_ID": "local-staging"}):
+            with mock.patch.dict(
+                release.os.environ,
+                {"INKLING_BUILD_ID": "local-staging", "GITHUB_ACTIONS": "false"},
+            ):
                 info = release.build_info(
                     root,
                     platform_name="macos",
@@ -587,7 +604,11 @@ checksum = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
             revision = "1" * 40
             with mock.patch.dict(
                 release.os.environ,
-                {"INKLING_SOURCE_REVISION": revision, "INKLING_BUILD_ID": "123-1"},
+                {
+                    "INKLING_SOURCE_REVISION": revision,
+                    "INKLING_BUILD_ID": "123-1",
+                    "GITHUB_ACTIONS": "false",
+                },
             ):
                 tree_hash = release.source_tree_hash(root)
                 info = release.build_info(

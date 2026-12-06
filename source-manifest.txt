@@ -79,7 +79,9 @@ scripts/dist_common.py
 scripts/generate-third-party-notices.py
 scripts/install-release-signer.sh
 scripts/license-texts/Apache-2.0.txt
+scripts/license-texts/LGPL-2.1-or-later.txt
 scripts/license-texts/MIT.txt
+scripts/license-texts/MPL-2.0.txt
 scripts/license-texts/SOURCES.json
 scripts/license-texts/Zlib.txt
 scripts/make-trial-notes.py
@@ -201,6 +203,7 @@ tests/qa/table-harness/Cargo.toml
 tests/qa/table-harness/src/lib.rs
 tests/qa/table-harness/tests/acceptance.rs
 tests/qa/test_check_ci_package.py
+tests/qa/test_disclosure_host_independence.py
 tests/qa/test_distribution_gate.py
 tests/qa/test_editor_harness_identity.py
 tests/qa/test_full_integration_modes.py
