@@ -369,10 +369,10 @@ fn scan_with_files(root: &Path, files: ScanFiles, cancel: &SearchCancel) -> io::
     let root = canonical_directory(root)?;
     let mut entries = Vec::new();
     let mut visited = HashSet::new();
-    let mut stack = vec![root.clone()];
+    let mut stack = vec![(root.clone(), PathBuf::new())];
 
     visited.insert(root.clone());
-    while let Some(directory) = stack.pop() {
+    while let Some((directory, directory_relative)) = stack.pop() {
         if entries.len() >= MAX_SCAN_ENTRIES || cancel.is_cancelled() {
             break;
         }
@@ -429,10 +429,10 @@ fn scan_with_files(root: &Path, files: ScanFiles, cancel: &SearchCancel) -> io::
             }
 
             let path = child.path();
-            let relative = match path.strip_prefix(&root) {
-                Ok(relative) if is_safe_relative(relative) => relative.to_path_buf(),
-                _ => continue,
-            };
+            let relative = directory_relative.join(name);
+            if !is_safe_relative(&relative) {
+                continue;
+            }
             if file_type.is_dir() {
                 if managed_assets.contains(name) || relative.components().count() > MAX_SCAN_DEPTH {
                     continue;
@@ -452,10 +452,10 @@ fn scan_with_files(root: &Path, files: ScanFiles, cancel: &SearchCancel) -> io::
                 }
                 entries.push(Entry {
                     path: canonical.clone(),
-                    relative,
+                    relative: relative.clone(),
                     is_dir: true,
                 });
-                stack.push(canonical);
+                stack.push((canonical, relative));
             } else if file_type.is_file()
                 && (files == ScanFiles::AllOrdinary || is_supported_document(&path))
             {
@@ -2879,7 +2879,7 @@ mod tests {
         let entries = scan(root).unwrap();
         let relative = entries
             .iter()
-            .map(|entry| entry.relative.to_string_lossy().into_owned())
+            .map(|entry| display_relative(&entry.relative))
             .collect::<Vec<_>>();
         assert!(relative.contains(&"a.MD".to_owned()));
         assert!(relative.contains(&"notes".to_owned()));
@@ -4386,7 +4386,7 @@ mod tests {
         let tree = scan_file_tree(root).unwrap();
         let relative = tree
             .iter()
-            .map(|entry| entry.relative.to_string_lossy().into_owned())
+            .map(|entry| display_relative(&entry.relative))
             .collect::<Vec<_>>();
         for shown in [
             "README",
@@ -4408,7 +4408,7 @@ mod tests {
         let documents = scan(root).unwrap();
         let document_relative = documents
             .iter()
-            .map(|entry| entry.relative.to_string_lossy().into_owned())
+            .map(|entry| display_relative(&entry.relative))
             .collect::<Vec<_>>();
         for shown in ["笔记.MD", "记录.txt", "说明.text"] {
             assert!(
@@ -4422,7 +4422,7 @@ mod tests {
         let quick = quick_open(&tree, "", 100);
         let quick_relative = quick
             .iter()
-            .map(|matched| matched.entry.relative.to_string_lossy().into_owned())
+            .map(|matched| display_relative(&matched.entry.relative))
             .collect::<Vec<_>>();
         assert_eq!(quick.len(), 3);
         for shown in ["笔记.MD", "记录.txt", "说明.text"] {
