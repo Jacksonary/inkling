@@ -7,6 +7,7 @@ import json
 import os
 import re
 import time
+from http.client import HTTPException
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import urljoin, urlsplit
@@ -16,6 +17,15 @@ REPO = "weiguoliu/inkling"
 ORIGIN = "https://gitee.com"
 API = f"{ORIGIN}/api/v5/repos/{REPO}"
 ATTACHMENT_LIMIT = 30 * 1024 * 1024
+REQUEST_TIMEOUT = 30
+UPLOAD_TIMEOUT = 120
+UPLOAD_ATTEMPTS = 3
+
+
+class GiteeApiError(ValueError):
+    def __init__(self, status: int, path: str) -> None:
+        self.status = status
+        super().__init__(f"Gitee API returned HTTP {status} for {path}")
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -23,24 +33,30 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def open_request(url: str, body: bytes | None = None, content_type: str | None = None):
+def open_request(
+    url: str, body: bytes | None = None, content_type: str | None = None,
+    *, timeout: int = REQUEST_TIMEOUT,
+):
     headers = {"User-Agent": "Inkling release mirror", "Accept-Encoding": "identity"}
     if content_type is not None:
         headers["Content-Type"] = content_type
     request = Request(url, data=body, headers=headers)
-    return build_opener(NoRedirect()).open(request, timeout=30)
+    return build_opener(NoRedirect()).open(request, timeout=timeout)
 
 
-def json_api(path: str, body: bytes | None = None, content_type: str | None = None):
+def json_api(
+    path: str, body: bytes | None = None, content_type: str | None = None,
+    *, timeout: int = REQUEST_TIMEOUT,
+):
     try:
-        with open_request(API + path, body, content_type) as response:
+        with open_request(API + path, body, content_type, timeout=timeout) as response:
             data = response.read(2 * 1024 * 1024 + 1)
     except HTTPError as error:
         status = error.code
         error.close()
         if status == 404 and body is None:
             return None
-        raise ValueError(f"Gitee API returned HTTP {status} for {path}") from None
+        raise GiteeApiError(status, path) from None
     if len(data) > 2 * 1024 * 1024:
         raise ValueError("Gitee API response is too large")
     return json.loads(data)
@@ -130,7 +146,58 @@ def upload_file(path: Path, release_id: int, token: str) -> None:
         f"/releases/{release_id}/attach_files",
         b"".join(parts),
         f"multipart/form-data; boundary={boundary}",
+        timeout=UPLOAD_TIMEOUT,
     )
+
+
+def attachment_names(release_id: int) -> set[str]:
+    attachments = json_api(f"/releases/{release_id}/attach_files?per_page=100")
+    if attachments is None:
+        raise ValueError("Gitee release attachment listing is unavailable")
+    names = {attachment["name"] for attachment in attachments}
+    if len(names) != len(attachments) or len(names) >= 100:
+        raise ValueError("Gitee release has ambiguous attachment names")
+    return names
+
+
+def upload_with_retry(path: Path, release_id: int, token: str, tag: str, record: dict) -> None:
+    for attempt in range(1, UPLOAD_ATTEMPTS + 1):
+        try:
+            upload_file(path, release_id, token)
+        except GiteeApiError as error:
+            status = error.status
+            detail = f"HTTP {status}"
+            retryable = status in (408, 429) or 500 <= status < 600
+            if not retryable and status != 409:
+                raise ValueError(f"Gitee refused {path.name} on release {release_id} ({detail})") from None
+        except (OSError, HTTPException, UnicodeError, json.JSONDecodeError) as error:
+            # Request bodies contain the token. Log the class, not request or
+            # exception details that could include the body.
+            detail = type(error).__name__
+            retryable = True
+        else:
+            reflect_file(tag, path.name, record)
+            return
+
+        # An error response or a lost connection can follow a committed POST.
+        # Check the current attachment list before issuing another POST.
+        time.sleep(2 ** attempt)
+        try:
+            names = attachment_names(release_id)
+        except (OSError, HTTPException, ValueError) as error:
+            raise ValueError(
+                f"Gitee upload of {path.name} on release {release_id} failed ({detail}) "
+                f"and its attachment could not be reconciled ({type(error).__name__})"
+            ) from None
+        if path.name in names:
+            reflect_file(tag, path.name, record)
+            return
+        if not retryable or attempt == UPLOAD_ATTEMPTS:
+            raise ValueError(
+                f"Gitee upload of {path.name} on release {release_id} "
+                f"failed after {attempt} attempt(s) ({detail})"
+            )
+        print(f"Retrying Gitee upload of {path.name} after {detail} ({attempt}/{UPLOAD_ATTEMPTS})")
 
 
 def mirror(
@@ -172,12 +239,7 @@ def mirror(
     ):
         raise ValueError("Existing Gitee release does not match the reviewed tag, commit and channel")
     release_id = int(release["id"])
-    attachments = json_api(f"/releases/{release_id}/attach_files?per_page=100")
-    if attachments is None:
-        raise ValueError("Gitee release attachment listing is unavailable")
-    names = [attachment["name"] for attachment in attachments]
-    if len(names) != len(set(names)) or len(names) >= 100:
-        raise ValueError("Gitee release has ambiguous attachment names")
+    names = attachment_names(release_id)
     if set(missing).intersection(names):
         raise ValueError("Gitee already contains archives excluded by the mirror size limit")
     # Refuse existing mismatches before making any uploads.
@@ -188,8 +250,7 @@ def mirror(
 
     def ensure_file(name: str) -> None:
         if name not in names:
-            upload_file(directory / name, release_id, token)
-            reflect_file(tag, name, files[name])
+            upload_with_retry(directory / name, release_id, token, tag, files[name])
 
     for name in eligible:
         ensure_file(name)

@@ -76,7 +76,7 @@ The mirror has no Inkling releases yet. Set a repository or `release-gitee` envi
 
 Gitee limits individual attachments to about 30 MiB. The mirror copies each eligible platform archive byte for byte and lists larger archives as GitHub only. After verifying the reflected archive downloads, it adds the original detached signature and manifest. If no platform archive fits, it skips the Gitee release. If the current platform has no mirrored archive, its download needs GitHub.
 
-Run `native-release` manually against the already published tag with `mirror_only` enabled to recover a partial mirror. The job verifies existing attachments and uploads only missing ones. A conflicting attachment or tag requires maintainer review. The original GitHub release remains available during mirror recovery.
+To recover a partial mirror, open **Actions → native-release → Run workflow**, select the default branch, keep `mirror_only` enabled, and enter the already published tag in `release_tag`. The job uses the branch's current mirror code and copies the verified assets from that GitHub release. The tag must match its own Cargo version and point to a commit already on the default branch. The job verifies existing Gitee attachments and uploads only missing ones. A conflicting attachment or tag requires maintainer review.
 
 ## Credentials and recovery
 

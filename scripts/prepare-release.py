@@ -362,23 +362,54 @@ def publish(directory: Path, tag: str, version: str) -> None:
     print(f"Published {tag} on GitHub")
 
 
-def mirror_gitee(directory: Path, tag: str, version: str) -> None:
+def mirror_version(tag: str) -> str:
+    require(tag.startswith("v"), "the release tag must start with v")
+    parsed = parse_release_version(tag[1:])
+    parsed.windows_parts()
+    return parsed.full
+
+
+def git_output(*arguments: str) -> str:
+    return subprocess.check_output(["git", "-C", str(ROOT), *arguments], text=True)
+
+
+def mirror_revision(tag: str, version: str) -> str:
     require(
         os.environ.get("GITHUB_ACTIONS") == "true"
-        and os.environ.get("GITHUB_REPOSITORY") == REPO
-        and os.environ.get("GITHUB_REF") == f"refs/tags/{tag}"
-        and os.environ.get("GITHUB_EVENT_NAME") in ("push", "workflow_dispatch"),
+        and os.environ.get("GITHUB_REPOSITORY") == REPO,
         "mirroring requires the authorized Gitee release environment",
     )
-    token = os.environ.get("GITEE_TOKEN", "")
-    if not token:
-        print("No Gitee token configured")
-        return
-    revision = os.environ.get("GITHUB_SHA", "")
-    files = verify(directory, version)
-    verify_remote_tag(tag, revision)
-    endpoint = f"repos/{REPO}/releases"
-    upstream = gh_api(f"{endpoint}/tags/{tag}")
+    ref = os.environ.get("GITHUB_REF", "")
+    event = os.environ.get("GITHUB_EVENT_NAME", "")
+    checkout = os.environ.get("GITHUB_SHA", "")
+    require(
+        re.fullmatch(r"[0-9a-f]{40}", checkout) is not None and git_output("rev-parse", "HEAD").strip() == checkout,
+        "mirror checkout must match the exact workflow revision",
+    )
+    if event in ("push", "workflow_dispatch") and ref == f"refs/tags/{tag}":
+        require(release_version(tag) == version, "mirror tag does not match the release version")
+        return checkout
+
+    default_branch = os.environ.get("INKLING_DEFAULT_BRANCH", "")
+    require(
+        event == "workflow_dispatch" and bool(default_branch) and ref == f"refs/heads/{default_branch}",
+        "select the release tag or manually repair from the default branch",
+    )
+    revision = git_output("rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}").strip()
+    require(re.fullmatch(r"[0-9a-f]{40}", revision) is not None, "invalid local release tag commit")
+    relation = subprocess.run(
+        ["git", "-C", str(ROOT), "merge-base", "--is-ancestor", revision, checkout], check=False
+    )
+    require(relation.returncode == 0, "release tag is not an ancestor of the default branch checkout")
+    with tempfile.TemporaryDirectory(prefix="inkling-tag-manifest-") as temporary:
+        manifest = Path(temporary) / "Cargo.toml"
+        manifest.write_text(git_output("show", f"{revision}:Cargo.toml"), encoding="utf-8")
+        require(package_version(manifest.parent) == version, "release tag does not match its Cargo.toml")
+    return revision
+
+
+def published_github_release(tag: str, version: str) -> dict:
+    upstream = gh_api(f"repos/{REPO}/releases/tags/{tag}")
     prerelease = parse_release_version(version).prerelease is not None
     require(
         upstream["draft"] is False
@@ -386,9 +417,29 @@ def mirror_gitee(directory: Path, tag: str, version: str) -> None:
         and upstream["prerelease"] is prerelease,
         "Gitee mirror needs a published GitHub release on the same channel",
     )
+    return upstream
+
+
+def mirror_target(tag: str, version: str) -> None:
+    revision = mirror_revision(tag, version)
+    verify_remote_tag(tag, revision)
+    published_github_release(tag, version)
+    print(revision)
+
+
+def mirror_gitee(directory: Path, tag: str, version: str, expected_revision: str) -> None:
+    revision = mirror_revision(tag, version)
+    require(revision == expected_revision, "release tag moved after mirror validation")
+    token = os.environ.get("GITEE_TOKEN", "")
+    if not token:
+        print("No Gitee token configured")
+        return
+    files = verify(directory, version)
+    upstream = published_github_release(tag, version)
     verify_uploaded_assets(upstream["assets"], files)
+    verify_remote_tag(tag, revision)
     release_gitee.mirror(
-        directory, tag, revision, prerelease, token, files,
+        directory, tag, revision, upstream["prerelease"], token, files,
         list(archive_files(version).values()), MANIFEST, SIGNATURE, CHECKSUMS,
     )
 
@@ -396,18 +447,23 @@ def mirror_gitee(directory: Path, tag: str, version: str) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     subcommands = parser.add_subparsers(dest="command", required=True)
-    for command in ("tag", "stage", "verify", "publish", "mirror-gitee"):
+    for command in ("tag", "stage", "verify", "publish", "mirror-target", "mirror-gitee"):
         subcommand = subcommands.add_parser(command)
         subcommand.add_argument("--tag", required=True)
-        if command != "tag":
+        if command not in ("tag", "mirror-target"):
             subcommand.add_argument("--directory", type=Path, required=True)
         if command == "stage":
             subcommand.add_argument("--packages", type=Path, required=True)
             subcommand.add_argument("--revision", required=True)
             subcommand.add_argument("--build-id", required=True)
+        if command == "mirror-gitee":
+            subcommand.add_argument("--revision", required=True)
     args = parser.parse_args()
     try:
-        version = release_version(args.tag)
+        if args.command in ("mirror-target", "mirror-gitee"):
+            version = mirror_version(args.tag)
+        else:
+            version = release_version(args.tag)
         if args.command == "tag":
             print(version)
         elif args.command == "stage":
@@ -417,8 +473,10 @@ def main() -> int:
             print(f"Verified the signed manifest and all assets for {args.tag}")
         elif args.command == "publish":
             publish(args.directory.resolve(), args.tag, version)
+        elif args.command == "mirror-target":
+            mirror_target(args.tag, version)
         else:
-            mirror_gitee(args.directory.resolve(), args.tag, version)
+            mirror_gitee(args.directory.resolve(), args.tag, version, args.revision)
     except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
         print(f"Release failed: {error}", file=sys.stderr)
         return 1

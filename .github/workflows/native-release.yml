@@ -7,10 +7,14 @@ on:
   workflow_dispatch:
     inputs:
       mirror_only:
-        description: Repair the Gitee mirror for the selected, already published tag
+        description: Repair the Gitee mirror for an already published release
         type: boolean
         required: true
         default: true
+      release_tag:
+        description: Published release tag (required when running from the default branch)
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -25,27 +29,54 @@ env:
 
 jobs:
   validate:
-    if: github.repository == 'Jacksonary/inkling' && github.ref_type == 'tag'
+    if: >-
+      github.repository == 'Jacksonary/inkling' &&
+      ((github.event_name == 'push' && github.ref_type == 'tag') ||
+      (github.event_name == 'workflow_dispatch' && inputs.mirror_only &&
+       (github.ref_type == 'tag' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch))))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    outputs:
+      release_tag: ${{ steps.release-tag.outputs.tag }}
+      release_revision: ${{ steps.release-tag.outputs.revision }}
     steps:
-      - name: Check out the tag
+      - name: Check out the exact workflow revision
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Verify the tag, source revision, and reviewed default branch
+      - name: Resolve the release tag
+        id: release-tag
         env:
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          INKLING_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          REQUESTED_RELEASE_TAG: ${{ inputs.release_tag }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          test "$GITHUB_REF_TYPE" = tag
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse --verify "${GITHUB_REF}^{commit}")" = "$GITHUB_SHA"
-          git merge-base --is-ancestor HEAD "refs/remotes/origin/$DEFAULT_BRANCH"
-          python3 scripts/prepare-release.py tag --tag "$GITHUB_REF_NAME"
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            test "$GITHUB_REF_TYPE" = tag
+            test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+            test "$(git rev-parse --verify "${GITHUB_REF}^{commit}")" = "$GITHUB_SHA"
+            git merge-base --is-ancestor HEAD "refs/remotes/origin/$INKLING_DEFAULT_BRANCH"
+            python3 scripts/prepare-release.py tag --tag "$GITHUB_REF_NAME"
+            release_tag="$GITHUB_REF_NAME"
+            release_revision="$GITHUB_SHA"
+          else
+            release_tag="$REQUESTED_RELEASE_TAG"
+            if [ "$GITHUB_REF_TYPE" = tag ]; then
+              if [ -n "$release_tag" ] && [ "$release_tag" != "$GITHUB_REF_NAME" ]; then
+                echo 'The release_tag input must match the selected tag ref.' >&2
+                exit 1
+              fi
+              release_tag="$GITHUB_REF_NAME"
+            fi
+            release_revision=$(python3 scripts/prepare-release.py mirror-target --tag "$release_tag")
+          fi
+          printf 'tag=%s\nrevision=%s\n' "$release_tag" "$release_revision" >> "$GITHUB_OUTPUT"
 
       - name: Test package, publication, and QA scripts
+        if: github.event_name == 'push'
         run: python3 -m unittest discover -s tests/qa -p 'test_*.py'
 
   package:
@@ -406,6 +437,13 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     environment: release-gitee
+    concurrency:
+      group: inkling-gitee-mirror-${{ needs.validate.outputs.release_tag }}
+      cancel-in-progress: false
+    env:
+      MIRROR_RELEASE_TAG: ${{ needs.validate.outputs.release_tag }}
+      MIRROR_RELEASE_REVISION: ${{ needs.validate.outputs.release_revision }}
+      INKLING_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
     steps:
       - name: Check for the optional Gitee token
         id: mirror
@@ -422,6 +460,8 @@ jobs:
         if: steps.mirror.outputs.enabled == 'true'
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Download canonical public assets and install minisign
@@ -431,7 +471,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends minisign
-          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+          gh release download "$MIRROR_RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
             --pattern '*' --dir target/release-assets
 
       - name: Verify and mirror selected exact release assets
@@ -440,4 +480,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
         run: |
-          python3 scripts/prepare-release.py mirror-gitee --tag "$GITHUB_REF_NAME" --directory target/release-assets
+          python3 scripts/prepare-release.py mirror-gitee --tag "$MIRROR_RELEASE_TAG" \
+            --revision "$MIRROR_RELEASE_REVISION" --directory target/release-assets

@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
+import os
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -23,6 +26,8 @@ REVISION = "a" * 40
 TREE_HASH = "b" * 64
 BUILD_ID = "1234-1"
 VERSION = "1.2.3-beta.1"
+TAG = f"v{VERSION}"
+BRANCH_REVISION = "e" * 40
 
 
 class PrepareReleaseTests(unittest.TestCase):
@@ -184,6 +189,92 @@ class PrepareReleaseTests(unittest.TestCase):
             ]),
             [(1, 2, 3)],
         )
+
+
+class MirrorRepairTests(unittest.TestCase):
+    def setUp(self) -> None:
+        environment = patch.dict(os.environ, {
+            "GITHUB_ACTIONS": "true",
+            "GITHUB_REPOSITORY": release.REPO,
+            "GITHUB_EVENT_NAME": "workflow_dispatch",
+            "GITHUB_REF": "refs/heads/main",
+            "GITHUB_SHA": BRANCH_REVISION,
+            "INKLING_DEFAULT_BRANCH": "main",
+            "GITEE_TOKEN": "test-token",
+        }, clear=True)
+        environment.start()
+        self.addCleanup(environment.stop)
+
+    def test_default_branch_repair_uses_the_published_tags_version_and_commit(self) -> None:
+        manifest = f'[package]\nname = "inkling"\nversion = "{VERSION}"\n'
+        with (
+            patch.object(release, "git_output", side_effect=[BRANCH_REVISION, REVISION, manifest]) as git,
+            patch.object(release.subprocess, "run") as ancestor,
+            patch.object(release, "gh_api", side_effect=[
+                {"object": {"type": "commit", "sha": REVISION}},
+                {"tag_name": TAG, "draft": False, "prerelease": True},
+            ]),
+            redirect_stdout(io.StringIO()) as stdout,
+        ):
+            ancestor.return_value.returncode = 0
+            release.mirror_target(TAG, VERSION)
+        self.assertEqual(stdout.getvalue().strip(), REVISION)
+        git.assert_any_call("show", f"{REVISION}:Cargo.toml")
+        ancestor.assert_called_once_with(
+            ["git", "-C", str(release.ROOT), "merge-base", "--is-ancestor", REVISION, BRANCH_REVISION],
+            check=False,
+        )
+
+    def test_mirror_repair_rejects_invalid_ref_checkout_ancestor_and_version(self) -> None:
+        bad_manifest = '[package]\nname = "inkling"\nversion = "9.9.9"\n'
+        cases = (
+            ({"GITHUB_REF": "refs/heads/feature"}, [BRANCH_REVISION], 0, "default branch"),
+            ({"GITHUB_EVENT_NAME": "push"}, [BRANCH_REVISION], 0, "default branch"),
+            ({}, ["f" * 40], 0, "exact workflow revision"),
+            ({}, [BRANCH_REVISION, REVISION], 1, "not an ancestor"),
+            ({}, [BRANCH_REVISION, REVISION, bad_manifest], 0, "does not match its Cargo.toml"),
+        )
+        for environment, git_output, branch_status, reason in cases:
+            with (
+                self.subTest(reason=reason),
+                patch.dict(os.environ, environment),
+                patch.object(release, "git_output", side_effect=git_output),
+                patch.object(release.subprocess, "run") as ancestor,
+                patch.object(release, "gh_api") as github,
+                self.assertRaisesRegex(ValueError, reason),
+            ):
+                ancestor.return_value.returncode = branch_status
+                release.mirror_target(TAG, VERSION)
+            github.assert_not_called()
+
+    def test_tag_movement_after_validation_prevents_mirroring(self) -> None:
+        with (
+            patch.object(release, "mirror_revision", return_value=BRANCH_REVISION),
+            patch.object(release, "verify") as verify,
+            patch.object(release.release_gitee, "mirror") as mirror,
+            self.assertRaisesRegex(ValueError, "tag moved after mirror validation"),
+        ):
+            release.mirror_gitee(Path("verified-assets"), TAG, VERSION, REVISION)
+        verify.assert_not_called()
+        mirror.assert_not_called()
+
+    def test_same_release_can_be_mirrored_from_a_tag_push_or_manual_tag(self) -> None:
+        for event in ("push", "workflow_dispatch"):
+            with (
+                self.subTest(event=event),
+                patch.dict(os.environ, GITHUB_REF=f"refs/tags/{TAG}",
+                           GITHUB_EVENT_NAME=event, GITHUB_SHA=REVISION),
+                patch.object(release, "git_output", return_value=REVISION),
+                patch.object(release, "release_version", return_value=VERSION),
+                patch.object(release, "verify", return_value={}),
+                patch.object(release, "gh_api", side_effect=[
+                    {"tag_name": TAG, "draft": False, "prerelease": True, "assets": []},
+                    {"object": {"type": "commit", "sha": REVISION}},
+                ]),
+                patch.object(release.release_gitee, "mirror") as mirror,
+            ):
+                release.mirror_gitee(Path("verified-assets"), TAG, VERSION, REVISION)
+            self.assertEqual(mirror.call_args.args[:4], (Path("verified-assets"), TAG, REVISION, True))
 
 
 if __name__ == "__main__":
