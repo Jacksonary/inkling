@@ -1549,6 +1549,7 @@ pub struct Inkling {
     /// Shift-Tab wrap through this list while the modal is open.
     preferences_tab_order: RefCell<Vec<PreferenceFocus>>,
     preferences_scroll: ScrollHandle,
+    preferences_shortcuts_scroll: ScrollHandle,
     reader: Option<ReaderHost>,
     outline_focus: FocusHandle,
     _outline_focus_events: Option<Subscription>,
@@ -10862,7 +10863,7 @@ impl Render for Inkling {
             .child(self.render_quick_open(window, cx))
             .child(self.render_image_preview(window, cx))
             .child(self.render_update_announcement())
-            .child(self.render_preferences_overlay(cx))
+            .child(self.render_preferences_overlay(window, cx))
             .children(self.render_workspace_picker_overlay(window, cx))
             .children(self.render_sidebar_overlays(window, cx))
             .children(self.render_tab_overflow_overlay(window, cx))
@@ -23640,6 +23641,17 @@ mod tests {
         assert!(panel.left() >= px(24.) && panel.top() >= px(24.));
         assert!(help.bottom() > panel.bottom(), "short window: {panel:?}");
 
+        let scroll_area = cx.debug_bounds("preferences-scroll-area").unwrap();
+        assert!(scroll_area.top() >= header.bottom(), "{scroll_area:?}");
+        assert!(scroll_area.bottom() <= panel.bottom(), "{scroll_area:?}");
+        let settings_max_offset = view.read_with(&cx.cx, |app, _| {
+            f32::from(app.preferences_scroll.max_offset().y)
+        });
+        assert!(
+            settings_max_offset > 0.,
+            "short settings window must scroll: {settings_max_offset}"
+        );
+
         let license = cx.debug_bounds("preferences-about-license").unwrap();
         assert!(license.bottom() > panel.bottom());
         let about_stops = view.read_with(&cx.cx, |app, _| {
@@ -23717,6 +23729,14 @@ mod tests {
         assert!(scrolled_help.bottom() < panel.bottom());
         assert!(scrolled_help.top() >= header.bottom());
 
+        // Scrolling to the end must bring the final group fully into the
+        // viewport instead of leaving it clipped by the panel.
+        scroll(&mut cx, -px(4000.));
+        let license = cx.debug_bounds("preferences-about-license").unwrap();
+        assert!(license.top() >= header.bottom(), "{license:?}");
+        assert!(license.bottom() <= panel.bottom(), "{license:?}");
+        scroll(&mut cx, px(4000.));
+
         if crate::update::is_configured() {
             scroll(&mut cx, -px(1000.));
             let version = cx.debug_bounds("preferences-update-version").unwrap();
@@ -23741,6 +23761,36 @@ mod tests {
         let panel = cx.debug_bounds("preferences-panel").unwrap();
         assert!(list.top() >= header.bottom());
         assert!(list.bottom() <= panel.bottom());
+        let shortcuts_area = cx
+            .debug_bounds("preferences-shortcuts-scroll-area")
+            .unwrap();
+        assert!(
+            shortcuts_area.top() >= header.bottom(),
+            "{shortcuts_area:?}"
+        );
+        assert!(
+            shortcuts_area.bottom() <= panel.bottom(),
+            "{shortcuts_area:?}"
+        );
+        let shortcuts_max_offset = view.read_with(&cx.cx, |app, _| {
+            f32::from(app.preferences_shortcuts_scroll.max_offset().y)
+        });
+        assert!(
+            shortcuts_max_offset > 0.,
+            "shortcuts page must scroll in a short window: {shortcuts_max_offset}"
+        );
+        cx.simulate_event(gpui::ScrollEvent {
+            position: list.center(),
+            delta: gpui::ScrollDelta::Pixels(point(px(0.), -px(1000.))),
+            modifiers: Default::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
+        });
+        settle_app(&mut cx);
+        let shortcuts_offset = view.read_with(&cx.cx, |app, _| {
+            f32::from(app.preferences_shortcuts_scroll.offset().y)
+        });
+        assert!(shortcuts_offset < 0., "shortcuts page did not scroll");
         let back = cx.debug_bounds("preferences-back").unwrap();
         cx.simulate_click(back.center(), Default::default());
         settle_app(&mut cx);

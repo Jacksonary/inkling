@@ -22,7 +22,11 @@ impl Inkling {
             };
     }
 
-    pub(super) fn render_preferences_overlay(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    pub(super) fn render_preferences_overlay(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         if !self.preferences_visible {
             return div().into_any_element();
         }
@@ -136,9 +140,9 @@ impl Inkling {
                                 ),
                         )
                         .child(if shortcuts {
-                            self.render_preference_shortcuts()
+                            self.render_preference_shortcuts(window, cx)
                         } else {
-                            self.render_preferences_contents(cx)
+                            self.render_preferences_contents(window, cx)
                         }),
                     px(header::editor_header_height()),
                 ),
@@ -153,13 +157,39 @@ impl Inkling {
         cx: &mut Context<Self>,
     ) {
         self.preferences_shortcuts_visible = visible;
+        if visible {
+            self.preferences_shortcuts_scroll
+                .set_offset(Point::default());
+        }
         window.focus(&self.preferences_focus, cx);
         cx.notify();
     }
 
-    pub(super) fn render_preferences_contents(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        div()
+    pub(super) fn render_preferences_contents(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let scrollbar = crate::editor::scrollbar::vertical_scrollbar(
+            "preferences-scrollbar",
+            cx.entity(),
+            crate::editor::theme::DocumentPalette::for_window(window),
+            |this, _| {
+                let offset = -f32::from(this.preferences_scroll.offset().y);
+                let max_offset = f32::from(this.preferences_scroll.max_offset().y);
+                (offset.max(0.), max_offset.max(0.))
+            },
+            |this, offset, _window, _cx| {
+                this.preferences_scroll
+                    .set_offset(point(px(0.), -px(offset)));
+            },
+            |_, _, _| {},
+        );
+        let contents = div()
             .id("preferences-contents")
+            .debug_selector(|| "preferences-contents".to_owned())
+            .flex_1()
+            .min_w_0()
             .min_h_0()
             .overflow_y_scroll()
             .track_scroll(&self.preferences_scroll)
@@ -358,7 +388,16 @@ impl Inkling {
                 ),
             ))
             .children(self.render_update_preferences(cx))
-            .child(self.render_about_preferences(cx))
+            .child(self.render_about_preferences(cx));
+        div()
+            .id("preferences-scroll-area")
+            .debug_selector(|| "preferences-scroll-area".to_owned())
+            .relative()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .child(contents)
+            .child(scrollbar)
             .into_any_element()
     }
 
@@ -529,7 +568,11 @@ impl Inkling {
             .child(keys)
     }
 
-    pub(super) fn render_preference_shortcuts(&self) -> gpui::AnyElement {
+    pub(super) fn render_preference_shortcuts(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         let mut groups = Vec::<(_, Vec<_>)>::new();
         for &command in Command::ALL {
             let keys = command.shortcut();
@@ -544,11 +587,29 @@ impl Inkling {
                 groups.push((group, vec![entry]));
             }
         }
-        div()
+        let scrollbar = crate::editor::scrollbar::vertical_scrollbar(
+            "preferences-shortcuts-scrollbar",
+            cx.entity(),
+            crate::editor::theme::DocumentPalette::for_window(window),
+            |this, _| {
+                let offset = -f32::from(this.preferences_shortcuts_scroll.offset().y);
+                let max_offset = f32::from(this.preferences_shortcuts_scroll.max_offset().y);
+                (offset.max(0.), max_offset.max(0.))
+            },
+            |this, offset, _window, _cx| {
+                this.preferences_shortcuts_scroll
+                    .set_offset(point(px(0.), -px(offset)));
+            },
+            |_, _, _| {},
+        );
+        let contents = div()
             .id("preferences-shortcuts-contents")
             .debug_selector(|| "preferences-shortcuts-contents".to_owned())
+            .flex_1()
+            .min_w_0()
             .min_h_0()
             .overflow_y_scroll()
+            .track_scroll(&self.preferences_shortcuts_scroll)
             .flex()
             .flex_col()
             .gap_3()
@@ -564,7 +625,16 @@ impl Inkling {
                         },
                     )),
                 )
-            }))
+            }));
+        div()
+            .id("preferences-shortcuts-scroll-area")
+            .debug_selector(|| "preferences-shortcuts-scroll-area".to_owned())
+            .relative()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .child(contents)
+            .child(scrollbar)
             .into_any_element()
     }
 

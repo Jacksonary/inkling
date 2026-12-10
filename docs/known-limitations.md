@@ -7,7 +7,7 @@
 - 公开 macOS 包默认是 **ad-hoc 签名**，没有 Developer ID、hardened runtime 或 notarization；Gatekeeper 可能阻止首次启动。
 - Windows 包默认**未签名**，SmartScreen 可能拦截；只有便携 ZIP，没有安装器和文件关联。
 - Linux 只有 tar.gz，没有 `.deb` / AppImage / Flatpak，也没有包级签名。
-- 未签名的 macOS 安装不能使用应用内「Install and Restart」，需要手动替换应用。
+- ad-hoc 签名的 macOS 包现在可以使用应用内「Install and Restart」：应用会校验 minisign manifest 与 SHA-256、固定 bundle identifier/版本，并要求候选包通过 `codesign --verify --strict`。仍建议手动替换应用，首次启动也可能需要 Gatekeeper 手动放行。Developer ID 签名并公证的包继续走严格的 Developer ID 与 designated requirement 校验；完全未签名的包不能应用内安装，需要手动替换。
 - 仓库当前是 `0.0.1-alpha` 系列，接口、文件格式和发布方式仍可能变化。
 
 ## 编辑器

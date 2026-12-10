@@ -1,4 +1,4 @@
-//! User-authorized replacement of a writable, notarized Inkling app bundle.
+//! User-authorized replacement of a writable, signed Inkling app bundle.
 
 use super::{
     AvailableUpdate, MAX_MANIFEST_BYTES, MAX_SIGNATURE_BYTES, PUBLIC_KEY, Target, UpdateError,
@@ -25,6 +25,7 @@ const DATA_DIR_ENV: &str = "INKLING_DATA_DIR";
 const STAGE_PREFIX: &str = ".inkling-install-";
 const MAX_TICKET_BYTES: u64 = 4 * (MAX_MANIFEST_BYTES + MAX_SIGNATURE_BYTES) + 4096;
 const AUTHORIZATION: &[u8] = b"Inkling install and restart\n";
+const BUNDLE_IDENTIFIER: &str = "local.inkling.app";
 const DEVELOPER_ID: &str =
     "anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists";
 
@@ -359,6 +360,80 @@ fn verify_apple_signature(bundle: &Path, requirement: &str) -> Result<(), Instal
     Ok(())
 }
 
+/// Ad-hoc signatures are valid signatures without a Developer ID chain.
+/// `--deep` is intentionally omitted here; the bundle seal is still verified.
+fn verify_bundle_signature(bundle: &Path) -> Result<(), InstallError> {
+    tool(
+        "/usr/bin/codesign",
+        &[
+            OsStr::new("--verify"),
+            OsStr::new("--strict"),
+            bundle.as_os_str(),
+        ],
+        Duration::from_secs(30),
+    )?;
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SignatureKind {
+    DeveloperId,
+    AdHoc,
+    Other,
+}
+
+/// Parse `codesign -dv --verbose=2` output. `tool` merges stdout and stderr,
+/// so the informational lines appear in one stream.
+fn classify_codesign_details(details: &str) -> SignatureKind {
+    let mut adhoc = false;
+    let mut saw_team_identifier = false;
+    let mut team_identifier = false;
+    let mut developer_id_authority = false;
+    for line in details.lines().map(str::trim) {
+        if let Some(value) = line.strip_prefix("Signature=") {
+            adhoc |= value.eq_ignore_ascii_case("adhoc");
+        } else if let Some(value) = line.strip_prefix("TeamIdentifier=") {
+            saw_team_identifier = true;
+            let value = value.trim();
+            team_identifier |= !value.is_empty() && !value.eq_ignore_ascii_case("not set");
+        } else if line.starts_with("Authority=Developer ID Application:") {
+            developer_id_authority = true;
+        }
+    }
+    if adhoc || (saw_team_identifier && !team_identifier) {
+        SignatureKind::AdHoc
+    } else if team_identifier && developer_id_authority {
+        SignatureKind::DeveloperId
+    } else {
+        SignatureKind::Other
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SignaturePolicy {
+    DeveloperId,
+    AdHoc,
+}
+
+/// A verified Developer ID bundle always uses the strict path. Otherwise only
+/// an explicit ad-hoc signature (or absent team identifier) may downgrade.
+fn publisher_policy(developer_id_verified: bool, details: &str) -> Option<SignaturePolicy> {
+    if developer_id_verified {
+        Some(SignaturePolicy::DeveloperId)
+    } else {
+        match classify_codesign_details(details) {
+            SignatureKind::AdHoc => Some(SignaturePolicy::AdHoc),
+            SignatureKind::DeveloperId | SignatureKind::Other => None,
+        }
+    }
+}
+
+struct Publisher {
+    identifier: String,
+    policy: SignaturePolicy,
+    designated: Option<String>,
+}
+
 fn plist_value(bundle: &Path, key: &str) -> Result<String, InstallError> {
     tool(
         "/usr/bin/plutil",
@@ -375,65 +450,109 @@ fn plist_value(bundle: &Path, key: &str) -> Result<String, InstallError> {
     .map(|result| result.trim_end_matches(['\n', '\r']).to_owned())
 }
 
-fn current_publisher(bundle: &Path) -> Result<(String, String), InstallError> {
-    verify_apple_signature(bundle, DEVELOPER_ID)?;
-    if plist_value(bundle, "InklingReleaseVersion")? != current_version().to_string()
-        || plist_value(bundle, "CFBundleExecutable")? != "Inkling"
-    {
-        return Err(InstallError::Changed);
-    }
+fn designated_requirement(bundle: &Path) -> Result<String, InstallError> {
     let requirements = tool(
         "/usr/bin/codesign",
         &[OsStr::new("-dr"), OsStr::new("-"), bundle.as_os_str()],
         Duration::from_secs(10),
     )?;
-    let designated = requirements
+    requirements
         .lines()
         .find_map(|line| line.strip_prefix("designated => "))
         .filter(|value| !value.is_empty())
-        .ok_or(InstallError::Verification("publisher requirement"))?;
-    // Require both bundles to satisfy the designated requirement and the
-    // separate Developer ID requirement. Ad-hoc and Mac App Store installs
-    // have a different update path.
-    verify_apple_signature(bundle, designated)?;
-    Ok((
-        designated.into(),
-        plist_value(bundle, "CFBundleIdentifier")?,
-    ))
+        .map(str::to_owned)
+        .ok_or(InstallError::Verification("publisher requirement"))
+}
+
+fn current_publisher(bundle: &Path) -> Result<Publisher, InstallError> {
+    if plist_value(bundle, "InklingReleaseVersion")? != current_version().to_string()
+        || plist_value(bundle, "CFBundleExecutable")? != "Inkling"
+    {
+        return Err(InstallError::Changed);
+    }
+    let identifier = plist_value(bundle, "CFBundleIdentifier")?;
+    match verify_apple_signature(bundle, DEVELOPER_ID) {
+        Ok(()) => {
+            let designated = designated_requirement(bundle)?;
+            // Require both bundles to satisfy the designated requirement and
+            // the separate Developer ID requirement.
+            verify_apple_signature(bundle, &designated)?;
+            Ok(Publisher {
+                identifier,
+                policy: SignaturePolicy::DeveloperId,
+                designated: Some(designated),
+            })
+        }
+        Err(developer_id_error) => {
+            let details = tool(
+                "/usr/bin/codesign",
+                &[
+                    OsStr::new("-dv"),
+                    OsStr::new("--verbose=2"),
+                    bundle.as_os_str(),
+                ],
+                Duration::from_secs(10),
+            )?;
+            if publisher_policy(false, &details) != Some(SignaturePolicy::AdHoc) {
+                return Err(developer_id_error);
+            }
+            // Ad-hoc builds cannot prove a publisher chain, so the fixed
+            // product identifier carries the identity check.
+            if identifier != BUNDLE_IDENTIFIER {
+                return Err(InstallError::Verification("bundle identifier"));
+            }
+            Ok(Publisher {
+                identifier,
+                policy: SignaturePolicy::AdHoc,
+                designated: None,
+            })
+        }
+    }
 }
 
 fn verify_candidate(
     bundle: &Path,
-    publisher: &(String, String),
+    publisher: &Publisher,
     version: &Version,
 ) -> Result<(), InstallError> {
     bundle_identity(bundle)?;
-    verify_apple_signature(bundle, DEVELOPER_ID)?;
-    verify_apple_signature(bundle, &publisher.0)?;
-    if plist_value(bundle, "CFBundleIdentifier")? != publisher.1
+    match publisher.policy {
+        SignaturePolicy::DeveloperId => {
+            verify_apple_signature(bundle, DEVELOPER_ID)?;
+            let designated = publisher
+                .designated
+                .as_deref()
+                .ok_or(InstallError::Verification("publisher requirement"))?;
+            verify_apple_signature(bundle, designated)?;
+        }
+        SignaturePolicy::AdHoc => verify_bundle_signature(bundle)?,
+    }
+    if plist_value(bundle, "CFBundleIdentifier")? != publisher.identifier
         || plist_value(bundle, "CFBundleExecutable")? != "Inkling"
         || plist_value(bundle, "InklingReleaseVersion")? != version.to_string()
     {
         return Err(InstallError::Verification("bundle identity or version"));
     }
-    let assessment = tool(
-        "/usr/sbin/spctl",
-        &[
-            OsStr::new("--assess"),
-            OsStr::new("--type"),
-            OsStr::new("execute"),
-            OsStr::new("--ignore-cache"),
-            OsStr::new("--no-cache"),
-            OsStr::new("-vv"),
-            bundle.as_os_str(),
-        ],
-        Duration::from_secs(30),
-    )?;
-    if !assessment
-        .lines()
-        .any(|line| line == "source=Notarized Developer ID")
-    {
-        return Err(InstallError::Verification("Apple notarization"));
+    if publisher.policy == SignaturePolicy::DeveloperId {
+        let assessment = tool(
+            "/usr/sbin/spctl",
+            &[
+                OsStr::new("--assess"),
+                OsStr::new("--type"),
+                OsStr::new("execute"),
+                OsStr::new("--ignore-cache"),
+                OsStr::new("--no-cache"),
+                OsStr::new("-vv"),
+                bundle.as_os_str(),
+            ],
+            Duration::from_secs(30),
+        )?;
+        if !assessment
+            .lines()
+            .any(|line| line == "source=Notarized Developer ID")
+        {
+            return Err(InstallError::Verification("Apple notarization"));
+        }
     }
     Ok(())
 }
@@ -784,6 +903,73 @@ mod tests {
     use super::*;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::symlink;
+
+    const ADHOC_DETAILS: &str = "\
+Executable=/Applications/Inkling.app/Contents/MacOS/Inkling
+Identifier=local.inkling.app
+Format=app bundle with Mach-O thin (arm64)
+Signature=adhoc
+TeamIdentifier=not set
+";
+    const DEVELOPER_ID_DETAILS: &str = "\
+Executable=/Applications/Inkling.app/Contents/MacOS/Inkling
+Identifier=local.inkling.app
+Authority=Developer ID Application: Example Corp (ABCDE12345)
+Authority=Developer ID Certification Authority
+Authority=Apple Root CA
+Signature=Developer ID Application: Example Corp (ABCDE12345)
+TeamIdentifier=ABCDE12345
+";
+
+    #[test]
+    fn macos_signature_details_classify_adhoc_and_developer_id() {
+        assert_eq!(
+            classify_codesign_details(ADHOC_DETAILS),
+            SignatureKind::AdHoc
+        );
+        assert_eq!(
+            classify_codesign_details("Signature=adhoc\n"),
+            SignatureKind::AdHoc
+        );
+        assert_eq!(
+            classify_codesign_details(DEVELOPER_ID_DETAILS),
+            SignatureKind::DeveloperId
+        );
+        // A team identifier without a Developer ID authority (Mac App Store
+        // or a private certificate) keeps the strict path unavailable.
+        assert_eq!(
+            classify_codesign_details(
+                "Authority=Apple Distribution: Example (ABCDE12345)\nTeamIdentifier=ABCDE12345\n"
+            ),
+            SignatureKind::Other
+        );
+        assert_eq!(classify_codesign_details(""), SignatureKind::Other);
+        assert_eq!(
+            classify_codesign_details("TeamIdentifier=not set\n"),
+            SignatureKind::AdHoc
+        );
+    }
+
+    #[test]
+    fn macos_publisher_policy_keeps_developer_id_strict() {
+        assert_eq!(
+            publisher_policy(true, ADHOC_DETAILS),
+            Some(SignaturePolicy::DeveloperId)
+        );
+        assert_eq!(publisher_policy(false, DEVELOPER_ID_DETAILS), None);
+        assert_eq!(
+            publisher_policy(false, ADHOC_DETAILS),
+            Some(SignaturePolicy::AdHoc)
+        );
+        assert_eq!(publisher_policy(false, ""), None);
+        assert_eq!(
+            publisher_policy(
+                false,
+                "Authority=Apple Distribution: Example (ABCDE12345)\nTeamIdentifier=ABCDE12345\n"
+            ),
+            None
+        );
+    }
 
     #[test]
     fn macos_relaunch_passes_custom_data_dir_as_one_launchservices_argument() {

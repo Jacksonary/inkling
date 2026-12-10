@@ -569,6 +569,7 @@ impl Inkling {
             preferences_focus_handles: RefCell::new(BTreeMap::new()),
             preferences_tab_order: RefCell::new(Vec::new()),
             preferences_scroll: ScrollHandle::new(),
+            preferences_shortcuts_scroll: ScrollHandle::new(),
             reader: None,
             outline_focus,
             _outline_focus_events: None,

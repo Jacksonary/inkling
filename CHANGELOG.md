@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.0.1-alpha.8
+
+- Discover GitHub releases through the `releases.atom` feed instead of the
+  unauthenticated API, so update checks no longer fail when the 60-request
+  hourly API budget is exhausted.
+- Allow in-app installation for ad-hoc-signed macOS builds while still
+  requiring the signed update manifest, archive SHA-256, bundle identity, and
+  a strict code-signature check; Developer ID builds keep the stricter
+  notarized path.
+- Make the settings and shortcut panels scroll with a visible scrollbar when
+  their content exceeds the window.
+
 ## 0.0.1-alpha.7
 
 - Fix Linux-only Clippy diagnostics so the release package job's strict lint

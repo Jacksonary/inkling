@@ -34,6 +34,8 @@ const MAX_ASSET_REDIRECTS: usize = 3;
 const RELEASES_PER_PAGE: usize = 100;
 const MAX_RELEASE_PAGES: usize = 3;
 const MAX_LIST_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_ATOM_BYTES: u64 = 1024 * 1024;
+const MAX_ATOM_ENTRIES: usize = 100;
 const MAX_MANIFEST_BYTES: u64 = 32 * 1024;
 const MAX_SIGNATURE_BYTES: u64 = 8 * 1024;
 const MAX_ARTIFACT_BYTES: u64 = 512 * 1024 * 1024;
@@ -196,6 +198,15 @@ struct Release {
     prerelease: bool,
 }
 
+fn parse_tag_version(tag: &str) -> Option<Version> {
+    let text = tag.strip_prefix('v')?;
+    let version = Version::parse(text).ok()?;
+    if text.is_empty() || !version.build.is_empty() || version.to_string() != text {
+        return None;
+    }
+    Some(version)
+}
+
 fn select_release(releases: Vec<Release>, current: &Version, channel: Channel) -> Option<Version> {
     releases
         .into_iter()
@@ -203,11 +214,8 @@ fn select_release(releases: Vec<Release>, current: &Version, channel: Channel) -
             if release.draft {
                 return None;
             }
-            let text = release.tag_name.strip_prefix('v')?;
-            let version = Version::parse(text).ok()?;
-            if !version.build.is_empty()
-                || version.to_string() != text
-                || release.prerelease == version.pre.is_empty()
+            let version = parse_tag_version(&release.tag_name)?;
+            if release.prerelease == version.pre.is_empty()
                 || !channel.accepts(&version)
                 || !version.cmp_precedence(current).is_gt()
             {
@@ -377,6 +385,296 @@ impl Source {
     }
 }
 
+/// GitHub serves the release feed from its web tier, so it is not subject to
+/// the unauthenticated REST API's hourly quota.
+fn github_release_feed() -> Url {
+    Url::parse(&format!("https://github.com/{GITHUB_REPO}/releases.atom"))
+        .expect("canonical release feed URL")
+}
+
+#[derive(Debug)]
+struct AtomEntry {
+    version: Version,
+    updated: String,
+}
+
+/// Local name of an XML start tag without its optional namespace prefix.
+fn local_element_name(tag: &str) -> &str {
+    let end = tag
+        .find(|ch: char| ch.is_ascii_whitespace() || matches!(ch, '/' | '>'))
+        .unwrap_or(tag.len());
+    let qualified = &tag[..end];
+    qualified
+        .rsplit_once(':')
+        .map_or(qualified, |(_, local)| local)
+}
+
+/// Byte index of the `>` ending a start tag, plus whether it is self-closing.
+fn tag_end(xml: &str, start: usize) -> Option<(usize, bool)> {
+    let mut quote = None;
+    for (offset, ch) in xml[start + 1..].char_indices() {
+        match quote {
+            Some(expected) if ch == expected => quote = None,
+            Some(_) => {}
+            None if matches!(ch, '"' | '\'') => quote = Some(ch),
+            None if ch == '>' => {
+                let end = start + 1 + offset;
+                let before = &xml[start + 1..end];
+                return Some((end, before.trim_end().ends_with('/')));
+            }
+            None => {}
+        }
+    }
+    None
+}
+
+/// Find an opening element by local name. Returns the tag start, the content
+/// start (after `>`), and whether the element closes itself.
+fn find_open_element(xml: &str, name: &str) -> Option<(usize, usize, bool)> {
+    let mut search = 0;
+    while let Some(offset) = xml[search..].find('<') {
+        let start = search + offset;
+        let tag = &xml[start + 1..];
+        if tag.starts_with('!') || tag.starts_with('?') || tag.starts_with('/') {
+            search = start + 1;
+            continue;
+        }
+        if local_element_name(tag) == name {
+            let (end, self_closing) = tag_end(xml, start)?;
+            return Some((start, end + 1, self_closing));
+        }
+        search = start + 1;
+    }
+    None
+}
+
+fn find_close_element(xml: &str, from: usize, name: &str) -> Option<usize> {
+    let mut search = from;
+    while let Some(offset) = xml[search..].find("</") {
+        let start = search + offset;
+        if local_element_name(&xml[start + 2..]) == name {
+            return Some(start);
+        }
+        search = start + 2;
+    }
+    None
+}
+
+fn element_inner<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
+    let (_, content, self_closing) = find_open_element(xml, name)?;
+    if self_closing {
+        return Some("");
+    }
+    let close = find_close_element(xml, content, name)?;
+    Some(&xml[content..close])
+}
+
+/// Attribute text of each open element matching `name`, in document order.
+fn element_attributes<'a>(xml: &'a str, name: &str) -> Vec<&'a str> {
+    let mut attributes = Vec::new();
+    let mut search = 0;
+    while let Some(offset) = xml[search..].find('<') {
+        let start = search + offset;
+        let tag = &xml[start + 1..];
+        if tag.starts_with('!') || tag.starts_with('?') || tag.starts_with('/') {
+            search = start + 1;
+            continue;
+        }
+        let name_end = tag
+            .find(|ch: char| ch.is_ascii_whitespace() || matches!(ch, '/' | '>'))
+            .unwrap_or(tag.len());
+        if local_element_name(&tag[..name_end]) != name {
+            search = start + 1;
+            continue;
+        }
+        let Some((end, _)) = tag_end(xml, start) else {
+            break;
+        };
+        attributes.push(&xml[start + 1 + name_end..end]);
+        search = end + 1;
+    }
+    attributes
+}
+
+fn attribute(attributes: &str, wanted: &str) -> Option<String> {
+    let mut rest = attributes;
+    loop {
+        rest = rest.trim_start();
+        if rest.is_empty() || rest.starts_with('/') {
+            return None;
+        }
+        let equals = rest.find('=')?;
+        let key = rest[..equals].trim_end();
+        let value = rest[equals + 1..].trim_start();
+        let (raw, consumed) = if let Some(inner) = value.strip_prefix('"') {
+            let end = inner.find('"')?;
+            (&inner[..end], end + 2)
+        } else if let Some(inner) = value.strip_prefix('\'') {
+            let end = inner.find('\'')?;
+            (&inner[..end], end + 2)
+        } else {
+            let end = value
+                .find(|ch: char| ch.is_ascii_whitespace() || ch == '>')
+                .unwrap_or(value.len());
+            (&value[..end], end)
+        };
+        if key == wanted {
+            return Some(decode_entities(raw));
+        }
+        rest = &value[consumed..];
+    }
+}
+
+fn decode_entities(text: &str) -> String {
+    let mut decoded = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(position) = rest.find('&') {
+        decoded.push_str(&rest[..position]);
+        let candidate = &rest[position..];
+        if let Some(end) = candidate.find(';')
+            && let Some(ch) = decode_entity(&candidate[1..end])
+        {
+            decoded.push(ch);
+            rest = &candidate[end + 1..];
+            continue;
+        }
+        decoded.push('&');
+        rest = &candidate[1..];
+    }
+    decoded.push_str(rest);
+    decoded
+}
+
+fn decode_entity(entity: &str) -> Option<char> {
+    match entity {
+        "amp" => Some('&'),
+        "lt" => Some('<'),
+        "gt" => Some('>'),
+        "quot" => Some('"'),
+        "apos" => Some('\''),
+        _ => {
+            let number = entity.strip_prefix('#')?;
+            let value = if let Some(hex) = number
+                .strip_prefix('x')
+                .or_else(|| number.strip_prefix('X'))
+            {
+                u32::from_str_radix(hex, 16).ok()?
+            } else {
+                number.parse().ok()?
+            };
+            char::from_u32(value)
+        }
+    }
+}
+
+fn tag_from_identifier(identifier: &str) -> Option<String> {
+    let segment = identifier.rsplit('/').next()?.trim();
+    (segment.starts_with('v') && segment.len() > 1).then(|| segment.to_owned())
+}
+
+fn tag_from_href(href: &str) -> Option<String> {
+    let base = Url::parse("https://github.com/").ok()?;
+    let url = base.join(href).ok()?;
+    if url.scheme() != "https" || url.host_str() != Some("github.com") {
+        return None;
+    }
+    let segments: Vec<_> = url.path_segments()?.collect();
+    let position = segments.iter().position(|segment| *segment == "tag")?;
+    let tag = *segments.get(position + 1)?;
+    (tag.starts_with('v') && tag.len() > 1).then(|| tag.to_owned())
+}
+
+fn tag_from_title(title: &str) -> Option<String> {
+    title.split_whitespace().find_map(|word| {
+        let word = word.trim_matches(|ch: char| {
+            !(ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '+'))
+        });
+        parse_tag_version(word).map(|_| word.to_owned())
+    })
+}
+
+fn atom_entry_version(entry: &str) -> Option<Version> {
+    let tag = element_inner(entry, "id")
+        .map(|identifier| decode_entities(identifier.trim()))
+        .and_then(|identifier| tag_from_identifier(&identifier))
+        .or_else(|| {
+            element_attributes(entry, "link")
+                .into_iter()
+                .find_map(|attributes| {
+                    if attribute(attributes, "rel")
+                        .is_some_and(|rel| !rel.eq_ignore_ascii_case("alternate"))
+                    {
+                        return None;
+                    }
+                    tag_from_href(&attribute(attributes, "href")?)
+                })
+        })
+        .or_else(|| {
+            element_inner(entry, "title")
+                .map(decode_entities)
+                .and_then(|title| tag_from_title(&title))
+        })?;
+    parse_tag_version(&tag)
+}
+
+fn parse_atom_feed(bytes: &[u8]) -> Result<Vec<AtomEntry>, UpdateError> {
+    let text = std::str::from_utf8(bytes).map_err(|_| UpdateError::InvalidResponse)?;
+    let (_, feed_content, self_closing) =
+        find_open_element(text, "feed").ok_or(UpdateError::InvalidResponse)?;
+    if self_closing {
+        return Err(UpdateError::InvalidResponse);
+    }
+    let feed_end =
+        find_close_element(text, feed_content, "feed").ok_or(UpdateError::InvalidResponse)?;
+    let feed = &text[feed_content..feed_end];
+
+    let mut entries = Vec::new();
+    let mut scanned = 0;
+    let mut rest = feed;
+    while let Some((_, content, self_closing)) = find_open_element(rest, "entry") {
+        scanned += 1;
+        if scanned > MAX_ATOM_ENTRIES {
+            return Err(UpdateError::InvalidResponse);
+        }
+        if self_closing {
+            rest = &rest[content..];
+            continue;
+        }
+        let close =
+            find_close_element(rest, content, "entry").ok_or(UpdateError::InvalidResponse)?;
+        let entry = &rest[content..close];
+        if let Some(version) = atom_entry_version(entry) {
+            let updated = element_inner(entry, "updated")
+                .map(|updated| decode_entities(updated.trim()))
+                .unwrap_or_default();
+            entries.push(AtomEntry { version, updated });
+        }
+        rest = &rest[close..];
+    }
+    Ok(entries)
+}
+
+fn select_atom_candidates(
+    entries: Vec<AtomEntry>,
+    current: &Version,
+    channel: Channel,
+) -> Vec<Version> {
+    let mut candidates: Vec<AtomEntry> = entries
+        .into_iter()
+        .filter(|entry| {
+            channel.accepts(&entry.version) && entry.version.cmp_precedence(current).is_gt()
+        })
+        .collect();
+    candidates.sort_by(|left, right| {
+        right
+            .version
+            .cmp_precedence(&left.version)
+            .then_with(|| right.updated.cmp(&left.updated))
+    });
+    candidates.dedup_by(|left, right| left.version == right.version);
+    candidates.into_iter().map(|entry| entry.version).collect()
+}
+
 fn same_gitee_asset(from: &Url, next: &Url) -> bool {
     if from.host_str() != Some("gitee.com") {
         return false;
@@ -523,15 +821,138 @@ fn response_bytes(response: ureq::Response, limit: u64) -> Result<Vec<u8>, Updat
     Ok(bytes)
 }
 
+type Fetcher<'a> =
+    dyn FnMut(Url, Instant, &str, Option<Source>) -> Result<ureq::Response, UpdateError> + 'a;
+
 fn check_source(
     source: Source,
     channel: Channel,
     target: Target,
     current: &Version,
     public_key: &str,
-    get: &mut impl FnMut(Url, Instant, &str, Option<Source>) -> Result<ureq::Response, UpdateError>,
+    get: &mut Fetcher<'_>,
 ) -> Result<Option<AvailableUpdate>, UpdateError> {
     let deadline = Instant::now() + CHECK_TIMEOUT;
+    match source {
+        Source::Github => check_github(channel, target, current, public_key, deadline, get),
+        Source::Gitee => check_api_source(
+            Source::Gitee,
+            channel,
+            target,
+            current,
+            public_key,
+            deadline,
+            get,
+        ),
+    }
+}
+
+/// Prefer the Atom feed, which is not rate-limited like the REST API. Only a
+/// feed that cannot be fetched or parsed falls back to the API; a feed that
+/// lists candidates but has no published artifacts returns an explicit error.
+fn check_github(
+    channel: Channel,
+    target: Target,
+    current: &Version,
+    public_key: &str,
+    deadline: Instant,
+    get: &mut Fetcher<'_>,
+) -> Result<Option<AvailableUpdate>, UpdateError> {
+    let entries = match fetch_github_atom(deadline, &mut *get) {
+        Ok(entries) => entries,
+        Err(atom_error) => {
+            eprintln!(
+                "Inkling update check via releases.atom: {atom_error}. Trying the GitHub API."
+            );
+            return check_api_source(
+                Source::Github,
+                channel,
+                target,
+                current,
+                public_key,
+                deadline,
+                get,
+            )
+            .map_err(|api_error| UpdateError::Sources {
+                primary: Box::new(atom_error),
+                fallback: Box::new(api_error),
+            });
+        }
+    };
+    let candidates = select_atom_candidates(entries, current, channel);
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    let update = check_candidates(
+        Source::Github,
+        &candidates,
+        target,
+        public_key,
+        deadline,
+        get,
+    )?;
+    Ok(Some(update))
+}
+
+fn fetch_github_atom(
+    deadline: Instant,
+    get: &mut Fetcher<'_>,
+) -> Result<Vec<AtomEntry>, UpdateError> {
+    let response = get(
+        github_release_feed(),
+        deadline,
+        "application/atom+xml",
+        None,
+    )?;
+    parse_atom_feed(&response_bytes(response, MAX_ATOM_BYTES)?)
+}
+
+/// Try eligible versions newest first, skipping releases whose signed
+/// manifest or signature has not been published yet.
+fn check_candidates(
+    source: Source,
+    candidates: &[Version],
+    target: Target,
+    public_key: &str,
+    deadline: Instant,
+    get: &mut Fetcher<'_>,
+) -> Result<AvailableUpdate, UpdateError> {
+    let mut missing = None;
+    for version in candidates {
+        let mut fetch = |file: &str, limit: u64| -> Result<Vec<u8>, UpdateError> {
+            let response = get(
+                source.release_asset(version, file),
+                deadline,
+                "application/octet-stream",
+                Some(source),
+            )?;
+            response_bytes(response, limit)
+        };
+        let fetched = (|| -> Result<AvailableUpdate, UpdateError> {
+            let manifest = fetch(MANIFEST, MAX_MANIFEST_BYTES)?;
+            let signature = fetch(SIGNATURE, MAX_SIGNATURE_BYTES)?;
+            verify_manifest(&manifest, &signature, public_key, version.clone(), target)
+        })();
+        match fetched {
+            Ok(update) => return Ok(update),
+            Err(UpdateError::HttpStatus(404)) => missing = Some(UpdateError::HttpStatus(404)),
+            Err(error) => return Err(error),
+        }
+    }
+    // A parsed feed that listed only releases without artifacts is a real
+    // failure, not evidence that the running version is current.
+    Err(missing.unwrap_or(UpdateError::InvalidResponse))
+}
+
+fn check_api_source(
+    source: Source,
+    channel: Channel,
+    target: Target,
+    current: &Version,
+    public_key: &str,
+    deadline: Instant,
+    get: &mut Fetcher<'_>,
+) -> Result<Option<AvailableUpdate>, UpdateError> {
     let accept = match source {
         Source::Github => "application/vnd.github+json",
         Source::Gitee => "application/json",
@@ -556,7 +977,7 @@ fn check_source(
     let Some(version) = select_release(releases, current, channel) else {
         return Ok(None);
     };
-    let mut asset_bytes = |file, limit| {
+    let mut asset_bytes = |file: &str, limit: u64| -> Result<Vec<u8>, UpdateError> {
         let response = get(
             source.release_asset(&version, file),
             deadline,
