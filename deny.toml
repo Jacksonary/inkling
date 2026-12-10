@@ -1,0 +1,52 @@
+# Dependency policy for Inkling.
+# The project is Apache-2.0; third-party licenses are disclosed in third_party/.
+[advisories]
+version = 2
+# A yanked crate is reported, but does not fail the gate by itself.
+yanked = "warn"
+ignore = [
+  # Unmaintained dependencies with no fixed upgrade yet. They are tracked in
+  # the dependency review; no known vulnerability applies.
+  "RUSTSEC-2026-0192", # ttf-parser (unmaintained, direct dependency)
+  # Linux-only transitive dependencies. The macOS dependency graph does not
+  # contain zbus, so these entries are not exercised locally; Linux CI covers
+  # them. Remove each entry once the Linux graph drops the advisory.
+  "RUSTSEC-2026-0371", # zbus_names (unmaintained, Linux transitive)
+  "RUSTSEC-2026-0370", # zvariant (unmaintained, Linux transitive)
+  "RUSTSEC-2026-0372", # zvariant_derive (unmaintained, Linux transitive)
+]
+
+[licenses]
+version = 2
+confidence-threshold = 0.8
+allow = [
+  "0BSD",
+  "Apache-2.0",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "BSL-1.0",
+  "CC0-1.0",
+  "CDLA-Permissive-2.0",
+  "ISC",
+  "LGPL-2.1-or-later",
+  "MIT",
+  "MIT-0",
+  "MPL-2.0",
+  "Unicode-3.0",
+  "Unlicense",
+  "Zlib",
+]
+# Do not allow GPL-2.0-only. self_cell is Apache-2.0 OR GPL-2.0-only, so the
+# Apache-2.0 branch satisfies the policy.
+exceptions = []
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

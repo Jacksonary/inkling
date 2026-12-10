@@ -2,8 +2,8 @@
 
 use std::ops::Range;
 
+use super::prose;
 use gpui::{Bounds, Pixels, Point, point, px, size};
-use zorite_editor::prose;
 pub(super) use zorite_markdown::syntax::TableStyle;
 use zorite_markdown::syntax::{table_col_widths, table_marker_text, table_style_marker};
 
@@ -307,12 +307,11 @@ mod tests {
         viewport_width: f32,
     ) -> (Entity<Editor>, &'a mut VisualTestContext) {
         app.update(crate::editor::bind_keys);
-        let (view, cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
+        let (view, cx) = app.add_window_view(Editor::new);
         cx.simulate_resize(size(px(viewport_width), px(620.)));
         cx.update_window_entity(&view, |editor, window, cx| {
             window.activate_window();
             editor.load(source.to_owned(), window, cx);
-            editor.force_native_rich = true;
             editor.set_mode(Mode::Rich, window, cx);
             editor.focus(window, cx);
             assert_eq!(editor.rich_surface(), Some(RichSurface::Native));
@@ -540,6 +539,23 @@ mod tests {
         draw(cx);
     }
 
+    fn apply_style(
+        view: &Entity<Editor>,
+        cx: &mut VisualTestContext,
+        header: usize,
+        style: TableStyle,
+    ) {
+        cx.update_window_entity(view, |editor, window, cx| {
+            let target = editor
+                .last_painted_tables
+                .iter()
+                .find(|table| table.target.header == header)
+                .unwrap_or_else(|| panic!("header line {header} has a painted table"))
+                .target;
+            editor.apply_table_chrome(target, Change::Style(style), window, cx);
+        });
+    }
+
     fn grip(view: &Entity<Editor>, cx: &VisualTestContext, column: usize) -> Point<Pixels> {
         view.read_with(&cx.cx, |editor, _| {
             let (_, grip) = editor.last_painted_tables[0]
@@ -626,34 +642,54 @@ mod tests {
             assert_eq!(editor.last_painted_tables[0].widths, [93.5, 112.]);
             assert_eq!(editor.last_painted_tables[1].widths, [150., 70.]);
         });
-        #[cfg(debug_assertions)]
-        {
-            select_style(&view, cx, 8, 3);
-            let changed = text.replacen("table:header", "table:minimal", 1);
-            assert_eq!(source(&view, cx), changed);
-            view.read_with(&cx.cx, |editor, _| {
-                let table = editor
-                    .native_blocks
-                    .visual_for_line(&editor.blocks, 8)
-                    .unwrap();
-                assert_eq!(table.table_metadata.style, TableStyle::Minimal);
-                assert_eq!(
-                    table.table_metadata.widths.as_deref(),
-                    Some(&[150., 70.][..])
-                );
-            });
-            cx.simulate_keystrokes("ctrl-z");
-            assert_eq!(source(&view, cx), text);
-            assert!(!view.read_with(&cx.cx, |editor, _| editor.can_undo()));
-            cx.simulate_keystrokes("ctrl-shift-z");
-            assert_eq!(source(&view, cx), changed);
-            draw(cx);
-            select_style(&view, cx, 13, 1);
+        // Release builds cannot resolve debug-only menu hitboxes. Apply the
+        // same change the style item commits so marker rewriting and undo are
+        // still exercised in every profile.
+        apply_style(&view, cx, 8, TableStyle::Minimal);
+        let changed = text.replacen("table:header", "table:minimal", 1);
+        assert_eq!(source(&view, cx), changed);
+        view.read_with(&cx.cx, |editor, _| {
+            let table = editor
+                .native_blocks
+                .visual_for_line(&editor.blocks, 8)
+                .unwrap();
+            assert_eq!(table.table_metadata.style, TableStyle::Minimal);
             assert_eq!(
-                source(&view, cx),
-                changed.replacen("| C | D |", "<!-- table:striped -->\r\n| C | D |", 1)
+                table.table_metadata.widths.as_deref(),
+                Some(&[150., 70.][..])
             );
-        }
+        });
+        cx.simulate_keystrokes("ctrl-z");
+        assert_eq!(source(&view, cx), text);
+        assert!(!view.read_with(&cx.cx, |editor, _| editor.can_undo()));
+        cx.simulate_keystrokes("ctrl-shift-z");
+        assert_eq!(source(&view, cx), changed);
+        draw(cx);
+        apply_style(&view, cx, 13, TableStyle::Striped);
+        assert_eq!(
+            source(&view, cx),
+            changed.replacen("| C | D |", "<!-- table:striped -->\r\n| C | D |", 1)
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn native_table_chrome_style_menu_applies_the_clicked_style() {
+        let text = "Intro\n\n<!-- table:header cols=150,70 -->\n| A | B |\n|---|---|\n| x | y |\n";
+        let mut app = TestAppContext::single();
+        let (view, cx) = open(&mut app, text, 700.);
+        select_style(&view, cx, 3, 3);
+        assert_eq!(
+            source(&view, cx),
+            text.replacen("table:header", "table:minimal", 1)
+        );
+        view.read_with(&cx.cx, |editor, _| {
+            let table = editor
+                .native_blocks
+                .visual_for_line(&editor.blocks, 3)
+                .unwrap();
+            assert_eq!(table.table_metadata.style, TableStyle::Minimal);
+        });
     }
 
     #[test]
@@ -1327,14 +1363,14 @@ mod tests {
         let source = "| A | B |\n|---|---|\n| one | two |\n# Keep | this heading\n";
         let mut app = TestAppContext::single();
         app.update(crate::editor::bind_keys);
-        let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
+        let (view, cx) = app.add_window_view(Editor::new);
         cx.simulate_resize(size(px(640.), px(440.)));
         cx.update_window_entity(&view, |editor, window, cx| {
             window.activate_window();
             editor.load(source.to_owned(), window, cx);
             editor.set_mode(Mode::Source, window, cx);
         });
-        draw(&mut cx);
+        draw(cx);
         let position = view.read_with(&cx.cx, |editor, _| {
             let row = editor.last_rows.iter().find(|row| row.line == 3).unwrap();
             let bounds = editor.last_text_bounds.unwrap();
@@ -1349,7 +1385,7 @@ mod tests {
         });
         cx.simulate_mouse_down(position, MouseButton::Right, Default::default());
         cx.simulate_mouse_up(position, MouseButton::Right, Default::default());
-        draw(&mut cx);
+        draw(cx);
         view.read_with(&cx.cx, |editor, _| {
             assert!(editor.table_context_menu.is_none());
             assert!(editor.format_context_menu.is_some());

@@ -15,6 +15,8 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use url::Url;
 
+use crate::durability::{AtomicWriteOptions, Clobber, ParentSync, StagedWrite};
+
 const GITHUB_REPO: &str = "Jacksonary/inkling";
 const GITEE_REPO: &str = "weiguoliu/inkling";
 const MANIFEST: &str = "inkling-update.json";
@@ -669,18 +671,27 @@ fn persist_artifact(
     directory: &Path,
     input: impl Read,
 ) -> Result<PathBuf, UpdateError> {
-    let mut staged = tempfile::Builder::new()
-        .prefix(".inkling-update-")
-        .tempfile_in(directory)
-        .map_err(UpdateError::Storage)?;
-    write_verified_artifact(input, staged.as_file_mut(), &update.artifact)?;
-    staged.as_file().sync_all().map_err(UpdateError::Storage)?;
     let destination = directory.join(&update.artifact.file);
-    staged.persist_noclobber(&destination).map_err(|error| {
-        if error.error.kind() == io::ErrorKind::AlreadyExists {
+    // The artifact is verified while it streams into the staged file, then
+    // published with a no-clobber rename. This path historically does not sync
+    // the parent directory.
+    let mut staged = StagedWrite::create(
+        &destination,
+        &AtomicWriteOptions {
+            clobber: Clobber::NoClobber,
+            parent_sync: ParentSync::Skip,
+            temp_prefix: Some(".inkling-update-"),
+            ..AtomicWriteOptions::default()
+        },
+    )
+    .map_err(UpdateError::Storage)?;
+    write_verified_artifact(input, staged.file_mut(), &update.artifact)?;
+    staged.sync().map_err(UpdateError::Storage)?;
+    staged.commit_noclobber().map_err(|error| {
+        if error.kind() == io::ErrorKind::AlreadyExists {
             UpdateError::DestinationExists
         } else {
-            UpdateError::Storage(error.error)
+            UpdateError::Storage(error)
         }
     })?;
     Ok(destination)

@@ -38,19 +38,26 @@ jobs:
   debug-offscreen:
     name: debug-offscreen-macos
     runs-on: macos-15
-    timeout-minutes: 60
+    # This job compiles the product graph several times on a cold cache: the
+    # locked Debug suite, the release-profile ignored index smoke, the release
+    # writing-preference harness, and the disposable editor/table/workspace
+    # harnesses built by check-full-integration.py. 60 minutes was too tight
+    # for that combination and could cancel the job before the three-platform
+    # archives are allowed to start; 90 minutes leaves headroom without hiding
+    # a genuine hang.
+    timeout-minutes: 90
     env:
       # Exercise the oldest supported release-script interpreter in a real
       # subprocess instead of relying on whatever python3 is first on PATH.
       INKLING_PYTHON39: /usr/bin/python3
     steps:
       - name: Check out source
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.12'
 
@@ -66,11 +73,121 @@ jobs:
       - name: Test package and QA scripts
         run: python3 -m unittest discover -s tests/qa -p 'test_*.py'
 
-      # GPUI debug selectors are compiled out of the release test binary.
-      # Build debug tests on a separate runner so neither profile takes up
-      # space on the other's runner.
+      # The source manifest is the only source-set record for snapshots
+      # without .git. Regenerate it and fail if the committed file is stale.
+      - name: Verify the committed source manifest is current
+        run: |
+          python3 scripts/release-metadata.py source-manifest
+          git diff --exit-code -- source-manifest.txt
+
+      # The editor_offscreen module is gated by cfg(test), so it compiles into
+      # both the Debug and release test profiles. Run the unfiltered Debug
+      # suite here for debug assertions, GPUI selectors, and offscreen layouts;
+      # the release-profile performance smoke below compiles the optimized test
+      # binary separately.
       - name: Test debug assertions, editor caret and scrollbar, and offscreen layouts
         run: cargo test --locked --bin inkling
+
+      # libtest captures stdout/stderr for passing tests, so skip markers are
+      # invisible in the normal suite. Run the four pure-Node production
+      # property tests exactly and require each named result to pass; they do
+      # not need an AccessKit adapter and are the blocking a11y gate. Then run
+      # the three real-tree tests with --nocapture for an explicit coverage
+      # record; 0/3 adapter-less skips are informational and must not make CI
+      # permanently red.
+      - name: Record a11y production-property and real-tree coverage
+        shell: bash
+        run: |
+          set -o pipefail
+          log="$RUNNER_TEMP/inkling-a11y-tests.log"
+          : > "$log"
+          status=0
+          for test_name in \
+            app::status_bar::tests::status_bar_root_role_and_summary_are_shared_with_the_render \
+            app::status_bar::tests::status_values_expose_live_numbers_to_assistive_technology \
+            app::tests::menu_bar_active_descendant_helper_walks_a_synthetic_tree \
+            app::tests::menu_bar_top_level_keyboard_focus_claims_active_descendant; do
+            cargo test --locked --bin inkling -- --exact --nocapture "$test_name" 2>&1 | tee -a "$log" || status=$?
+          done
+          for test_name in \
+            app::tests::status_bar_exposes_a_status_role_and_label_when_an_a11y_tree_is_available \
+            app::tests::status_bar_is_not_a_tab_stop_and_fits_a_narrow_window \
+            app::tests::menu_bar_a11y_active_descendant_is_a_menu_bar_descendant; do
+            cargo test --locked --bin inkling -- --exact --nocapture "$test_name" 2>&1 | tee -a "$log" || true
+          done
+          # font.rs hides explicit font skips from the filtered run above, so
+          # record a separate --nocapture transcript. The checker names every
+          # skipped test; --fail-on-font-skip is available for hosts that are
+          # guaranteed a CJK face.
+          font_log="$RUNNER_TEMP/inkling-font-tests.log"
+          : > "$font_log"
+          cargo test --locked --bin inkling -- --nocapture rendering::font:: 2>&1 | tee -a "$font_log" || status=$?
+          python3 scripts/check-a11y-coverage.py "$log" --font-log "$font_log" || status=$?
+          exit "$status"
+
+      # The only end-to-end OS notification test is #[ignore]d. Run it with
+      # `--exact` and require `1 passed`: a renamed or moved test, or a filter
+      # that matches nothing, must fail instead of exiting 0 with `0 passed`.
+      - name: Exercise the real OS watcher end to end
+        run: |
+          test_name=app::workspace_watch::tests::real_watcher_reports_create_write_and_delete
+          for attempt in 1 2; do
+            if output="$(cargo test --locked --bin inkling -- \
+                --ignored --exact --nocapture "$test_name" 2>&1)"; then
+              printf '%s\n' "$output"
+              if printf '%s\n' "$output" | grep -Eq 'test result: ok\. 1 passed'; then
+                exit 0
+              fi
+            else
+              printf '%s\n' "$output"
+            fi
+            echo "real watcher e2e attempt ${attempt} did not run exactly one passing test" >&2
+            sleep 5
+          done
+          exit 1
+
+      # The large-document index smoke is #[ignore]d so ordinary test runs stay
+      # fast. It is a release-profile performance gate: running it in Debug
+      # would exercise a different optimizer and a much wider timing ceiling.
+      - name: Run the ignored large-document index performance smoke
+        run: |
+          test_name=editor::blocks::tests::large_document_index_performance
+          output="$(cargo test --release --locked --bin inkling -- \
+              --ignored --exact --nocapture "$test_name" 2>&1)" || {
+            printf '%s\n' "$output"
+            exit 1
+          }
+          printf '%s\n' "$output"
+          printf '%s\n' "$output" | grep -Eq 'test result: ok\. 1 passed'
+
+      # `timing_budget` tightens to its strict thresholds only in a serial
+      # release run. The ordinary release suites run tests in parallel, where a
+      # scheduler pause is noise, so without this explicit step the strict
+      # budgets silently stay at their parallel fallbacks in CI.
+      - name: Run serial release timing budgets
+        run: |
+          status=0
+          for test_name in \
+            editor::tests::deferred_inline_edit_keeps_a_following_enter_off_the_full_parser \
+            editor::tests::deferred_enter_on_list_and_folded_heading_paths_keeps_the_root \
+            editor::tests::clean_list_and_heading_enter_also_defer_the_full_parser \
+            editor::tests::native_inline_marker_typing_on_a_large_rich_document_does_not_reparse \
+            editor::tests::source_typing_outside_a_fold_does_not_rebuild_the_visible_map \
+            editor::tests::deferred_large_structural_marker_edit_keeps_the_root_cheap \
+            editor::tests::large_fenced_code_enter_defers_the_full_parser \
+            editor::tests::large_equal_line_multiline_replacement_defers_the_parser \
+            editor::tests::large_newline_deletion_and_multiline_paste_defer_the_parser \
+            editor::tests::select_all_keeps_the_precise_window_bounded_on_a_large_document \
+            editor::native_blocks::tests::scroll_refinement_does_not_rebuild_an_eighty_thousand_row_layout; do
+            output="$(RUST_TEST_THREADS=1 cargo test --release --locked --bin inkling -- \
+                --exact --nocapture "$test_name" 2>&1)" || status=1
+            printf '%s\n' "$output"
+            if ! printf '%s\n' "$output" | grep -Eq 'test result: ok\. 1 passed'; then
+              echo "serial release timing test did not run exactly one passing test: $test_name" >&2
+              status=1
+            fi
+          done
+          exit "$status"
 
       # Build a disposable Debug child from the production StateStore, SIGKILL
       # its exact PID three times, and restore exact draft bytes through the
@@ -78,16 +195,203 @@ jobs:
       - name: Verify workspace crash recovery and restore
         run: python3 tests/qa/workspace-harness/crash_recovery_verify.py --rounds 3
 
+      # Exercise the production writing-preference persistence path against
+      # temporary state: atomic replacement, corrupt/future-version fallback,
+      # and Unix permissions. This crate is not part of the product test graph.
+      - name: Exercise writing preferences against temporary state
+        timeout-minutes: 15
+        run: |
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/writing-harness-target"
+          output="$(cargo test --locked --release \
+              --manifest-path tests/qa/writing-harness/Cargo.toml 2>&1)" || {
+            printf '%s\n' "$output"
+            exit 1
+          }
+          printf '%s\n' "$output"
+          printf '%s\n' "$output" | grep -Eq 'test result: ok\. ([1-9][0-9]*) passed; 0 failed'
+
       # This creates disposable crates from the production sources. It covers
       # the 121-row and 50,000-row Native tables, task clicks, editor mode and
       # selection paths, 10 MiB Source, 1 and 5 MiB Native Rich, and named p95
       # evidence without building the product release binary or requiring a GUI.
-      # Product p95 targets are reported as GAP here; the Rust tests retain
-      # deliberately generous regression ceilings to avoid timing-noise flakes.
+      # Product p95 targets are reported as GAP here; the 5 MiB class also has
+      # hard but generous regression ceilings in the Rust harness and this
+      # runner, so a gross regression fails instead of only producing a GAP.
       - name: Run non-GUI editor, large-table, and harness probes
         run: python3 scripts/check-full-integration.py --quick --perf
 
+  # The macOS job above covers FSEvents. The same exact test must also drive
+  # Linux inotify and Windows ReadDirectoryChanges on their native runners;
+  # otherwise those watcher backends never see a real filesystem event in CI.
+  watcher-e2e:
+    name: watcher-e2e-${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-22.04
+          - name: windows-x64
+            os: windows-2022
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install Rust 1.100.0
+        shell: bash
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal
+          rustup default 1.100.0
+          rustc --version
+
+      # gpui-pre links fontconfig/xkbcommon on Linux even for the debug test
+      # binary; the Windows runner already ships the MSVC SDK used by build.rs.
+      # The fontconfig package supplies `fc-match`, which the rendering::font
+      # tests need to exercise real discovery on this declared-font runner.
+      - name: Install Linux native prerequisites
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            pkg-config \
+            libfontconfig-dev \
+            fontconfig \
+            libfreetype-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libx11-xcb-dev \
+            libgl1-mesa-dev \
+            libegl1-mesa-dev \
+            libvulkan1 \
+            mesa-vulkan-drivers \
+            libgl1-mesa-dri \
+            libegl-mesa0 \
+            fonts-dejavu-core \
+            fonts-noto-cjk \
+            poppler-utils \
+            xvfb \
+            xauth
+
+      - name: Exercise the real OS watcher end to end
+        shell: bash
+        run: |
+          test_name=app::workspace_watch::tests::real_watcher_reports_create_write_and_delete
+          for attempt in 1 2; do
+            if output="$(cargo test --locked --bin inkling -- \
+                --ignored --exact --nocapture "$test_name" 2>&1)"; then
+              printf '%s\n' "$output"
+              if printf '%s\n' "$output" | grep -Eq 'test result: ok\. 1 passed'; then
+                exit 0
+              fi
+            else
+              printf '%s\n' "$output"
+            fi
+            echo "real watcher e2e attempt ${attempt} did not run exactly one passing test" >&2
+            sleep 5
+          done
+          exit 1
+
+      # The Linux leg installs fonts-noto-cjk and fontconfig above, so it
+      # declares a usable CJK face. The watcher step already built the Debug
+      # test binary containing both the required pure-Node a11y tests and the
+      # platform font tests. Record both transcripts and fail on any skip or
+      # missing test: on this runner a font skip is a regression, not a
+      # hosted-image limitation.
+      - name: Record PDF font coverage with the installed CJK face
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -o pipefail
+          a11y_log="$RUNNER_TEMP/inkling-a11y-linux-tests.log"
+          font_log="$RUNNER_TEMP/inkling-font-linux-tests.log"
+          : > "$a11y_log"
+          : > "$font_log"
+          status=0
+          for test_name in \
+            app::status_bar::tests::status_bar_root_role_and_summary_are_shared_with_the_render \
+            app::status_bar::tests::status_values_expose_live_numbers_to_assistive_technology \
+            app::tests::menu_bar_active_descendant_helper_walks_a_synthetic_tree \
+            app::tests::menu_bar_top_level_keyboard_focus_claims_active_descendant; do
+            cargo test --locked --bin inkling -- --exact --nocapture "$test_name" 2>&1 | tee -a "$a11y_log" || status=$?
+          done
+          cargo test --locked --bin inkling -- --nocapture rendering::font:: 2>&1 | tee -a "$font_log" || status=$?
+          python3 scripts/check-a11y-coverage.py "$a11y_log" --font-log "$font_log" --fail-on-font-skip --font-platform linux || status=$?
+          exit "$status"
+
+      # The Windows leg previously ran only the ignored watcher test, so the
+      # debug-gated pixel/geometry/a11y selectors and the TestAppContext
+      # offscreen editor paths never executed on Windows. Run a small headless
+      # subset here (no desktop window or display server). The tag
+      # safety-gates job repeats the same subset before signing.
+      - name: Run a Windows Debug headless UI subset
+        if: runner.os == 'Windows'
+        timeout-minutes: 20
+        shell: bash
+        run: |
+          status=0
+          for test_name in \
+            app::tests::status_bar_pixels_follow_document_and_focus_mode \
+            app::tests::menu_bar_opens_closes_and_dismisses_on_outside_click \
+            app::tests::menu_bar_width_changes_relocate_or_close_by_stable_id \
+            app::tests::menu_bar_top_level_keyboard_focus_claims_active_descendant \
+            app::tests::tab_a11y_semantics_cover_role_selection_and_labels_without_an_adapter \
+            editor_offscreen::editor_click_blink::source_blank_click_focuses_and_seats_the_end \
+            editor_offscreen::editor_click_blink::native_rich_blank_click_focuses_and_seats_the_end \
+            editor_offscreen::editor_scrollbar::source_scrollbar_track_is_passive_and_preserves_selection \
+            editor_offscreen::editor_scrollbar::native_rich_scrollbar_track_is_passive_and_preserves_selection \
+            editor_offscreen::editor_scrollbar::text_outside_the_hot_zone_still_positions_the_caret; do
+            output="$(cargo test --locked --bin inkling -- \
+                --exact --nocapture "$test_name" 2>&1)" || status=1
+            printf '%s\n' "$output"
+            if ! printf '%s\n' "$output" | grep -Eq 'test result: ok\. 1 passed'; then
+              echo "Windows Debug subset did not run exactly one passing test: $test_name" >&2
+              status=1
+            fi
+          done
+          exit "$status"
+
+  # Tag and branch pushes must not skip the dependency gates that
+  # security.yml runs for pull requests. One non-matrix job keeps the advisory
+  # database and license checks out of the three platform package jobs.
+  security:
+    name: dependency-security
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@18101caa61cb89118e2ee749786f33c6d1f8a8cb # v2.90.9
+        with:
+          tool: cargo-audit
+      - name: Audit locked dependencies
+        run: cargo audit
+      - name: Check advisories, licenses, bans, and sources
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check
+
   package:
+    needs: [security, debug-offscreen, watcher-e2e]
+    # Pull requests are already gated by security.yml, so the skipped security
+    # job above must not skip packaging. A failed or cancelled security,
+    # debug-offscreen, or watcher-e2e matrix leg still blocks every package and
+    # artifact.
+    if: >-
+      !cancelled() &&
+      (needs.security.result == 'success' || needs.security.result == 'skipped') &&
+      needs.debug-offscreen.result == 'success' &&
+      needs.watcher-e2e.result == 'success'
     name: package-${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 75
@@ -117,12 +421,12 @@ jobs:
 
     steps:
       - name: Check out source
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.12'
 
@@ -171,14 +475,12 @@ jobs:
           rustc -vV
           ${{ matrix.python }} --version
 
-      # One Linux job proves formatting and the scoped lint gate. Rust compiler
-      # warnings and Clippy's correctness/suspicious categories are blocking.
-      # `-D warnings` also promotes Clippy warnings, so `--force-warn` explicitly
-      # keeps the default style/complexity/perf groups non-failing. Suspicious
-      # findings remain blocking. Running this in all three release jobs would
-      # repeat the same large compile graph; platform-specific cfg paths remain
-      # covered by the three release test/build steps below.
-      - name: Check formatting and scoped Clippy gate
+      # One Linux job proves formatting and the full lint gate. Rust compiler
+      # warnings and Clippy's correctness, suspicious, style, complexity, and
+      # perf groups are all blocking. Running this in all three release jobs
+      # would repeat the same large compile graph; platform-specific cfg paths
+      # remain covered by the three release test/build steps below.
+      - name: Check formatting and full Clippy gate
         if: runner.os == 'Linux'
         shell: bash
         run: |
@@ -187,9 +489,9 @@ jobs:
             -D warnings \
             -D clippy::correctness \
             -D clippy::suspicious \
-            --force-warn clippy::style \
-            --force-warn clippy::complexity \
-            --force-warn clippy::perf
+            -D clippy::style \
+            -D clippy::complexity \
+            -D clippy::perf
 
       # Test in the same optimized graph used by the package step. This also
       # exercises the Windows SDK shader compiler path before packaging.
@@ -200,6 +502,16 @@ jobs:
       - name: Build the single release binary
         shell: bash
         run: cargo build --release --locked --bin inkling
+
+      # The exports-only gate is strict: it fails when the release binary has
+      # no recorded build identity matching the checked-out commit and source
+      # manifest. Record it immediately after the build, exactly as the tag
+      # release path does, or every native-build package job blocks on a
+      # missing identity.
+      - name: Record the release binary build identity
+        if: runner.os == 'macOS'
+        shell: bash
+        run: python3 scripts/check-full-integration.py --record-build-identity
 
       # Reuse that exact optimized binary for the complete CLI HTML/PDF/Mermaid
       # export suite. Exports-only mode implies --no-build, rejects a Debug or
@@ -257,9 +569,9 @@ jobs:
               --smoke-timeout 240
 
       - name: Upload verified CI package
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: inkling-${{ matrix.name }}
+          name: inkling-${{ matrix.name }}-${{ github.run_attempt }}
           path: |
             ${{ matrix.archive }}
             ${{ matrix.archive }}.sha256
@@ -296,9 +608,9 @@ jobs:
 
       - name: Upload optional desktop smoke evidence
         if: inputs.desktop_smoke == true && runner.os != 'Linux'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: inkling-${{ matrix.name }}-desktop-evidence
+          name: inkling-${{ matrix.name }}-desktop-evidence-${{ github.run_attempt }}
           path: target/desktop-evidence/*
           if-no-files-found: error
           retention-days: 7

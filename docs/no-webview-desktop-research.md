@@ -1,5 +1,7 @@
 # 轻墨：不用 WebView 的桌面选型
 
+> **现状（2026-12）**：Zorite 富编辑后端与 vendored crate 已移除；当前仅保留 zorite-markdown 语法依赖，Rich 由 Native 实现。以下内容为当时的评估记录。
+
 2026-11-25 · 调研与技术预研建议
 
 此文更新[产品范围与技术选型](product-scope-and-desktop-architecture.md)中的框架优先级。产品范围继续以 MarkText 的主要体验为准：完整原地编辑、源码和阅读、文件与搜索、本地图片、常用扩展及导出；支持 macOS arm64、Windows x64、Linux x86_64。证据来自公开发布、源码、文档和问题报告，尚未替轻墨做真机性能实测。

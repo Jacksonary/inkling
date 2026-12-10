@@ -28,6 +28,27 @@ env:
   INKLING_BUILD_ID: ${{ github.run_id }}-${{ github.run_attempt }}
 
 jobs:
+  # A manual dispatch exists only to repair the Gitee mirror of an already
+  # published release from a tag or the default branch. Any other dispatch
+  # (mirror_only=false, a non-default branch, or a fork/renamed repository)
+  # leaves every downstream job guard false, so an all-skipped run would
+  # report success without doing anything. Fail the run explicitly instead of
+  # pretending it succeeded.
+  reject-unsupported-dispatch:
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      (github.repository != 'Jacksonary/inkling' ||
+       !inputs.mirror_only ||
+       (github.ref_type != 'tag' &&
+        github.ref != format('refs/heads/{0}', github.event.repository.default_branch)))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Reject a manual dispatch that cannot run any job
+        run: |
+          echo "::error::workflow_dispatch requires the Jacksonary/inkling repository, mirror_only=true, and a tag or default-branch ref; a manual run only repairs the Gitee mirror of an already published release"
+          exit 1
+
   validate:
     if: >-
       github.repository == 'Jacksonary/inkling' &&
@@ -35,7 +56,7 @@ jobs:
       (github.event_name == 'workflow_dispatch' && inputs.mirror_only &&
        (github.ref_type == 'tag' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch))))
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 20
     outputs:
       release_tag: ${{ steps.release-tag.outputs.tag }}
       release_revision: ${{ steps.release-tag.outputs.revision }}
@@ -46,6 +67,53 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
+
+      # Pin the interpreter that runs the release/QA scripts instead of
+      # inheriting whatever python3 the runner image ships. The explicit 3.9
+      # install supplies the oldest supported release-script interpreter; the
+      # final 3.12 setup restores it as the default `python3` so the QA suite
+      # runs under the fixed interpreter while test_python39_* still exercises
+      # a real 3.9 subprocess through INKLING_PYTHON39.
+      - name: Set up the fixed Python 3.12 interpreter
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+
+      - name: Install the Python 3.9 release-script floor
+        id: python39
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.9'
+
+      - name: Restore the fixed Python 3.12 interpreter
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+
+      # A tag push skips the pull_request security workflow. Prove the locked
+      # dependency set is advisory- and license-clean before packaging starts.
+      - name: Install cargo-audit
+        if: github.event_name == 'push'
+        uses: taiki-e/install-action@18101caa61cb89118e2ee749786f33c6d1f8a8cb # v2.90.9
+        with:
+          tool: cargo-audit
+      - name: Audit locked dependencies
+        if: github.event_name == 'push'
+        run: cargo audit
+      - name: Check advisories, licenses, bans, and sources
+        if: github.event_name == 'push'
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check
+
+      # Fail closed if the committed explicit manifest no longer matches the
+      # regenerated source set used by unversioned snapshot builds. Run this
+      # before the release tag is resolved so a stale manifest blocks the
+      # release graph instead of failing after packaging has already started.
+      - name: Verify the committed source manifest is current
+        run: |
+          python3 scripts/release-metadata.py source-manifest
+          git diff --exit-code -- source-manifest.txt
 
       - name: Resolve the release tag
         id: release-tag
@@ -77,10 +145,294 @@ jobs:
 
       - name: Test package, publication, and QA scripts
         if: github.event_name == 'push'
+        env:
+          # Explicitly bind the installed 3.9 interpreter. Without this, the
+          # Ubuntu validate job has no 3.9 and test_python39_* would skip, so a
+          # 3.10+ syntax regression in the release scripts could reach a tag.
+          INKLING_PYTHON39: ${{ steps.python39.outputs.python-path }}
         run: python3 -m unittest discover -s tests/qa -p 'test_*.py'
 
-  package:
+  # A tag push must not publish unless the crash-recovery, real OS watcher,
+  # Debug suite, writing-preference, large-document, and non-GUI integration
+  # gates have passed. Packages depend on this job, so a regression here blocks
+  # signing and publication instead of only turning the separate native-build
+  # workflow red. The matrix drives FSEvents, inotify, and
+  # ReadDirectoryChangesW on their native runners.
+  safety-gates:
     needs: validate
+    if: github.event_name == 'push'
+    name: safety-gates-${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    # This job compiles the product graph several times on a cold cache: the
+    # Debug suite on macOS and Linux, the release-profile ignored index smoke,
+    # the release writing-preference harness, and the disposable
+    # editor/table/workspace harnesses built by check-full-integration.py.
+    # 75 minutes left no headroom for that combination and could cancel a tag
+    # before packaging; 90 minutes matches the equivalent native-build job.
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macos
+            os: macos-15
+          - name: linux
+            os: ubuntu-22.04
+          - name: windows
+            os: windows-2022
+    steps:
+      - name: Check out exact release source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+
+      - name: Install the pinned Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal
+          rustup default 1.100.0
+          rustc --version
+
+      # The fontconfig package supplies `fc-match`, which the rendering::font
+      # tests need to exercise real discovery on this declared-font runner.
+      - name: Install Linux native prerequisites
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libfontconfig-dev fontconfig libfreetype-dev \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev \
+            libgl1-mesa-dev libegl1-mesa-dev libvulkan1 mesa-vulkan-drivers \
+            libgl1-mesa-dri libegl-mesa0 fonts-dejavu-core fonts-noto-cjk \
+            poppler-utils xvfb xauth
+
+      # check-full-integration.py forces CARGO_HOME to an isolated directory
+      # (ROOT/target/cargo-home unless INKLING_QA_CARGO_HOME is set) and its
+      # editor harness resolves metadata offline. A cold runner would otherwise
+      # fail that offline metadata step with an empty registry cache and block
+      # every tag. Point both the Cargo and QA variables at the shared cache
+      # before the first cargo test so the Debug suite warms it.
+      - name: Set the shared Cargo cache directory
+        shell: bash
+        run: |
+          printf 'CARGO_HOME=%s/cargo-home\nINKLING_QA_CARGO_HOME=%s/cargo-home\n' \
+            "$RUNNER_TEMP" "$RUNNER_TEMP" >> "$GITHUB_ENV"
+
+      # The tag path must exercise the macOS Python 3.9 floor, not only the
+      # 3.12 interpreter pinned by setup-python. /usr/bin/python3 is 3.9 on the
+      # macOS runner image; running the full QA suite here makes a 3.10+ syntax
+      # regression in the release scripts block signing and publication.
+      - name: Test package and QA scripts with the Python 3.9 floor
+        if: runner.os == 'macOS'
+        env:
+          INKLING_PYTHON39: /usr/bin/python3
+        run: python3 -m unittest discover -s tests/qa -p 'test_*.py'
+
+      - name: Exercise the real OS watcher end to end
+        shell: bash
+        run: |
+          test_name=app::workspace_watch::tests::real_watcher_reports_create_write_and_delete
+          for attempt in 1 2; do
+            if output="$(cargo test --locked --bin inkling -- \
+                --ignored --exact --nocapture "$test_name" 2>&1)"; then
+              printf '%s\n' "$output"
+              if printf '%s\n' "$output" | grep -Eq 'test result: ok\. 1 passed'; then
+                exit 0
+              fi
+            else
+              printf '%s\n' "$output"
+            fi
+            echo "real watcher e2e attempt ${attempt} did not run exactly one passing test" >&2
+            sleep 5
+          done
+          exit 1
+
+      - name: Verify workspace crash recovery and restore
+        if: runner.os != 'Windows'
+        # Round one waits for the completed snapshot; rounds two and three
+        # SIGKILL inside the atomic-write window so a truncate-in-place
+        # regression cannot pass this tag gate.
+        run: python3 tests/qa/workspace-harness/crash_recovery_verify.py --rounds 3
+
+      # The release package jobs only run `cargo test --release`. The Debug
+      # binary carries debug assertions and the offscreen tests that are gated
+      # by cfg(test), so the tag path repeats that suite on macOS and Linux
+      # instead of relying on the separate native-build workflow. The Linux
+      # leg costs one extra Debug compile inside the 90-minute budget but
+      # restores the UI/offscreen tests the release suite cannot see. Windows
+      # remains release-only; its native watcher and crash gates are covered
+      # by the other matrix legs.
+      - name: Test the full Debug suite
+        if: runner.os != 'Windows'
+        run: cargo test --locked --bin inkling
+
+      # The Linux leg installs fonts-noto-cjk and fontconfig, so it declares a
+      # usable CJK face. Reuse the Debug test binary built by the previous step
+      # to record the required a11y and font transcripts; on this runner a font
+      # skip or missing test is a regression and blocks signing/publication.
+      - name: Record PDF font coverage with the installed CJK face
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -o pipefail
+          a11y_log="$RUNNER_TEMP/inkling-a11y-linux-tests.log"
+          font_log="$RUNNER_TEMP/inkling-font-linux-tests.log"
+          : > "$a11y_log"
+          : > "$font_log"
+          status=0
+          for test_name in \
+            app::status_bar::tests::status_bar_root_role_and_summary_are_shared_with_the_render \
+            app::status_bar::tests::status_values_expose_live_numbers_to_assistive_technology \
+            app::tests::menu_bar_active_descendant_helper_walks_a_synthetic_tree \
+            app::tests::menu_bar_top_level_keyboard_focus_claims_active_descendant; do
+            cargo test --locked --bin inkling -- --exact --nocapture "$test_name" 2>&1 | tee -a "$a11y_log" || status=$?
+          done
+          cargo test --locked --bin inkling -- --nocapture rendering::font:: 2>&1 | tee -a "$font_log" || status=$?
+          python3 scripts/check-a11y-coverage.py "$a11y_log" --font-log "$font_log" --fail-on-font-skip --font-platform linux || status=$?
+          exit "$status"
+
+      # Windows still skips the full unfiltered Debug suite, but a release
+      # must not ship without exercising the debug-gated pixel/geometry/a11y
+      # selectors and the TestAppContext offscreen editor paths. This subset
+      # is headless: no desktop window, display server, or release build.
+      - name: Run a Windows Debug headless UI subset
+        if: runner.os == 'Windows'
+        timeout-minutes: 20
+        shell: bash
+        run: |
+          status=0
+          for test_name in \
+            app::tests::status_bar_pixels_follow_document_and_focus_mode \
+            app::tests::menu_bar_opens_closes_and_dismisses_on_outside_click \
+            app::tests::menu_bar_width_changes_relocate_or_close_by_stable_id \
+            app::tests::menu_bar_top_level_keyboard_focus_claims_active_descendant \
+            app::tests::tab_a11y_semantics_cover_role_selection_and_labels_without_an_adapter \
+            editor_offscreen::editor_click_blink::source_blank_click_focuses_and_seats_the_end \
+            editor_offscreen::editor_click_blink::native_rich_blank_click_focuses_and_seats_the_end \
+            editor_offscreen::editor_scrollbar::source_scrollbar_track_is_passive_and_preserves_selection \
+            editor_offscreen::editor_scrollbar::native_rich_scrollbar_track_is_passive_and_preserves_selection \
+            editor_offscreen::editor_scrollbar::text_outside_the_hot_zone_still_positions_the_caret; do
+            output="$(cargo test --locked --bin inkling -- \
+                --exact --nocapture "$test_name" 2>&1)" || status=1
+            printf '%s\n' "$output"
+            if ! printf '%s\n' "$output" | grep -Eq 'test result: ok\. 1 passed'; then
+              echo "Windows Debug subset did not run exactly one passing test: $test_name" >&2
+              status=1
+            fi
+          done
+          exit "$status"
+
+      # libtest hides skip markers for passing tests. Run the four pure-Node
+      # production property tests exactly and require each named result to
+      # pass; they need no AccessKit adapter and block the tag on a missing,
+      # renamed, ignored, or failing test. The three real-tree tests still run
+      # with --nocapture for an explicit coverage record, but 0/3 adapter-less
+      # skips are informational and must not make the tag gate permanently red.
+      - name: Record a11y production-property and real-tree coverage
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -o pipefail
+          log="$RUNNER_TEMP/inkling-a11y-tests.log"
+          : > "$log"
+          status=0
+          for test_name in \
+            app::status_bar::tests::status_bar_root_role_and_summary_are_shared_with_the_render \
+            app::status_bar::tests::status_values_expose_live_numbers_to_assistive_technology \
+            app::tests::menu_bar_active_descendant_helper_walks_a_synthetic_tree \
+            app::tests::menu_bar_top_level_keyboard_focus_claims_active_descendant; do
+            cargo test --locked --bin inkling -- --exact --nocapture "$test_name" 2>&1 | tee -a "$log" || status=$?
+          done
+          for test_name in \
+            app::tests::status_bar_exposes_a_status_role_and_label_when_an_a11y_tree_is_available \
+            app::tests::status_bar_is_not_a_tab_stop_and_fits_a_narrow_window \
+            app::tests::menu_bar_a11y_active_descendant_is_a_menu_bar_descendant; do
+            cargo test --locked --bin inkling -- --exact --nocapture "$test_name" 2>&1 | tee -a "$log" || true
+          done
+          # font.rs hides explicit font skips from the filtered run above, so
+          # record a separate --nocapture transcript. The checker names every
+          # skipped test; --fail-on-font-skip is available for hosts that are
+          # guaranteed a CJK face.
+          font_log="$RUNNER_TEMP/inkling-font-tests.log"
+          : > "$font_log"
+          cargo test --locked --bin inkling -- --nocapture rendering::font:: 2>&1 | tee -a "$font_log" || status=$?
+          python3 scripts/check-a11y-coverage.py "$log" --font-log "$font_log" || status=$?
+          exit "$status"
+
+      # The ignored index smoke is a release-profile performance gate. Run the
+      # same exact ignored test as native-build, but against the optimized test
+      # binary used by the tag path.
+      - name: Run the ignored large-document index performance smoke
+        if: runner.os == 'macOS'
+        run: |
+          test_name=editor::blocks::tests::large_document_index_performance
+          output="$(cargo test --release --locked --bin inkling -- \
+              --ignored --exact --nocapture "$test_name" 2>&1)" || {
+            printf '%s\n' "$output"
+            exit 1
+          }
+          printf '%s\n' "$output"
+          printf '%s\n' "$output" | grep -Eq 'test result: ok\. 1 passed'
+
+      # `timing_budget` tightens to its strict thresholds only in a serial
+      # release run. The ordinary tag suites run tests in parallel, where a
+      # scheduler pause is noise, so without this explicit step the strict
+      # budgets silently stay at their parallel fallbacks in CI.
+      - name: Run serial release timing budgets
+        if: runner.os == 'macOS'
+        run: |
+          status=0
+          for test_name in \
+            editor::tests::deferred_inline_edit_keeps_a_following_enter_off_the_full_parser \
+            editor::tests::deferred_enter_on_list_and_folded_heading_paths_keeps_the_root \
+            editor::tests::clean_list_and_heading_enter_also_defer_the_full_parser \
+            editor::tests::native_inline_marker_typing_on_a_large_rich_document_does_not_reparse \
+            editor::tests::source_typing_outside_a_fold_does_not_rebuild_the_visible_map \
+            editor::tests::deferred_large_structural_marker_edit_keeps_the_root_cheap \
+            editor::tests::large_fenced_code_enter_defers_the_full_parser \
+            editor::tests::large_equal_line_multiline_replacement_defers_the_parser \
+            editor::tests::large_newline_deletion_and_multiline_paste_defer_the_parser \
+            editor::tests::select_all_keeps_the_precise_window_bounded_on_a_large_document \
+            editor::native_blocks::tests::scroll_refinement_does_not_rebuild_an_eighty_thousand_row_layout; do
+            output="$(RUST_TEST_THREADS=1 cargo test --release --locked --bin inkling -- \
+                --exact --nocapture "$test_name" 2>&1)" || status=1
+            printf '%s\n' "$output"
+            if ! printf '%s\n' "$output" | grep -Eq 'test result: ok\. 1 passed'; then
+              echo "serial release timing test did not run exactly one passing test: $test_name" >&2
+              status=1
+            fi
+          done
+          exit "$status"
+
+      # Exercise the production writing-preference persistence path against
+      # temporary state. This crate is outside the product test graph, so the
+      # release path must invoke it explicitly.
+      - name: Exercise writing preferences against temporary state
+        if: runner.os == 'macOS'
+        timeout-minutes: 15
+        run: |
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/writing-harness-target"
+          output="$(cargo test --locked --release \
+              --manifest-path tests/qa/writing-harness/Cargo.toml 2>&1)" || {
+            printf '%s\n' "$output"
+            exit 1
+          }
+          printf '%s\n' "$output"
+          printf '%s\n' "$output" | grep -Eq 'test result: ok\. ([1-9][0-9]*) passed; 0 failed'
+
+      - name: Run non-GUI editor, large-table, and harness probes
+        if: runner.os == 'macOS'
+        run: python3 scripts/check-full-integration.py --quick --perf
+
+  package:
+    needs: [validate, safety-gates]
     if: github.event_name == 'push'
     name: release-package-${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
@@ -144,7 +496,7 @@ jobs:
           cargo fmt --all --check
           cargo clippy --locked --all-targets --all-features -- \
             -D warnings -D clippy::correctness -D clippy::suspicious \
-            --force-warn clippy::style --force-warn clippy::complexity --force-warn clippy::perf
+            -D clippy::style -D clippy::complexity -D clippy::perf
 
       - name: Test release and build the binary to distribute
         shell: bash
@@ -152,6 +504,10 @@ jobs:
           test "$(git rev-parse HEAD)" = "$INKLING_SOURCE_REVISION"
           cargo test --release --locked
           cargo build --release --locked --bin inkling
+
+      - name: Record the release binary build identity
+        if: runner.os == 'macOS'
+        run: python3 scripts/check-full-integration.py --record-build-identity
 
       - name: Exercise packaged export formats
         if: runner.os == 'macOS'
@@ -358,6 +714,12 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Explain partial-rerun artifact names
+        run: |
+          echo "Artifact names carry github.run_attempt (${{ github.run_attempt }})."
+          echo "A partial re-run of only sign or publish cannot download artifacts uploaded by an earlier attempt."
+          echo "If any package job was re-run on its own, use 'Re-run all jobs' instead."
+
       - name: Download all three verified packages
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -411,6 +773,12 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Explain partial-rerun artifact names
+        run: |
+          echo "Artifact names carry github.run_attempt (${{ github.run_attempt }})."
+          echo "A partial re-run of only publish cannot download artifacts uploaded by an earlier attempt."
+          echo "If sign or any package job was re-run on its own, use 'Re-run all jobs' instead."
+
       - name: Download this attempt's signed assets
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -452,6 +820,9 @@ jobs:
         run: |
           if [ -n "$GITEE_TOKEN" ]; then
             echo 'enabled=true' >> "$GITHUB_OUTPUT"
+          elif [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            echo "::error::a mirror_only workflow_dispatch requires GITEE_TOKEN; refusing an all-green empty mirror run"
+            exit 1
           else
             echo "No Gitee token configured"
           fi

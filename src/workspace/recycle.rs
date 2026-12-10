@@ -30,7 +30,7 @@ pub(super) fn move_to_system_trash(paths: &[(&Path, bool)]) -> io::Result<()> {
                 let mut rollback_errors = Vec::new();
                 for (original, trashed_url) in trashed.drain(..).rev() {
                     if let Err(rollback) =
-                        manager.moveItemAtURL_toURL_error(&*trashed_url, &*original)
+                        manager.moveItemAtURL_toURL_error(&trashed_url, &original)
                     {
                         rollback_errors.push(rollback.localizedDescription().to_string());
                     }

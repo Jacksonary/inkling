@@ -133,7 +133,7 @@ mod tests {
         source: &str,
     ) -> (Entity<Editor>, &'a mut VisualTestContext) {
         app.update(crate::editor::bind_keys);
-        let (view, cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
+        let (view, cx) = app.add_window_view(Editor::new);
         cx.simulate_resize(size(px(640.), px(560.)));
         cx.update_window_entity(&view, |editor, window, cx| {
             window.activate_window();
@@ -141,7 +141,6 @@ mod tests {
             let bitmap = Arc::new(RenderImage::new(vec![image::Frame::new(pixels)]));
             editor.load(source.to_owned(), window, cx);
             editor.set_media_provider(Picture(bitmap), cx);
-            editor.force_native_rich = true;
             editor.set_mode(Mode::Rich, window, cx);
             editor.focus(window, cx);
             assert_eq!(editor.rich_surface(), Some(RichSurface::Native));

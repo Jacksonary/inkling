@@ -221,6 +221,8 @@ install -m 0644 "$icon_src" "$app/Contents/Resources/Inkling.icns"
 
 # The committed third_party/ pair is the single canonical disclosure
 # inventory. --check fails if the checked-in output is stale for this tree.
+# It regenerates with the epoch recorded in DISCLOSURE_MANIFEST.json, so the
+# packaging SOURCE_DATE_EPOCH above cannot make the disclosure gate drift.
 "$python" -I "$repo_dir/scripts/generate-third-party-notices.py" \
     --root "$repo_dir" --check
 resources=$app/Contents/Resources
@@ -228,6 +230,8 @@ install -m 0644 "$repo_dir/third_party/THIRD_PARTY_NOTICES.txt" \
     "$resources/THIRD_PARTY_NOTICES.txt"
 install -m 0644 "$repo_dir/third_party/sbom.spdx.json" \
     "$resources/sbom.spdx.json"
+install -m 0644 "$repo_dir/LICENSE" "$resources/LICENSE"
+install -m 0644 "$repo_dir/NOTICE" "$resources/NOTICE"
 "$python" -I "$repo_dir/scripts/write-package-metadata.py" \
     --platform macos \
     --version "$version" \
@@ -236,9 +240,8 @@ install -m 0644 "$repo_dir/third_party/sbom.spdx.json" \
     --disclosure-dir "$resources" \
     --disclosure-manifest "$repo_dir/third_party/DISCLOSURE_MANIFEST.json" \
     --archive-name "$zip_name" \
-    --source-date-epoch "$source_date_epoch" \
     --output "$resources/PACKAGE_METADATA.json"
-"$python" "$repo_dir/scripts/release-metadata.py" --root "$repo_dir" \
+"$python" -I "$repo_dir/scripts/release-metadata.py" --root "$repo_dir" \
     --exclude "$output_dir" --exclude "$target_dir" distribution \
     --platform macos --code-signing "$code_signing" --package-mode "$package_mode" \
     --output "$app/Contents/Resources/DISTRIBUTION.txt"
@@ -334,7 +337,7 @@ if [ "$make_zip" = 1 ]; then
 else
     artifact_for_info=none
 fi
-"$python" "$repo_dir/scripts/release-metadata.py" --root "$repo_dir" \
+"$python" -I "$repo_dir/scripts/release-metadata.py" --root "$repo_dir" \
     --exclude "$output_dir" --exclude "$target_dir" build-info \
     --platform macos \
     --architecture arm64 \

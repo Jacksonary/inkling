@@ -13,10 +13,7 @@ pub(super) fn quote_prefixes(line: &str) -> Vec<Range<usize>> {
     let bytes = line.as_bytes();
     let mut start = 0;
     let mut ranges = Vec::new();
-    loop {
-        let Some(rest) = bytes.get(start..) else {
-            break;
-        };
+    while let Some(rest) = bytes.get(start..) {
         let spaces = rest.iter().take(3).take_while(|ch| **ch == b' ').count();
         let marker = start + spaces;
         if bytes.get(marker) != Some(&b'>') {
@@ -46,10 +43,60 @@ pub(super) fn heading_prefix(line: &str, after_quote: usize) -> Option<Range<usi
     (padding != 0 || start + hashes == line.len()).then_some(start..start + hashes + padding)
 }
 
+/// Start byte of a trailing heading attribute block (`{#id}`, `{.class}`,
+/// `{key=value}`), using the same backwards scan as pulldown-cmark.
+pub(super) fn heading_attribute_start(line: &str, opening_end: usize) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let end = line.trim_end_matches([' ', '\t', '\r']).len();
+    if end <= opening_end || bytes.get(end - 1) != Some(&b'}') {
+        return None;
+    }
+    let mut ix = end - 1;
+    loop {
+        if ix <= opening_end {
+            return None;
+        }
+        ix -= 1;
+        match bytes[ix] {
+            b'{' => break,
+            // Pulldown refuses blocks containing these bytes; anything that
+            // it does not treat as attributes must stay prose.
+            b'}' | b'<' | b'>' | b'\\' | b'\n' | b'\r' => return None,
+            _ => {}
+        }
+    }
+    Some(ix)
+}
+
+/// The trailing attribute block of a heading, including the whitespace that
+/// separates it from the prose. Used for setext headings, which have no ATX
+/// opening marker for [`heading_suffix`] to anchor on.
+pub(super) fn heading_attribute_suffix(line: &str, body_start: usize) -> Option<Range<usize>> {
+    let attribute_start = heading_attribute_start(line, body_start)?;
+    let start = line[..attribute_start]
+        .trim_end_matches([' ', '\t'])
+        .len()
+        .max(body_start);
+    (start < line.len()).then_some(start..line.len())
+}
+
+/// Trailing structure of an ATX heading: optional heading attributes, an
+/// optional closing hash run, and the separating/trailing whitespace. The
+/// prose body ends at `range.start`.
+///
 /// A closing ATX hash run is structural only when preceded by whitespace.
 /// The opening range already accounts for an empty heading such as `# ###`.
 pub(super) fn heading_suffix(line: &str, opening: &Range<usize>) -> Option<Range<usize>> {
-    let trimmed = line.trim_end_matches([' ', '\t', '\r']);
+    let mut content_end = line.trim_end_matches([' ', '\t', '\r']).len();
+    if let Some(attribute_start) = heading_attribute_start(line, opening.end) {
+        // Pull the attribute block and the whitespace before it out of the
+        // prose body before looking for a closing hash run.
+        content_end = line[..attribute_start]
+            .trim_end_matches([' ', '\t'])
+            .len()
+            .max(opening.end);
+    }
+    let trimmed = &line[..content_end];
     let body = trimmed.trim_end_matches('#');
     let start = if body.len() < trimmed.len() && body.ends_with([' ', '\t']) {
         body.trim_end_matches([' ', '\t']).len().max(opening.end)
@@ -434,7 +481,7 @@ fn project_inline(
             if count != 2 || escaped || literal.iter().any(|range| range.contains(&start)) {
                 continue;
             }
-            let Some(end) = zorite_editor::highlight_close(source, start) else {
+            let Some(end) = zorite_markdown::syntax::highlight_close(source, start) else {
                 continue;
             };
             if literal.iter().any(|range| range.contains(&end)) {

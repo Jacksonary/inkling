@@ -20,9 +20,12 @@ from __future__ import annotations
 import argparse
 import gzip
 import io
+import os
+import shutil
 import stat
 import sys
 import tarfile
+import tempfile
 import time
 import zipfile
 from pathlib import Path
@@ -30,10 +33,11 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from dist_common import (  # noqa: E402
+    archive_sidecar_path,
     normalized_members,
     sha256_file,
+    sidecar_text,
     source_date_epoch,
-    write_archive_sidecar,
 )
 
 
@@ -113,8 +117,43 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def backup_file(path: Path) -> Path | None:
+    """Copy an existing file beside it so a failed replace can restore it."""
+    if not path.exists():
+        return None
+    descriptor, name = tempfile.mkstemp(
+        dir=path.parent, prefix=f".{path.name}.", suffix=".backup"
+    )
+    os.close(descriptor)
+    backup = Path(name)
+    shutil.copy2(path, backup)
+    return backup
+
+
+def restore_file(path: Path, backup: Path | None) -> None:
+    """Best-effort restoration of one half of the archive/sidecar pair."""
+    try:
+        if backup is None:
+            path.unlink(missing_ok=True)
+        else:
+            os.replace(backup, path)
+    except OSError:
+        pass
+
+
+def remove_file(path: Path | None) -> None:
+    if path is None:
+        return
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    output = args.output
+    sidecar = archive_sidecar_path(output)
     try:
         epoch = (
             source_date_epoch(args.source_date_epoch)
@@ -123,18 +162,53 @@ def main(argv: list[str] | None = None) -> int:
         )
         if not args.source.is_dir():
             raise ValueError(f"source directory does not exist: {args.source}")
-        if args.output.exists():
-            args.output.unlink()
-        if args.format == "tar-gz":
-            write_tar_gz(args.source, args.prefix, args.output, epoch)
-        else:
-            write_zip(args.source, args.prefix, args.output, epoch)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        descriptor, temporary = tempfile.mkstemp(
+            dir=output.parent, prefix=f".{output.name}.", suffix=".tmp"
+        )
+        os.close(descriptor)
+        temporary_path = Path(temporary)
+        temporary_sidecar = temporary_path.with_name(temporary_path.name + ".sha256")
+        archive_backup: Path | None = None
+        sidecar_backup: Path | None = None
+        try:
+            if args.format == "tar-gz":
+                write_tar_gz(args.source, args.prefix, temporary_path, epoch)
+            else:
+                write_zip(args.source, args.prefix, temporary_path, epoch)
+            digest = sha256_file(temporary_path)
+            temporary_sidecar.write_text(
+                sidecar_text(digest, output.name), encoding="ascii"
+            )
+            # mkstemp creates private files; publishes are readable artifacts.
+            os.chmod(temporary_path, 0o644)
+            os.chmod(temporary_sidecar, 0o644)
+            # The archive and sidecar are one logical artifact. Back up the
+            # previous pair first so a failure between the two replaces cannot
+            # leave a new archive next to a stale sidecar.
+            archive_backup = backup_file(output)
+            sidecar_backup = backup_file(sidecar)
+            try:
+                os.replace(temporary_path, output)
+                os.replace(temporary_sidecar, sidecar)
+            except BaseException:
+                restore_file(output, archive_backup)
+                restore_file(sidecar, sidecar_backup)
+                remove_file(archive_backup)
+                remove_file(sidecar_backup)
+                raise
+            remove_file(archive_backup)
+            remove_file(sidecar_backup)
+        except BaseException:
+            temporary_path.unlink(missing_ok=True)
+            temporary_sidecar.unlink(missing_ok=True)
+            remove_file(archive_backup)
+            remove_file(sidecar_backup)
+            raise
     except (OSError, ValueError, tarfile.TarError) as error:
         print(f"FAIL {error}", file=sys.stderr)
         return 1
-    digest = sha256_file(args.output)
-    sidecar = write_archive_sidecar(args.output, digest)
-    print(f"Archive:   {args.output}")
+    print(f"Archive:   {output}")
     print(f"Sidecar:   {sidecar}")
     print(f"mtime:     {epoch}")
     print(f"SHA-256:   {digest}")

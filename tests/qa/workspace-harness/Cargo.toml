@@ -10,6 +10,13 @@ publish = false
 
 [dependencies]
 tempfile = "3"
+# `session_content_hash` in the copied production workspace module uses sha2.
+sha2 = "0.10"
+# Copied sidebar search/Replace All filters use globset.
+globset = { version = "0.4.22", default-features = false }
+# Copied asset import parses Markdown image links with pulldown-cmark.
+# Keep the production dependency's version and feature set in sync.
+pulldown-cmark = { version = "0.13", default-features = false }
 
 # Mirror the product's macOS dependency graph: copied i18n and workspace
 # modules may use the same Foundation APIs as the production binary.

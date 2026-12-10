@@ -247,7 +247,7 @@ impl Inkling {
                             self.focus_mode,
                             SelectionKind::Toggle,
                             HeaderIcon::Focus,
-                            cx.listener(|this, _, _, cx| this.toggle_focus_mode(cx)),
+                            cx.listener(|this, _, w, cx| this.toggle_focus_mode(w, cx)),
                         ))
                     }),
             )
@@ -265,6 +265,7 @@ impl Inkling {
         };
         div()
             .id("window-sidebar-toggle")
+            .track_focus(&self.sidebar_toggle_focus)
             .role(Role::Button)
             .focusable()
             .tab_stop(true)
@@ -293,7 +294,7 @@ impl Inkling {
                 .into()
             })
             .child(header_icon(HeaderIcon::Sidebar, rgb(ui_tertiary())))
-            .on_click(cx.listener(|this, _, _, cx| this.show_sidebar_toggle(cx)))
+            .on_click(cx.listener(|this, _, w, cx| this.show_sidebar_toggle(w, cx)))
     }
 
     fn editor_breadcrumb(&self) -> SharedString {
@@ -401,9 +402,12 @@ fn reading_tooltip() -> &'static str {
 
 fn focus_tooltip() -> &'static str {
     if cfg!(target_os = "macos") {
-        tr!("专注模式 · ⇧⌘F", "Focus Mode · ⇧⌘F")
+        tr!("专注模式 · ⌥⇧⌘D", "Focus Mode · ⌥⇧⌘D")
     } else {
-        tr!("专注模式 · Ctrl+Shift+F", "Focus Mode · Ctrl+Shift+F")
+        tr!(
+            "专注模式 · Ctrl+Alt+Shift+D",
+            "Focus Mode · Ctrl+Alt+Shift+D"
+        )
     }
 }
 
@@ -535,7 +539,7 @@ fn header_icon(icon: HeaderIcon, color: Rgba) -> impl IntoElement {
     canvas(
         |_, _, _| (),
         move |bounds, (), window, _| {
-            use zorite_editor::icon::{CORNER_16, STROKE_16, paint_disc, paint_round_polyline};
+            use crate::editor::icon::{CORNER_16, STROKE_16, paint_disc, paint_round_polyline};
             let color = color.into();
             match icon {
                 HeaderIcon::Edit => {

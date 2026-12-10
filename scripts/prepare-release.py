@@ -53,8 +53,13 @@ def archive_files(version: str) -> dict[str, str]:
     }
 
 
-def file_record(path: Path) -> dict[str, str | int]:
+def file_record(path: Path, *, max_size: int | None = None) -> dict[str, str | int]:
     require(path.is_file() and not path.is_symlink(), f"missing release file: {path.name}")
+    if max_size is not None:
+        require(
+            path.stat().st_size <= max_size,
+            f"update archive exceeds 512 MiB: {path.name}",
+        )
     digest = hashlib.sha256()
     size = 0
     with path.open("rb") as source:
@@ -68,9 +73,9 @@ def file_record(path: Path) -> dict[str, str | int]:
 def build_manifest(directory: Path, version: str) -> dict:
     artifacts = {}
     for target, name in archive_files(version).items():
-        path = directory / name
-        require(path.stat().st_size <= MAX_ARCHIVE_SIZE, f"update archive exceeds 512 MiB: {name}")
-        artifacts[target] = file_record(path)
+        artifacts[target] = file_record(
+            directory / name, max_size=MAX_ARCHIVE_SIZE
+        )
     return {
         "schema": 1,
         "product": "inkling",
@@ -90,16 +95,41 @@ def checksum_bytes(manifest: dict) -> bytes:
     ).encode("ascii")
 
 
-def single_file(directory: Path, name: str) -> Path:
+PARTIAL_RERUN_HINT = (
+    " A partial re-run downloads only the artifacts produced by the current attempt; "
+    "use 'Re-run all jobs' (not 'Re-run failed jobs') so every platform artifact "
+    "belongs to the same attempt."
+)
+
+
+def single_file(directory: Path, name: str, hint: str = "") -> Path:
     paths = list(directory.rglob(name))
-    require(len(paths) == 1, f"expected exactly one {name} in {directory.name}")
+    require(len(paths) == 1, f"expected exactly one {name} in {directory.name}{hint}")
     return paths[0]
+
+
+def package_directory(packages: Path, attempt: str, target: str) -> Path:
+    """Locate one platform's downloaded artifact directory.
+
+    GitHub only downloads artifacts produced by the *current* workflow attempt,
+    so re-running a single failed job leaves the other platforms missing. Point
+    that failure at the correct rerun action instead of a generic file error.
+    """
+    directory = packages / f"inkling-release-{attempt}-{target}"
+    if not directory.is_dir():
+        raise ValueError(
+            f"missing release package for {target} from attempt {attempt}: {directory}."
+            f"{PARTIAL_RERUN_HINT}"
+        )
+    return directory
 
 
 def verify_package_evidence(
     directory: Path, archive: Path, target: str, version: str, revision: str, build_id: str
 ) -> tuple[str, dict]:
-    evidence_path = single_file(directory, archive.name + ".evidence.json")
+    evidence_path = single_file(
+        directory, archive.name + ".evidence.json", PARTIAL_RERUN_HINT
+    )
     evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
     platform, _ = PLATFORMS[target]
     require(archive.stat().st_size <= MAX_ARCHIVE_SIZE, f"update archive exceeds 512 MiB: {archive.name}")
@@ -169,6 +199,14 @@ def verify_package_evidence(
     return tree, record
 
 
+def _tree_files(root: Path) -> dict[str, bytes]:
+    return {
+        path.relative_to(root).as_posix(): path.read_bytes()
+        for path in sorted(root.rglob("*"))
+        if path.is_file()
+    }
+
+
 def stage(
     packages: Path, output: Path, version: str, revision: str, build_id: str
 ) -> None:
@@ -183,8 +221,8 @@ def stage(
     records = {}
     trees = set()
     for target, name in archive_files(version).items():
-        directory = packages / f"inkling-release-{attempt}-{target}"
-        archive = single_file(directory, name)
+        directory = package_directory(packages, attempt, target)
+        archive = single_file(directory, name, PARTIAL_RERUN_HINT)
         tree, records[target] = verify_package_evidence(
             directory, archive, target, version, revision, build_id
         )
@@ -193,7 +231,6 @@ def stage(
     require(len(trees) == 1, "release packages were made from different source trees")
     # Keep incomplete staging out of the directory uploaded to the next job.
     output.parent.mkdir(parents=True, exist_ok=True)
-    require(not output.exists(), f"release stage already exists: {output}")
     with tempfile.TemporaryDirectory(dir=output.parent, prefix=".inkling-release-") as work:
         staging = Path(work) / "assets"
         staging.mkdir()
@@ -203,7 +240,23 @@ def stage(
         require(manifest["artifacts"] == records, "a release archive changed during staging")
         (staging / MANIFEST).write_bytes(json_bytes(manifest))
         (staging / CHECKSUMS).write_bytes(checksum_bytes(manifest))
-        staging.rename(output)
+        if output.exists():
+            # A local or retried job may run the same stage twice. Reuse an
+            # identical stage; never silently mix it with different bytes.
+            require(output.is_dir(), f"release stage path is not a directory: {output}")
+            require(
+                _tree_files(staging) == _tree_files(output),
+                f"release stage already exists with different content: {output}",
+            )
+            return
+        try:
+            staging.rename(output)
+        except FileExistsError:
+            require(output.is_dir(), f"release stage path is not a directory: {output}")
+            require(
+                _tree_files(staging) == _tree_files(output),
+                f"release stage already exists with different content: {output}",
+            )
 
 
 def verify(directory: Path, version: str) -> dict[str, dict]:
@@ -301,6 +354,40 @@ def verify_remote_tag(tag: str, expected_commit: str) -> None:
     raise ValueError("release tag has too many annotations")
 
 
+def release_pages(endpoint: str) -> list[dict]:
+    pages = gh_api(endpoint + "?per_page=100", "--paginate", "--slurp")
+    return [item for page in pages for item in page]
+
+
+def upload_release_assets(tag: str, directory: Path, files: dict[str, dict]) -> None:
+    """Upload (or replace) every verified asset on an existing release."""
+    subprocess.run(
+        [
+            "gh", "release", "upload", tag, "--repo", REPO, "--clobber",
+            *(str(directory / name) for name in files),
+        ],
+        check=True,
+    )
+
+
+def promote_draft(
+    draft_endpoint: str, tag: str, prerelease: bool, latest: bool
+) -> None:
+    released = gh_api(
+        draft_endpoint, "--method", "PATCH", "-F", "draft=false",
+        "-f", f"make_latest={'true' if latest else 'false'}",
+    )
+    require(
+        released["tag_name"] == tag
+        and released["draft"] is False
+        and released["prerelease"] is prerelease,
+        "GitHub did not promote the release on the expected channel",
+    )
+    if latest:
+        selected = gh_api(f"repos/{REPO}/releases/latest")
+        require(selected["tag_name"] == tag, "GitHub did not select this stable release as Latest")
+
+
 def publish(directory: Path, tag: str, version: str) -> None:
     require(
         os.environ.get("GITHUB_ACTIONS") == "true"
@@ -313,52 +400,83 @@ def publish(directory: Path, tag: str, version: str) -> None:
     files = verify(directory, version)
     verify_remote_tag(tag, revision)
     endpoint = f"repos/{REPO}/releases"
-    pages = gh_api(endpoint + "?per_page=100", "--paginate", "--slurp")
-    releases = [release for page in pages for release in page]
+    releases = release_pages(endpoint)
+    matching = [item for item in releases if item["tag_name"] == tag]
     require(
-        all(release["tag_name"] != tag for release in releases), f"release {tag} already exists"
+        len(matching) <= 1,
+        f"multiple GitHub releases use {tag}; remove the duplicates before retrying",
     )
     parsed = parse_release_version(version)
     prerelease = parsed.prerelease is not None
-    existing = published_stable_versions(releases)
+    existing = published_stable_versions(
+        [item for item in releases if item["tag_name"] != tag]
+    )
     latest = not prerelease and (
         not existing or tuple(map(int, parsed.core.split("."))) > max(existing)
     )
 
-    # Create as a draft. The immutable public release is created only after
-    # every asset has been uploaded and checked against its local SHA-256.
-    subprocess.run(
-        [
-            "gh", "release", "create", tag, "--repo", REPO, "--verify-tag", "--draft",
-            "--title", f"Inkling {tag}", "--generate-notes", "--latest=false",
-            *(["--prerelease"] if prerelease else []),
-            *(str(directory / name) for name in files),
-        ],
-        check=True,
-    )
-    pages = gh_api(endpoint + "?per_page=100", "--paginate", "--slurp")
-    drafts = [release for page in pages for release in page if release["tag_name"] == tag]
-    require(
-        len(drafts) == 1 and drafts[0]["draft"] is True and drafts[0]["prerelease"] is prerelease,
-        "could not identify the new draft with the expected channel",
-    )
-    draft_endpoint = f"{endpoint}/{int(drafts[0]['id'])}"
+    if matching:
+        record = matching[0]
+        require(
+            record["prerelease"] is prerelease,
+            f"existing release {tag} is on a different channel; "
+            "delete or correct it before retrying",
+        )
+        draft_endpoint = f"{endpoint}/{int(record['id'])}"
+        if record["draft"]:
+            # A previous attempt created the draft but failed while uploading
+            # assets or promoting it. Reuse that draft (GitHub rejects a second
+            # release for the same tag) and replace every asset so a partial
+            # upload converges on the verified local bytes.
+            upload_release_assets(tag, directory, files)
+        else:
+            # Promotion already happened. A rerun is a no-op only when the
+            # published release carries exactly the verified assets; otherwise
+            # the immutable release no longer matches this build.
+            assets = gh_api(draft_endpoint + "/assets?per_page=100")
+            verify_uploaded_assets(assets, files)
+            verify_remote_tag(tag, revision)
+            if latest:
+                # A rerun must not leave the GitHub Latest pointer stale. The
+                # promotion path verifies it after PATCH; the no-op path has to
+                # prove the already published release still owns that pointer.
+                selected = gh_api(f"repos/{REPO}/releases/latest")
+                require(
+                    selected["tag_name"] == tag,
+                    "GitHub Latest does not point at this published stable release",
+                )
+            print(
+                f"Release {tag} is already published; its assets match the verified build, "
+                "nothing to do"
+            )
+            return
+    else:
+        # Create as a draft. The immutable public release is created only after
+        # every asset has been uploaded and checked against its local SHA-256.
+        subprocess.run(
+            [
+                "gh", "release", "create", tag, "--repo", REPO, "--verify-tag", "--draft",
+                "--title", f"Inkling {tag}", "--generate-notes", "--latest=false",
+                *(["--prerelease"] if prerelease else []),
+                *(str(directory / name) for name in files),
+            ],
+            check=True,
+        )
+        matching = [
+            item for item in release_pages(endpoint) if item["tag_name"] == tag
+        ]
+        require(
+            len(matching) == 1
+            and matching[0]["draft"] is True
+            and matching[0]["prerelease"] is prerelease,
+            "could not identify the new draft with the expected channel",
+        )
+        draft_endpoint = f"{endpoint}/{int(matching[0]['id'])}"
+
     assets = gh_api(draft_endpoint + "/assets?per_page=100")
     verify_uploaded_assets(assets, files)
     verify_remote_tag(tag, revision)
-    released = gh_api(
-        draft_endpoint, "--method", "PATCH", "-F", "draft=false",
-        "-f", f"make_latest={'true' if latest else 'false'}",
-    )
-    require(
-        released["tag_name"] == tag
-        and released["draft"] is False
-        and released["prerelease"] is prerelease,
-        "GitHub did not promote the release on the expected channel",
-    )
-    if latest:
-        selected = gh_api(f"{endpoint}/latest")
-        require(selected["tag_name"] == tag, "GitHub did not select this stable release as Latest")
+    promote_draft(draft_endpoint, tag, prerelease, latest)
     print(f"Published {tag} on GitHub")
 
 

@@ -1,5 +1,7 @@
 # Tauri 2 与 GPUI：同一批 Markdown 的本机对照
 
+> **现状（2026-12）**：Zorite 富编辑后端与 vendored crate 已移除；当前仅保留 zorite-markdown 语法依赖，Rich 由 Native 实现。以下内容为当时的评估记录。
+
 2026-11-25 · Apple M1 Pro / macOS 27.2.1
 
 > 后续：[编辑方案系统评估](editor-performance-evaluation.md)增加 CodeMirror 视口轻渲染、持续编辑、滚动、RSS 和源文测试；Muya 100 KiB 样本的新版对照测到约 9.54 秒。

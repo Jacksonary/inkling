@@ -39,7 +39,7 @@ impl Kind {
         Self::Math,
     ];
 
-    pub fn label(self, labels: &zorite_editor::Labels) -> gpui::SharedString {
+    pub fn label(self, labels: &super::Labels) -> gpui::SharedString {
         match self {
             Self::Text => labels.text.clone(),
             Self::Heading(1) => labels.heading_1.clone(),
@@ -63,6 +63,141 @@ impl Kind {
 pub(super) struct Target {
     pub kind: Kind,
     lines: Range<usize>,
+}
+
+/// Kinds that are safe to apply independently to every line of a multi-line
+/// selection. Wrapper kinds (Code/Math) and Callout need a title or fence line
+/// of their own, so they stay single-target only.
+pub(super) fn per_line_safe(kind: Kind) -> bool {
+    matches!(
+        kind,
+        Kind::Text | Kind::Heading(_) | Kind::Bullet | Kind::Numbered | Kind::Task | Kind::Quote
+    )
+}
+
+/// Target used to render the "Turn into" menu for a multi-line selection.
+/// Every covered line must be independently convertible; otherwise the command
+/// is unavailable instead of silently rewriting part of the selection.
+pub(super) fn multi_line_target(
+    doc: &LineDoc,
+    index: &BlockIndex,
+    lines: Range<usize>,
+) -> Option<Target> {
+    if lines.len() < 2 || lines.end > doc.line_count() {
+        return None;
+    }
+    let mut kind = None;
+    for line in lines.clone() {
+        // A blank source row cannot carry a list, heading or quote marker.
+        // Leave it out of the target check so selections that contain blank
+        // lines between real paragraphs stay convertible.
+        if blank_line(doc.line(line)) {
+            continue;
+        }
+        let target = target(doc, index, line)?;
+        if !per_line_safe(target.kind) {
+            return None;
+        }
+        // A setext heading owns an underline line and cannot be converted one
+        // row at a time. Keep the whole command unavailable rather than showing
+        // a menu item that always no-ops.
+        if matches!(target.kind, Kind::Heading(_)) && target.lines.len() > 1 {
+            return None;
+        }
+        kind.get_or_insert(target.kind);
+    }
+    Some(Target { kind: kind?, lines })
+}
+
+/// Apply `to` to each source line in `lines` as one exact transaction.
+///
+/// Each line keeps its own content and line ending. The whole command is a
+/// no-op when any line lives in a table, HTML block, code fence, display math
+/// or another structure this per-line conversion cannot preserve.
+pub(super) fn edit_lines(
+    doc: &LineDoc,
+    index: &BlockIndex,
+    lines: Range<usize>,
+    to: Kind,
+) -> Option<Edit> {
+    if !per_line_safe(to) || lines.len() < 2 || lines.end > doc.line_count() {
+        return None;
+    }
+    let first = lines.start;
+    let last = lines.end - 1;
+    let first_text = doc.line(first);
+    let bom = if first == 0 && first_text.starts_with('\u{feff}') {
+        '\u{feff}'.len_utf8()
+    } else {
+        0
+    };
+    let mut replacement = String::new();
+    let mut changed = false;
+    let mut number = 1;
+    for line in lines.clone() {
+        let row = source_row(doc, line);
+        // Blank rows have no block to convert and would otherwise become empty
+        // list items (`- ` or `N. `). Keep every blank row byte-identical and
+        // do not spend a number on it, so numbered items stay contiguous.
+        if blank_line(row.text) {
+            // The transaction range starts after a first-line BOM, so keep it
+            // out of the replacement instead of duplicating it.
+            let piece = if line == first {
+                row.text.get(bom..).unwrap_or(row.text)
+            } else {
+                row.text
+            };
+            replacement.push_str(piece);
+            if line < last {
+                replacement.push_str(row.eol);
+            }
+            continue;
+        }
+        let target = target(doc, index, line)?;
+        if !per_line_safe(target.kind) {
+            return None;
+        }
+        let unchanged = target.kind == to;
+        let piece = if unchanged {
+            row.text.to_owned()
+        } else {
+            changed = true;
+            let single = Target {
+                kind: target.kind,
+                lines: line..line + 1,
+            };
+            let edit = single.edit_with_number(doc, index, to, number)?;
+            // Safe kinds always assemble one physical line per source row.
+            if edit.text.contains(['\n', '\r']) {
+                return None;
+            }
+            edit.text
+        };
+        if line == first && unchanged {
+            // A converted first line already dropped the BOM inside `edit`.
+            replacement.push_str(piece.get(bom..).unwrap_or(&piece));
+        } else {
+            replacement.push_str(&piece);
+        }
+        if line < last {
+            replacement.push_str(row.eol);
+        }
+        // A line already in the target kind stays byte-identical, including its
+        // old number. Later converted lines continue with the running position;
+        // renumbering pre-existing items is intentionally out of scope.
+        number += 1;
+    }
+    if !changed {
+        return None;
+    }
+    let start = doc.line_byte_start(first) + bom;
+    let end = doc.line_byte_start(last + 1) - source_row(doc, last).eol.len();
+    let caret = start + replacement.len();
+    Some(Edit {
+        range: start..end,
+        text: replacement,
+        caret,
+    })
 }
 
 pub(super) fn target(doc: &LineDoc, index: &BlockIndex, line: usize) -> Option<Target> {
@@ -193,7 +328,7 @@ fn quote_end(text: &str, depth: usize) -> usize {
     native_markup::quote_prefixes(text)
         .into_iter()
         .take(depth)
-        .last()
+        .next_back()
         .map_or(0, |prefix| prefix.end)
 }
 
@@ -205,6 +340,14 @@ fn spaces(text: &str) -> usize {
     text.bytes()
         .take_while(|byte| matches!(byte, b' ' | b'\t'))
         .count()
+}
+
+/// True for a source row that contains only spaces or tabs. Such a row has no
+/// block content and must stay byte-identical during multi-line conversion.
+fn blank_line(text: &str) -> bool {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let text = text.strip_suffix('\r').unwrap_or(text);
+    text.bytes().all(|byte| matches!(byte, b' ' | b'\t'))
 }
 
 struct ContainerPrefix {
@@ -235,7 +378,7 @@ fn container_prefix(
             .filter(|list| !list.continuation)
             .map(|list| list.prefix_len)
             .or_else(|| {
-                let (prefix_len, ..) = zorite_editor::list_prefix(&text[quotes..])?;
+                let (prefix_len, ..) = super::list_syntax::list_prefix(&text[quotes..])?;
                 let marker_end = quotes + prefix_len;
                 Some(
                     marker_end
@@ -258,6 +401,16 @@ fn container_prefix(
 
 impl Target {
     pub fn edit(self, doc: &LineDoc, index: &BlockIndex, to: Kind) -> Option<Edit> {
+        self.edit_with_number(doc, index, to, 1)
+    }
+
+    fn edit_with_number(
+        self,
+        doc: &LineDoc,
+        index: &BlockIndex,
+        to: Kind,
+        number_base: usize,
+    ) -> Option<Edit> {
         if self.kind == to {
             return None;
         }
@@ -334,6 +487,7 @@ impl Target {
                         &outer_next,
                         default_eol,
                         to,
+                        number_base,
                     );
                 }
                 rows.remove(0);
@@ -344,6 +498,7 @@ impl Target {
                     &outer_next,
                     default_eol,
                     to,
+                    number_base,
                 );
             }
             Kind::Quote | Kind::Callout => {
@@ -413,6 +568,7 @@ impl Target {
             &outer_next,
             default_eol,
             to,
+            number_base,
         )
     }
 }
@@ -424,6 +580,7 @@ fn assemble(
     next_prefix: &str,
     eol: &str,
     kind: Kind,
+    number_base: usize,
 ) -> Option<Edit> {
     if rows.is_empty() {
         rows.push(Row {
@@ -489,7 +646,7 @@ fn assemble(
             Kind::Bullet => text.push_str("- "),
             Kind::Numbered => {
                 use std::fmt::Write;
-                let _ = write!(text, "{}. ", i + 1);
+                let _ = write!(text, "{}. ", i + number_base);
             }
             Kind::Task => text.push_str("- [ ] "),
             Kind::Quote | Kind::Callout => text.push_str("> "),

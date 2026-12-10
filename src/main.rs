@@ -1,28 +1,61 @@
 #[macro_use]
 mod i18n;
+mod actions;
 mod app;
 mod assets;
+mod diagnostics;
 mod document;
 mod durability;
 mod editor;
 mod instance;
 mod media;
 mod media_remote;
+mod platform;
 mod reader;
 mod rendering;
-mod table_bench;
 mod tables;
 mod update;
 mod workspace;
 
-// Exercise the production editor with GPUI's offscreen window in Debug CI.
-#[cfg(all(test, debug_assertions))]
+// Exercise the production editor with GPUI's offscreen window in tests. These
+// checks only use the test-support window APIs, so they run in debug and
+// release test profiles alike.
+#[cfg(test)]
 #[path = "../tests/qa/editor-offscreen/mod.rs"]
 mod editor_offscreen;
 
-use std::{
-    cell::RefCell, collections::VecDeque, env, ffi::OsStr, path::PathBuf, rc::Rc, time::Instant,
-};
+use std::{cell::RefCell, collections::VecDeque, env, ffi::OsStr, path::PathBuf, rc::Rc};
+
+#[cfg(target_os = "linux")]
+static SHUTDOWN_SIGNAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Consume a pending SIGINT/SIGTERM request. Kept separate from the signal
+/// handler so tests can exercise the flag without sending a real signal.
+#[cfg(any(target_os = "linux", test))]
+fn take_shutdown_signal(requested: &std::sync::atomic::AtomicBool) -> bool {
+    requested.swap(false, std::sync::atomic::Ordering::AcqRel)
+}
+
+#[cfg(target_os = "linux")]
+extern "C" fn on_shutdown_signal(_: i32) {
+    // Async-signal-safe: only an atomic store.
+    SHUTDOWN_SIGNAL.store(true, std::sync::atomic::Ordering::Release);
+}
+
+#[cfg(target_os = "linux")]
+fn install_shutdown_signal_handlers() {
+    unsafe extern "C" {
+        fn signal(signum: i32, handler: usize) -> usize;
+    }
+    const SIGINT: i32 = 2;
+    const SIGTERM: i32 = 15;
+    let handler = on_shutdown_signal as usize;
+    // Installation failure leaves the default terminate behavior in place.
+    unsafe {
+        let _ = signal(SIGINT, handler);
+        let _ = signal(SIGTERM, handler);
+    }
+}
 
 /// Compiled-profile metadata read by the packaging gate. The marker lives in
 /// the executable itself; no user-facing CLI flag is added for verification.
@@ -63,9 +96,31 @@ fn main() {
     // GUI replaces this with the saved or application-aware system choice once
     // it reads its state directory.
     i18n::set_lang(i18n::global_system_lang());
-    let started = Instant::now();
     let mut arguments = env::args_os().skip(1);
     let argument = arguments.next();
+    let smoke = argument.as_deref() == Some(OsStr::new("--smoke-test"));
+    let probe_source = argument.as_deref() == Some(OsStr::new("--probe-source"));
+    let probe = probe_source || argument.as_deref() == Some(OsStr::new("--probe"));
+
+    let export_kind = match argument.as_deref() {
+        Some(flag) if flag == OsStr::new("--export-html") => Some(ExportFormat::Html),
+        Some(flag) if flag == OsStr::new("--export-pdf") => Some(ExportFormat::Pdf),
+        _ => None,
+    };
+    let install_helper = argument.as_deref() == Some(OsStr::new("--install-update-helper"));
+    let headless_cli = export_kind.is_some() || install_helper;
+
+    // Start diagnostics before any fallible startup branch. Headless CLI modes
+    // and the diagnostic window must never write into the real user state
+    // directory: export QA asserts that INKLING_DATA_DIR is untouched.
+    let startup_data_dir = workspace::app_data_dir().ok();
+    if !smoke
+        && !probe
+        && !headless_cli
+        && let Some(data_dir) = startup_data_dir.as_deref()
+    {
+        let _ = diagnostics::init(data_dir);
+    }
 
     #[cfg(target_os = "macos")]
     if argument.as_deref() == Some(OsStr::new("--install-update-helper")) {
@@ -76,19 +131,6 @@ fn main() {
         return;
     }
 
-    if argument.as_deref() == Some(OsStr::new("--table-bench")) {
-        if let Err(error) = table_bench::run(started, arguments) {
-            eprintln!("{error}");
-            std::process::exit(2);
-        }
-        return;
-    }
-
-    let export_kind = match argument.as_deref() {
-        Some(flag) if flag == OsStr::new("--export-html") => Some(ExportFormat::Html),
-        Some(flag) if flag == OsStr::new("--export-pdf") => Some(ExportFormat::Pdf),
-        _ => None,
-    };
     if let Some(kind) = export_kind {
         // Headless export follows the global device language, as documented.
         // It must not read a saved preference or reconcile desktop language
@@ -159,9 +201,6 @@ fn main() {
         return;
     }
 
-    let smoke = argument.as_deref() == Some(OsStr::new("--smoke-test"));
-    let probe_source = argument.as_deref() == Some(OsStr::new("--probe-source"));
-    let probe = probe_source || argument.as_deref() == Some(OsStr::new("--probe"));
     #[cfg(target_os = "macos")]
     let _installation_guard = if !smoke && !probe {
         match update::install_macos::guard_gui_startup() {
@@ -205,6 +244,9 @@ fn main() {
         // but must not become a writer in the real user state directory.
         let scratch = tempfile::tempdir().unwrap_or_else(|error| launch_error(error));
         workspace::set_runtime_data_dir(scratch.path().to_path_buf());
+        // Keep the diagnostic log inside the same scratch state directory.
+        let _ = diagnostics::init(scratch.path());
+        diagnostics::log_info("diagnostic window starting");
         // Read-only: diagnostics resolve the scratch directory without ever
         // touching the real state directory or desktop language metadata.
         // Keep the global device language selected above instead of consulting
@@ -221,7 +263,12 @@ fn main() {
             .map(std::path::absolute)
             .collect::<std::io::Result<_>>()
             .unwrap_or_else(|error| launch_error(error));
-        let data_dir = workspace::app_data_dir().unwrap_or_else(|error| launch_error(error));
+        // Reuse the directory resolved for diagnostics so both attach to the
+        // same state root even if the environment changes later.
+        let data_dir = match startup_data_dir {
+            Some(data_dir) => data_dir,
+            None => workspace::app_data_dir().unwrap_or_else(|error| launch_error(error)),
+        };
         // Read the saved UI language before the instance check so a forwarding
         // timeout is shown in the user's chosen language. This path performs no
         // state or desktop writes.
@@ -230,6 +277,7 @@ fn main() {
             Ok(instance::Launch::Forwarded) => return,
             Ok(instance::Launch::Primary(primary)) => {
                 workspace::set_runtime_data_dir(primary.data_dir().to_path_buf());
+                diagnostics::log_info("primary window starting");
                 Some(primary)
             }
             Err(error) => launch_error(error),
@@ -293,13 +341,18 @@ fn main() {
         })
         .detach();
 
+        let mut startup = if diagnostic {
+            app::StartupState::default()
+        } else {
+            app::read_startup_state()
+        };
         let main_window = cx
-            .open_window(app::window_options(cx), |window, cx| {
+            .open_window(app::window_options(cx, &mut startup), |window, cx| {
                 let root = cx.new(|cx| {
                     if diagnostic {
                         Inkling::new_for_diagnostics(window, cx)
                     } else {
-                        Inkling::new(window, cx)
+                        Inkling::new_with_startup(window, cx, startup)
                     }
                 });
                 let weak = root.downgrade();
@@ -309,6 +362,7 @@ fn main() {
                             this.request_quit(window, cx);
                             false
                         } else {
+                            this.flush_session(window, cx);
                             true
                         }
                     })
@@ -334,6 +388,38 @@ fn main() {
                 root
             })
             .expect("open Inkling window");
+        // Dock Quit and logout/restart terminate the application without
+        // going through `windowShouldClose` or the QuitApp action. This hook
+        // cannot cancel termination; it only guarantees the table editor is
+        // settled, one recovery snapshot is written, and the session is
+        // flushed before the process exits.
+        let quit_window = main_window;
+        cx.on_app_quit(move |cx| {
+            let _ = quit_window.update(cx, |app, window, cx| {
+                app.flush_for_system_quit(window, cx);
+            });
+            async {}
+        })
+        .detach();
+        #[cfg(target_os = "linux")]
+        {
+            // Linux logout/shutdown sends SIGTERM (or SIGINT) without
+            // necessarily running the platform quit path. Forward the signal
+            // into `App::quit` so `on_app_quit` still flushes recovery/session.
+            install_shutdown_signal_handlers();
+            cx.spawn(async move |cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(250))
+                        .await;
+                    if take_shutdown_signal(&SHUTDOWN_SIGNAL) {
+                        cx.update(|cx| cx.quit());
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
         if let Some(inbox) = inbox {
             let executor = cx.background_executor().clone();
             cx.spawn(async move |cx| {
@@ -342,12 +428,22 @@ fn main() {
                     let pending = {
                         let inbox = inbox.clone();
                         executor
-                            .spawn(async move { instance::collect(&inbox).unwrap_or_default() })
+                            .spawn(async move {
+                                match instance::collect(&inbox) {
+                                    Ok(pending) => pending,
+                                    Err(error) => {
+                                        diagnostics::log_error(&format!(
+                                            "instance inbox read failed: {error}"
+                                        ));
+                                        Vec::new()
+                                    }
+                                }
+                            })
                             .await
                     };
                     let has_ipc = !pending.is_empty();
-                    if has_ipc || launch.borrow().has_work() {
-                        if main_window
+                    if (has_ipc || launch.borrow().has_work())
+                        && main_window
                             .update(cx, |app, window, cx| {
                                 if !app.accepts_external_open() {
                                     return;
@@ -367,9 +463,8 @@ fn main() {
                                 launch.dispatch(app, window, cx);
                             })
                             .is_err()
-                        {
-                            break;
-                        }
+                    {
+                        break;
                     }
                 }
             })
@@ -458,6 +553,7 @@ fn markdown_export_input(path: &std::path::Path) -> std::io::Result<PathBuf> {
 }
 
 fn launch_error(error: std::io::Error) -> ! {
+    diagnostics::log_error(&format!("startup failed: {error}"));
     eprintln!(
         "{}",
         trf!(
@@ -467,4 +563,22 @@ fn launch_error(error: std::io::Error) -> ! {
         )
     );
     std::process::exit(2);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn shutdown_signal_flag_is_consumed_once() {
+        let requested = AtomicBool::new(false);
+        assert!(!take_shutdown_signal(&requested));
+        requested.store(true, Ordering::Release);
+        assert!(take_shutdown_signal(&requested));
+        assert!(
+            !take_shutdown_signal(&requested),
+            "the forwarded signal must not quit twice"
+        );
+    }
 }

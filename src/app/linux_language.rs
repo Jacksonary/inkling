@@ -17,11 +17,12 @@
 use std::{
     env,
     ffi::OsStr,
-    fs,
-    io::{self, Write as _},
+    fs, io,
     os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
 };
+
+use crate::durability::{self, AtomicWriteOptions, FileMode, StagedWrite};
 
 use crate::i18n::Lang;
 
@@ -137,16 +138,21 @@ fn sync_desktop_name_at(path: &Path, lang: Lang) -> io::Result<bool> {
     let Some(directory) = path.parent() else {
         return Ok(false);
     };
-    // `persist` renames the temporary file over the entry atomically, so a
-    // crash or a concurrent launcher read never observes a partial file.
+    // `commit` renames the temporary file over the entry atomically, so a
+    // crash or a concurrent launcher read never observes a partial file. This
+    // path historically does not sync the parent directory.
     let mode = metadata.permissions().mode();
-    let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
-    temporary
-        .as_file()
-        .set_permissions(fs::Permissions::from_mode(mode))?;
-    temporary.write_all(updated.as_bytes())?;
-    temporary.as_file().sync_all()?;
-    temporary.persist(path).map_err(|error| error.error)?;
+    let mut staged = StagedWrite::create(
+        path,
+        &AtomicWriteOptions {
+            file_mode: FileMode::Unix(mode),
+            parent_sync: crate::durability::ParentSync::Skip,
+            ..AtomicWriteOptions::default()
+        },
+    )?;
+    staged.write_all(updated.as_bytes())?;
+    staged.sync()?;
+    staged.commit()?;
     Ok(true)
 }
 

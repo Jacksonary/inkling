@@ -179,7 +179,7 @@ pub(super) fn nav_button(
             canvas(
                 |_, _, _| (),
                 move |bounds, (), window, _| {
-                    zorite_editor::icon::paint_round_polyline(
+                    crate::editor::icon::paint_round_polyline(
                         window,
                         bounds,
                         &chevron,

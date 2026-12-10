@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import importlib.util
 import io
 import json
 import struct
@@ -14,16 +13,17 @@ import tarfile
 import tempfile
 import unittest
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from lib.checker import load_module
+from lib.fixtures import compiled_profile_marker
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts/check-ci-package.py"
-SPEC = importlib.util.spec_from_file_location("check_ci_package", SCRIPT)
-assert SPEC is not None and SPEC.loader is not None
-checker = importlib.util.module_from_spec(SPEC)
-sys.modules[SPEC.name] = checker
-SPEC.loader.exec_module(checker)
+checker = load_module("check_ci_package", SCRIPT)
 
 VERSION = "0.1.0"
 DISCLOSURE_FILES = ("THIRD_PARTY_NOTICES.txt", "sbom.spdx.json", "PACKAGE_METADATA.json")
@@ -78,6 +78,8 @@ class LayoutTests(unittest.TestCase):
                     "Contents/Resources/Inkling.icns",
                     "Contents/Resources/BUILD-INFO.txt",
                     "Contents/Resources/DISTRIBUTION.txt",
+                    "Contents/Resources/LICENSE",
+                    "Contents/Resources/NOTICE",
                     "Contents/Resources/THIRD_PARTY_NOTICES.txt",
                     "Contents/Resources/sbom.spdx.json",
                     "Contents/Resources/en.lproj/InfoPlist.strings",
@@ -101,6 +103,8 @@ class LayoutTests(unittest.TestCase):
                     "install.sh",
                     "README.txt",
                     "share/applications/local.inkling.app.desktop",
+                    "share/doc/inkling/LICENSE",
+                    "share/doc/inkling/NOTICE",
                     "share/doc/inkling/THIRD_PARTY_NOTICES.txt",
                     "share/doc/inkling/sbom.spdx.json",
                     "share/doc/inkling/PACKAGE_METADATA.json",
@@ -117,6 +121,8 @@ class LayoutTests(unittest.TestCase):
                     "BUILD-INFO.txt",
                     "DISTRIBUTION.txt",
                     "Inkling.exe",
+                    "LICENSE",
+                    "NOTICE",
                     "README.txt",
                     "THIRD_PARTY_NOTICES.txt",
                     "sbom.spdx.json",
@@ -205,6 +211,86 @@ class LayoutTests(unittest.TestCase):
             with self.subTest(name=name):
                 with self.assertRaises(checker.CheckError):
                     checker.normalize_member(name, is_directory=False)
+
+
+class ProjectLicenseLayoutTests(unittest.TestCase):
+    """LICENSE/NOTICE are per-platform layout files, not metadata disclosures."""
+
+    platforms = (
+        ("macos", "Contents/Resources"),
+        ("linux", "share/doc/inkling"),
+        ("windows", ""),
+    )
+
+    def test_license_and_notice_paths_exist_in_every_platform_layout(self) -> None:
+        for platform, directory in self.platforms:
+            layout = checker.expected_layout(platform, VERSION)
+            for name in checker.PROJECT_LICENSE_FILES:
+                with self.subTest(platform=platform, name=name):
+                    relative = checker.disclosure_member_path(platform, name)
+                    expected = f"{directory}/{name}" if directory else name
+                    self.assertEqual(relative, expected)
+                    self.assertIn(relative, layout.files)
+                    # LICENSE/NOTICE are verified separately by
+                    # verify_license_files; they must not drift into the shared
+                    # PACKAGE_METADATA disclosure_files set.
+                    self.assertNotIn(name, checker.DISCLOSURE_FILES)
+                    self.assertNotIn(name, DISCLOSURE_FILES)
+
+    def test_missing_notice_is_rejected_for_every_platform(self) -> None:
+        for platform, _directory in self.platforms:
+            layout = checker.expected_layout(platform, VERSION)
+            notice = checker.disclosure_member_path(platform, "NOTICE")
+            complete = {f"{layout.root}/{relative}" for relative in layout.files}
+            directories = checker.expected_directories(layout)
+            checker.validate_member_names(layout, complete, directories)
+            with self.subTest(platform=platform):
+                with self.assertRaisesRegex(checker.CheckError, r"missing files: .*NOTICE"):
+                    checker.validate_member_names(
+                        layout,
+                        complete - {f"{layout.root}/{notice}"},
+                        directories,
+                    )
+
+    def test_notice_content_mismatch_is_rejected_for_every_platform(self) -> None:
+        for platform, _directory in self.platforms:
+            with self.subTest(platform=platform), tempfile.TemporaryDirectory() as temporary:
+                layout = checker.expected_layout(platform, VERSION)
+                root = Path(temporary)
+                packaged = {}
+                for name in checker.PROJECT_LICENSE_FILES:
+                    relative = checker.disclosure_member_path(platform, name)
+                    path = root.joinpath(*PurePosixPath(relative).parts)
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes((ROOT / name).read_bytes())
+                    packaged[name] = path
+
+                checker.verify_license_files(root, layout)
+                packaged["NOTICE"].write_bytes(b"tampered notice\n")
+                with self.assertRaisesRegex(
+                    checker.CheckError, "packaged NOTICE differs from the repository"
+                ):
+                    checker.verify_license_files(root, layout)
+
+
+    def test_verify_license_files_reports_missing_notice(self) -> None:
+        for platform, _directory in self.platforms:
+            with self.subTest(platform=platform), tempfile.TemporaryDirectory() as temporary:
+                layout = checker.expected_layout(platform, VERSION)
+                root = Path(temporary)
+                for name in checker.PROJECT_LICENSE_FILES:
+                    relative = checker.disclosure_member_path(platform, name)
+                    path = root.joinpath(*PurePosixPath(relative).parts)
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes((ROOT / name).read_bytes())
+
+                notice_relative = checker.disclosure_member_path(platform, "NOTICE")
+                root.joinpath(*PurePosixPath(notice_relative).parts).unlink()
+                with self.assertRaisesRegex(
+                    checker.CheckError,
+                    "archive is missing NOTICE at " + notice_relative,
+                ):
+                    checker.verify_license_files(root, layout)
 
 
 class MacLocalizationTests(unittest.TestCase):
@@ -321,6 +407,8 @@ class ExtractionTests(unittest.TestCase):
                 (directory + "\\README.txt", b"windows package", 0o100644),
                 (directory + "\\BUILD-INFO.txt", b"build info", 0o100644),
                 (directory + "\\DISTRIBUTION.txt", b"distribution", 0o100644),
+                (directory + "\\LICENSE", b"license", 0o100644),
+                (directory + "\\NOTICE", b"notice", 0o100644),
                 (directory + "\\THIRD_PARTY_NOTICES.txt", b"notices", 0o100644),
                 (directory + "\\sbom.spdx.json", b"{}", 0o100644),
                 (directory + "\\PACKAGE_METADATA.json", b"{}", 0o100644),
@@ -345,6 +433,8 @@ class ExtractionTests(unittest.TestCase):
             (root + "/BUILD-INFO.txt", b"build info", 0o644, False),
             (root + "/DISTRIBUTION.txt", b"distribution", 0o644, False),
             (root + "/install.sh", b"#!/bin/sh\n", 0o755, False),
+            (root + "/share/doc/inkling/LICENSE", b"license", 0o644, False),
+            (root + "/share/doc/inkling/NOTICE", b"notice", 0o644, False),
             (root + "/README.txt", b"linux package", 0o644, False),
             (
                 root + "/share/applications/local.inkling.app.desktop",
@@ -517,10 +607,7 @@ class WindowsVersionInfoTests(unittest.TestCase):
 class CompiledProfileTests(unittest.TestCase):
     @staticmethod
     def marker(profile: str = "release", opt_level: str = "3", debug: str = "false") -> bytes:
-        return (
-            f"INKLING_COMPILED_PROFILE_V1;profile={profile};"
-            f"opt_level={opt_level};debug={debug}"
-        ).encode("ascii")
+        return compiled_profile_marker(profile, opt_level, debug)
 
     def write_binary(self, root: Path, payload: bytes) -> Path:
         binary = root / "inkling"
@@ -639,6 +726,7 @@ class VerifyArchiveProfileGateTests(unittest.TestCase):
                 )
             self.assertTrue(evidence["checks"]["updates_enabled"])
             self.assertEqual(evidence["package_mode"], "public-release")
+            self.assertEqual(evidence["licenses"]["project_license"], "Apache-2.0")
             self.assertEqual(evidence["signing"]["code_signing"], "none")
             self.assertIsNone(evidence["signing"]["publisher_identity"])
             self.assertIsNone(evidence["signing"]["expected_publisher_identity"])
@@ -701,7 +789,7 @@ class VerifyArchiveProfileGateTests(unittest.TestCase):
             "dirty_tracked_files": False,
         }
         notice = {
-            "project_license": "NOASSERTION",
+            "project_license": "Apache-2.0",
             "license_text_package_count": "4",
             "license_text_present_package_count": "3",
             "license_text_missing_count": "1",
@@ -938,7 +1026,7 @@ class ReleaseEvidenceNegativeTests(unittest.TestCase):
             layout, root, binary = self.package_fixture(base)
             self.write_build_info(root, binary, layout)
             (root / checker.DISTRIBUTION_NAME).write_text(
-                "platform=windows\nproject_license=NOASSERTION\n"
+                "platform=windows\nproject_license=Apache-2.0\n"
                 "public_distribution_claim=no\ncode_signing=none\n",
                 encoding="utf-8",
             )
@@ -959,8 +1047,8 @@ class ReleaseEvidenceNegativeTests(unittest.TestCase):
             self.write_build_info(root, binary, layout)
             notice = (
                 "INKLING THIRD-PARTY NOTICES\n"
-                "ROOT PROJECT LICENSE: OWNER DECISION REQUIRED\n"
-                "KaTeX fonts\nMermaid\npath:vendor/zorite-editor\n"
+                "ROOT PROJECT LICENSE: Apache-2.0\n"
+                "KaTeX fonts\nMermaid\nzorite-editor (derived portions)\n"
             )
             (root / checker.THIRD_PARTY_NOTICES_NAME).write_text(notice, encoding="utf-8")
             (root / checker.SPDX_SBOM_NAME).write_text('{"tampered":true}\n', encoding="utf-8")
@@ -1079,9 +1167,9 @@ class DisclosureGateTests(unittest.TestCase):
             (
                 ("cargo", "MIT", "LT-shared"),
                 ("cargo", "MIT", "LT-shared"),
-                ("cargo", "MIT", "none attached (see owner decision)"),
+                ("cargo", "MIT", "none attached (see component note)"),
                 ("logical", "OFL-1.1", "LT-font"),
-                ("project-asset", "NOASSERTION", "none attached (see owner decision)"),
+                ("project-asset", "NOASSERTION", "none attached (see component note)"),
             ),
             1,
         ):
@@ -1103,6 +1191,15 @@ class DisclosureGateTests(unittest.TestCase):
 
     marker = "INKLING_COMPILED_PROFILE_V1;profile=release;opt_level=3;debug=false"
 
+    @staticmethod
+    def anchor_for(root: Path) -> Path:
+        """Synthetic repository anchor shaped like ROOT/third_party/.
+
+        It lives under the test's temporary directory so TemporaryDirectory
+        removes it; verify_package_disclosures only reads the anchor path.
+        """
+        return root / ".repository-anchor"
+
     def write_fixture(
         self,
         root: Path,
@@ -1113,16 +1210,18 @@ class DisclosureGateTests(unittest.TestCase):
         layout = checker.expected_layout("windows", VERSION)
         notices = (
             "INKLING THIRD-PARTY NOTICES\n"
-            "ROOT PROJECT LICENSE: OWNER DECISION REQUIRED\n"
+            "ROOT PROJECT LICENSE: Apache-2.0\n"
             f"Candidate source manifest SHA-256: {checker.source_manifest_sha256(ROOT)}\n"
-            "KaTeX fonts\nMermaid\npath:vendor/zorite-editor\n"
+            "KaTeX fonts\nMermaid\nzorite-editor (derived portions)\n"
         )
         packages = [
             {
                 "SPDXID": "SPDXRef-Package-inkling-0.1.0",
                 "name": "inkling",
                 "versionInfo": VERSION,
-                "licenseDeclared": "NOASSERTION",
+                "licenseDeclared": "Apache-2.0",
+                "licenseConcluded": "Apache-2.0",
+                "copyrightText": checker.declared_project_copyright(ROOT),
                 "downloadLocation": "NOASSERTION",
                 "filesAnalyzed": False,
             },
@@ -1148,6 +1247,14 @@ class DisclosureGateTests(unittest.TestCase):
                 "versionInfo": "12.3.0",
                 "licenseDeclared": "MIT",
                 "downloadLocation": "https://github.com/mermaid-js/mermaid",
+                "filesAnalyzed": False,
+            },
+            {
+                "SPDXID": "SPDXRef-Package-zorite-editor-derived-portions-0.11.7",
+                "name": "zorite-editor (derived portions)",
+                "versionInfo": "0.11.7",
+                "licenseDeclared": "MIT",
+                "downloadLocation": "https://crates.io/crates/zorite-editor/0.11.7",
                 "filesAnalyzed": False,
             },
         ]
@@ -1176,6 +1283,21 @@ class DisclosureGateTests(unittest.TestCase):
         }
         (root / "THIRD_PARTY_NOTICES.txt").write_text(notices, encoding="utf-8")
         (root / "sbom.spdx.json").write_text(json.dumps(sbom), encoding="utf-8")
+        (root / "LICENSE").write_bytes((ROOT / "LICENSE").read_bytes())
+        (root / "NOTICE").write_bytes((ROOT / "NOTICE").read_bytes())
+        anchor = self.anchor_for(root)
+        anchor_third_party = anchor / "third_party"
+        anchor_third_party.mkdir(parents=True, exist_ok=True)
+        (anchor_third_party / "THIRD_PARTY_NOTICES.txt").write_bytes(
+            (root / "THIRD_PARTY_NOTICES.txt").read_bytes()
+        )
+        (anchor_third_party / "sbom.spdx.json").write_bytes(
+            (root / "sbom.spdx.json").read_bytes()
+        )
+        (anchor_third_party / "DISCLOSURE_MANIFEST.json").write_bytes(
+            b'{"component_count": 4, "license_text_count": 2, '
+            b'"source_date_epoch": 315532800}\n'
+        )
         metadata = {
             "schema": "inkling-package-metadata/v1",
             "platform": "windows",
@@ -1184,8 +1306,11 @@ class DisclosureGateTests(unittest.TestCase):
             "source_date_epoch": 315_532_800,
             "source_manifest_sha256": source_digest or checker.source_manifest_sha256(ROOT),
             "profile_marker": self.marker,
-            "component_count": 3,
+            "component_count": 4,
             "license_text_count": 2,
+            "disclosure_manifest_sha256": hashlib.sha256(
+                (anchor_third_party / "DISCLOSURE_MANIFEST.json").read_bytes()
+            ).hexdigest(),
             "disclosure_directory": ".",
             "disclosure_files": {
                 "THIRD_PARTY_NOTICES.txt": hashlib.sha256(
@@ -1207,9 +1332,14 @@ class DisclosureGateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             layout, root = self.write_fixture(Path(temporary))
             metadata = checker.verify_package_disclosures(
-                root, layout, VERSION, self.marker, layout.archive_name
+                root,
+                layout,
+                VERSION,
+                self.marker,
+                layout.archive_name,
+                anchor_root=self.anchor_for(root),
             )
-            self.assertEqual(metadata["component_count"], 3)
+            self.assertEqual(metadata["component_count"], 4)
 
     def test_tampered_notices_fail(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -1217,7 +1347,12 @@ class DisclosureGateTests(unittest.TestCase):
             (root / "THIRD_PARTY_NOTICES.txt").write_text("tampered\n", encoding="utf-8")
             with self.assertRaisesRegex(checker.CheckError, "modified after package metadata"):
                 checker.verify_package_disclosures(
-                    root, layout, VERSION, self.marker, layout.archive_name
+                    root,
+                    layout,
+                    VERSION,
+                    self.marker,
+                    layout.archive_name,
+                    anchor_root=self.anchor_for(root),
                 )
 
     def test_wrong_source_manifest_digest_fails(self) -> None:
@@ -1227,7 +1362,12 @@ class DisclosureGateTests(unittest.TestCase):
             )
             with self.assertRaisesRegex(checker.CheckError, "source manifest digest"):
                 checker.verify_package_disclosures(
-                    root, layout, VERSION, self.marker, layout.archive_name
+                    root,
+                    layout,
+                    VERSION,
+                    self.marker,
+                    layout.archive_name,
+                    anchor_root=self.anchor_for(root),
                 )
 
     def test_missing_notices_fails(self) -> None:
@@ -1236,7 +1376,12 @@ class DisclosureGateTests(unittest.TestCase):
             (root / "THIRD_PARTY_NOTICES.txt").unlink()
             with self.assertRaisesRegex(checker.CheckError, "missing disclosure file"):
                 checker.verify_package_disclosures(
-                    root, layout, VERSION, self.marker, layout.archive_name
+                    root,
+                    layout,
+                    VERSION,
+                    self.marker,
+                    layout.archive_name,
+                    anchor_root=self.anchor_for(root),
                 )
 
     def test_missing_sbom_fails(self) -> None:
@@ -1245,7 +1390,42 @@ class DisclosureGateTests(unittest.TestCase):
             (root / "sbom.spdx.json").unlink()
             with self.assertRaisesRegex(checker.CheckError, "missing disclosure file"):
                 checker.verify_package_disclosures(
-                    root, layout, VERSION, self.marker, layout.archive_name
+                    root,
+                    layout,
+                    VERSION,
+                    self.marker,
+                    layout.archive_name,
+                    anchor_root=self.anchor_for(root),
+                )
+
+    def test_missing_license_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            layout, root = self.write_fixture(Path(temporary))
+            (root / "LICENSE").unlink()
+            with self.assertRaisesRegex(checker.CheckError, "archive is missing LICENSE"):
+                checker.verify_package_disclosures(
+                    root,
+                    layout,
+                    VERSION,
+                    self.marker,
+                    layout.archive_name,
+                    anchor_root=self.anchor_for(root),
+                )
+
+    def test_license_must_match_the_repository(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            layout, root = self.write_fixture(Path(temporary))
+            (root / "LICENSE").write_bytes(b"tampered license\n")
+            with self.assertRaisesRegex(
+                checker.CheckError, "packaged LICENSE differs from the repository"
+            ):
+                checker.verify_package_disclosures(
+                    root,
+                    layout,
+                    VERSION,
+                    self.marker,
+                    layout.archive_name,
+                    anchor_root=self.anchor_for(root),
                 )
 
     def test_wrong_archive_name_fails(self) -> None:
@@ -1253,7 +1433,105 @@ class DisclosureGateTests(unittest.TestCase):
             layout, root = self.write_fixture(Path(temporary))
             with self.assertRaisesRegex(checker.CheckError, "archive name"):
                 checker.verify_package_disclosures(
-                    root, layout, VERSION, self.marker, "Inkling-0.1.0-windows-arm64.zip"
+                    root,
+                    layout,
+                    VERSION,
+                    self.marker,
+                    "Inkling-0.1.0-windows-arm64.zip",
+                    anchor_root=self.anchor_for(root),
+                )
+
+    def test_root_license_must_match_cargo_toml(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            layout, root = self.write_fixture(Path(temporary))
+            sbom = json.loads((root / "sbom.spdx.json").read_text(encoding="utf-8"))
+            root_package = next(
+                package for package in sbom["packages"] if package["name"] == "inkling"
+            )
+            root_package["licenseDeclared"] = "MIT"
+            (root / "sbom.spdx.json").write_text(json.dumps(sbom), encoding="utf-8")
+            metadata = json.loads((root / "PACKAGE_METADATA.json").read_text(encoding="utf-8"))
+            metadata["disclosure_files"]["sbom.spdx.json"] = hashlib.sha256(
+                (root / "sbom.spdx.json").read_bytes()
+            ).hexdigest()
+            (root / "PACKAGE_METADATA.json").write_text(json.dumps(metadata), encoding="utf-8")
+            with self.assertRaisesRegex(checker.CheckError, "expected 'Apache-2.0'"):
+                checker.verify_package_disclosures(
+                    root,
+                    layout,
+                    VERSION,
+                    self.marker,
+                    layout.archive_name,
+                    anchor_root=self.anchor_for(root),
+                )
+
+    def test_notices_must_match_declared_root_license(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            layout, root = self.write_fixture(Path(temporary))
+            notices = (root / "THIRD_PARTY_NOTICES.txt").read_text(encoding="utf-8")
+            (root / "THIRD_PARTY_NOTICES.txt").write_text(
+                notices.replace(
+                    "ROOT PROJECT LICENSE: Apache-2.0",
+                    "ROOT PROJECT LICENSE: MIT",
+                ),
+                encoding="utf-8",
+            )
+            metadata = json.loads((root / "PACKAGE_METADATA.json").read_text(encoding="utf-8"))
+            metadata["disclosure_files"]["THIRD_PARTY_NOTICES.txt"] = hashlib.sha256(
+                (root / "THIRD_PARTY_NOTICES.txt").read_bytes()
+            ).hexdigest()
+            (root / "PACKAGE_METADATA.json").write_text(json.dumps(metadata), encoding="utf-8")
+            with self.assertRaisesRegex(checker.CheckError, "missing required facts"):
+                checker.verify_package_disclosures(
+                    root,
+                    layout,
+                    VERSION,
+                    self.marker,
+                    layout.archive_name,
+                    anchor_root=self.anchor_for(root),
+                )
+
+    def test_regenerated_disclosures_must_match_the_archive(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            layout, root = self.write_fixture(Path(temporary))
+
+            def regenerate(_epoch: int, _output_dir: Path) -> dict[str, bytes]:
+                return {
+                    "THIRD_PARTY_NOTICES.txt": b"regenerated notices\n",
+                    "sbom.spdx.json": b"{}\n",
+                }
+
+            with self.assertRaisesRegex(
+                checker.CheckError, "does not match deterministic regeneration"
+            ):
+                checker.verify_package_disclosures(
+                    root,
+                    layout,
+                    VERSION,
+                    self.marker,
+                    layout.archive_name,
+                    anchor_root=self.anchor_for(root),
+                    regenerate=regenerate,
+                )
+
+    def test_package_epoch_must_match_the_committed_disclosure_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            layout, root = self.write_fixture(Path(temporary))
+            metadata_path = root / "PACKAGE_METADATA.json"
+            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+            metadata["source_date_epoch"] = 1_234_567_890
+            metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+            with self.assertRaisesRegex(
+                checker.CheckError,
+                "source_date_epoch does not match the committed .*DISCLOSURE_MANIFEST",
+            ):
+                checker.verify_package_disclosures(
+                    root,
+                    layout,
+                    VERSION,
+                    self.marker,
+                    layout.archive_name,
+                    anchor_root=self.anchor_for(root),
                 )
 
     def test_unsorted_sbom_fails(self) -> None:
@@ -1267,7 +1545,163 @@ class DisclosureGateTests(unittest.TestCase):
             (root / "PACKAGE_METADATA.json").write_text(json.dumps(metadata), encoding="utf-8")
             with self.assertRaisesRegex(checker.CheckError, "not sorted"):
                 checker.verify_package_disclosures(
-                    root, layout, VERSION, self.marker, layout.archive_name
+                    root,
+                    layout,
+                    VERSION,
+                    self.marker,
+                    layout.archive_name,
+                    anchor_root=self.anchor_for(root),
+                )
+
+    def test_archive_notices_must_match_repository_third_party(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            layout, root = self.write_fixture(Path(temporary))
+            anchor = self.anchor_for(root)
+            notices = anchor / "third_party" / "THIRD_PARTY_NOTICES.txt"
+            notices.write_bytes(notices.read_bytes() + b"repository-only edit\n")
+            with self.assertRaisesRegex(
+                checker.CheckError,
+                "archive THIRD_PARTY_NOTICES.txt is not byte-identical to the "
+                "committed repository third_party/THIRD_PARTY_NOTICES.txt",
+            ):
+                checker.verify_package_disclosures(
+                    root,
+                    layout,
+                    VERSION,
+                    self.marker,
+                    layout.archive_name,
+                    anchor_root=anchor,
+                )
+
+    def test_archive_sbom_must_match_repository_third_party(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            layout, root = self.write_fixture(Path(temporary))
+            anchor = self.anchor_for(root)
+            sbom = anchor / "third_party" / "sbom.spdx.json"
+            sbom.write_bytes(sbom.read_bytes() + b"\n")
+            with self.assertRaisesRegex(
+                checker.CheckError,
+                "archive sbom.spdx.json is not byte-identical to the committed "
+                "repository third_party/sbom.spdx.json",
+            ):
+                checker.verify_package_disclosures(
+                    root,
+                    layout,
+                    VERSION,
+                    self.marker,
+                    layout.archive_name,
+                    anchor_root=anchor,
+                )
+
+    def test_disclosure_manifest_digest_must_match_repository(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            layout, root = self.write_fixture(Path(temporary))
+            metadata_path = root / "PACKAGE_METADATA.json"
+            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+            metadata["disclosure_manifest_sha256"] = "0" * 64
+            metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+            with self.assertRaisesRegex(
+                checker.CheckError, "disclosure_manifest_sha256 does not match"
+            ):
+                checker.verify_package_disclosures(
+                    root,
+                    layout,
+                    VERSION,
+                    self.marker,
+                    layout.archive_name,
+                    anchor_root=self.anchor_for(root),
+                )
+
+    def test_missing_disclosure_manifest_digest_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            layout, root = self.write_fixture(Path(temporary))
+            metadata_path = root / "PACKAGE_METADATA.json"
+            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+            metadata.pop("disclosure_manifest_sha256")
+            metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+            with self.assertRaisesRegex(
+                checker.CheckError, "missing disclosure_manifest_sha256"
+            ):
+                checker.verify_package_disclosures(
+                    root,
+                    layout,
+                    VERSION,
+                    self.marker,
+                    layout.archive_name,
+                    anchor_root=self.anchor_for(root),
+                )
+
+    def test_repository_license_must_be_official_apache_text(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            layout, root = self.write_fixture(Path(temporary))
+            license_root = Path(temporary) / "edited-license"
+            license_root.mkdir()
+            (license_root / "LICENSE").write_bytes(
+                b"Copyright 2026 jacksonary\n\nA modified Apache-2.0 text.\n"
+            )
+            with self.assertRaisesRegex(
+                checker.CheckError, "accepted official Apache"
+            ):
+                checker.verify_package_disclosures(
+                    root,
+                    layout,
+                    VERSION,
+                    self.marker,
+                    layout.archive_name,
+                    anchor_root=self.anchor_for(root),
+                    license_root=license_root,
+                )
+
+    def test_root_license_concluded_must_match_declared_license(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            layout, root = self.write_fixture(Path(temporary))
+            sbom_path = root / "sbom.spdx.json"
+            sbom = json.loads(sbom_path.read_text(encoding="utf-8"))
+            root_package = next(
+                package for package in sbom["packages"] if package["name"] == "inkling"
+            )
+            root_package["licenseConcluded"] = "MIT"
+            sbom_path.write_text(json.dumps(sbom), encoding="utf-8")
+            metadata_path = root / "PACKAGE_METADATA.json"
+            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+            metadata["disclosure_files"]["sbom.spdx.json"] = hashlib.sha256(
+                sbom_path.read_bytes()
+            ).hexdigest()
+            metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+            with self.assertRaisesRegex(checker.CheckError, "licenseConcluded"):
+                checker.verify_package_disclosures(
+                    root,
+                    layout,
+                    VERSION,
+                    self.marker,
+                    layout.archive_name,
+                    anchor_root=self.anchor_for(root),
+                )
+
+    def test_root_copyright_text_must_match_notice(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            layout, root = self.write_fixture(Path(temporary))
+            sbom_path = root / "sbom.spdx.json"
+            sbom = json.loads(sbom_path.read_text(encoding="utf-8"))
+            root_package = next(
+                package for package in sbom["packages"] if package["name"] == "inkling"
+            )
+            root_package["copyrightText"] = "Copyright 2020 someone else"
+            sbom_path.write_text(json.dumps(sbom), encoding="utf-8")
+            metadata_path = root / "PACKAGE_METADATA.json"
+            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+            metadata["disclosure_files"]["sbom.spdx.json"] = hashlib.sha256(
+                sbom_path.read_bytes()
+            ).hexdigest()
+            metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+            with self.assertRaisesRegex(checker.CheckError, "copyrightText"):
+                checker.verify_package_disclosures(
+                    root,
+                    layout,
+                    VERSION,
+                    self.marker,
+                    layout.archive_name,
+                    anchor_root=self.anchor_for(root),
                 )
 
     def test_sidecar_missing_and_mismatch_fail(self) -> None:
@@ -1290,6 +1724,15 @@ class DisclosureGateTests(unittest.TestCase):
 
 
 class VersionTests(unittest.TestCase):
+    def test_declared_project_license_reads_repository_and_falls_back(self) -> None:
+        self.assertEqual(checker.declared_project_license(ROOT), "Apache-2.0")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "Cargo.toml").write_text(
+                '[package]\nname = "inkling"\nversion = "0.1.0"\n', encoding="utf-8"
+            )
+            self.assertEqual(checker.declared_project_license(root), "NOASSERTION")
+
     def test_reads_package_version_without_using_a_dependency_version(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

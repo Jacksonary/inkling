@@ -1,2 +1,6 @@
 # Keep the source-tree provenance hash stable across native checkout runners.
 * text=auto eol=lf
+
+# Generated third-party disclosures embed upstream license text verbatim; some
+# upstream texts (for example notify's CC0 text) carry trailing spaces.
+third_party/** whitespace=-trailing-space

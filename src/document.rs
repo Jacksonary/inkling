@@ -10,13 +10,15 @@
 use std::{
     borrow::Cow,
     fs,
-    io::{self, Read, Write},
+    io::{self, Read},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::SystemTime,
 };
 
-use crate::durability::sync_directory;
+use crate::durability::{
+    self, AtomicWriteOptions, FileMode, ParentSync, StagedWrite, WriteOutcome, sync_directory,
+};
 
 const BOM: &[u8] = b"\xef\xbb\xbf";
 const MAX_BYTES: u64 = 32 * 1024 * 1024;
@@ -232,15 +234,15 @@ struct DiskStamp {
 impl DiskStamp {
     fn from_metadata(metadata: &fs::Metadata) -> Self {
         #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt;
+        let identity = crate::platform::fs::file_identity_from_metadata(metadata);
 
         Self {
             len: metadata.len(),
             modified: metadata.modified().ok(),
             #[cfg(unix)]
-            device: metadata.dev(),
+            device: identity.device,
             #[cfg(unix)]
-            inode: metadata.ino(),
+            inode: identity.inode,
         }
     }
 }
@@ -252,7 +254,9 @@ pub struct Document {
     pub format: Format,
     pub can_replace: bool,
     pub mixed_line_endings: bool,
-    stamp: DiskStamp,
+    /// Shared so a background poll can refresh the stamp after verifying that
+    /// a same-content rewrite only changed metadata.
+    stamp: Arc<Mutex<DiskStamp>>,
 }
 
 /// Result of a save whose replacement or no-clobber rename has either committed
@@ -279,6 +283,13 @@ impl SaveOutcome {
         matches!(self, Self::Durable(_))
     }
 
+    /// Path the committed bytes were installed at.
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Durable(document) | Self::CommittedButUncertain(document, _) => &document.path,
+        }
+    }
+
     fn into_document(self) -> Document {
         self.into_parts().0
     }
@@ -296,7 +307,7 @@ impl Document {
                 format,
                 can_replace: true,
                 mixed_line_endings,
-                stamp,
+                stamp: Arc::new(Mutex::new(stamp)),
             },
             text,
         ))
@@ -380,7 +391,7 @@ impl Document {
         let (permissions, stamp) = check_replace_target(&self.path, &self.bytes_on_disk)?;
         if bytes == *self.bytes_on_disk {
             return Ok(SaveOutcome::Durable(Self {
-                stamp,
+                stamp: Arc::new(Mutex::new(stamp)),
                 ..self.clone()
             }));
         }
@@ -405,7 +416,7 @@ impl Document {
         let stamp = written.stamp;
         Ok(written.into_outcome(Self {
             bytes_on_disk: Arc::new(bytes),
-            stamp,
+            stamp: Arc::new(Mutex::new(stamp)),
             ..self.clone()
         }))
     }
@@ -449,7 +460,7 @@ impl Document {
             format,
             can_replace: true,
             mixed_line_endings: false,
-            stamp,
+            stamp: Arc::new(Mutex::new(stamp)),
         }))
     }
 
@@ -486,10 +497,28 @@ impl Document {
         if metadata.file_type().is_symlink() || !metadata.is_file() {
             return Ok(ExternalChange::Modified);
         }
-        if DiskStamp::from_metadata(&metadata) == self.stamp {
+        let observed = DiskStamp::from_metadata(&metadata);
+        let stamp = *self
+            .stamp
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if observed == stamp {
             return Ok(ExternalChange::Unchanged);
         }
-        self.external_change()
+        match self.external_change()? {
+            ExternalChange::Unchanged => {
+                // `touch` or a same-content rewrite changes metadata only.
+                // Adopt the observed stamp so the next poll returns through
+                // the cheap metadata path instead of re-reading and hashing
+                // the whole file every cycle.
+                *self
+                    .stamp
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = observed;
+                Ok(ExternalChange::Unchanged)
+            }
+            change => Ok(change),
+        }
     }
 
     /// Reloads the current disk document. The caller decides whether to discard
@@ -504,7 +533,7 @@ impl Document {
                 format,
                 can_replace: self.can_replace,
                 mixed_line_endings,
-                stamp,
+                stamp: Arc::new(Mutex::new(stamp)),
             },
             text,
         ))
@@ -557,7 +586,7 @@ impl Document {
         )?;
         Ok(Self {
             bytes_on_disk: Arc::new(bytes),
-            stamp: written.stamp,
+            stamp: Arc::new(Mutex::new(written.stamp)),
             ..self.clone()
         })
     }
@@ -684,32 +713,26 @@ fn write_file(
     mode: WriteMode<'_>,
     sync_parent: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<WrittenFile> {
-    let mut temporary = tempfile::NamedTempFile::new_in(parent_dir(path))?;
-    temporary.write_all(bytes)?;
-    match &mode {
-        WriteMode::NoClobber => {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                temporary
-                    .as_file()
-                    .set_permissions(fs::Permissions::from_mode(0o644))?;
-            }
-        }
-        WriteMode::Replace { permissions, .. } => {
-            temporary.as_file().set_permissions(permissions.clone())?;
-        }
+    let file_mode = match &mode {
+        WriteMode::NoClobber => FileMode::Unix(0o644),
+        WriteMode::Replace { permissions, .. } => FileMode::Permissions(permissions.clone()),
         #[cfg(test)]
-        WriteMode::OverwriteExisting { permissions } => {
-            temporary.as_file().set_permissions(permissions.clone())?;
-        }
-    }
-    temporary.as_file().sync_all()?;
+        WriteMode::OverwriteExisting { permissions } => FileMode::Permissions(permissions.clone()),
+    };
+    let mut staged = StagedWrite::create(
+        path,
+        &AtomicWriteOptions {
+            file_mode,
+            ..AtomicWriteOptions::default()
+        },
+    )?;
+    staged.write_all(bytes)?;
+    staged.sync()?;
     if let WriteMode::Replace { expected, .. } = &mode {
         // A second exact comparison immediately before `persist` closes the
         // read/build formatting gap. Portable std has no conditional rename,
         // so an external writer can still race this final commit.
-        let (permissions, _) = check_replace_target(path, *expected)?;
+        let (permissions, _) = check_replace_target(path, expected)?;
         if permissions.readonly() {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -719,16 +742,16 @@ fn write_file(
                 ),
             ));
         }
-        temporary.as_file().set_permissions(permissions)?;
+        staged.set_permissions(permissions)?;
     }
     // Capture the stamp while the temporary still owns the file. The rename
     // below installs this same inode at `path`; reading `path` afterwards would
     // accept an external replacement's metadata as proof of our bytes.
-    let stamp = DiskStamp::from_metadata(&temporary.as_file().metadata()?);
+    let stamp = DiskStamp::from_metadata(&staged.metadata()?);
     match mode {
         WriteMode::NoClobber => {
-            temporary.persist_noclobber(path).map_err(|error| {
-                if error.error.kind() == io::ErrorKind::AlreadyExists {
+            staged.commit_noclobber().map_err(|error| {
+                if error.kind() == io::ErrorKind::AlreadyExists {
                     io::Error::new(
                         io::ErrorKind::AlreadyExists,
                         tr!(
@@ -737,21 +760,26 @@ fn write_file(
                         ),
                     )
                 } else {
-                    error.error
+                    error
                 }
             })?;
         }
         WriteMode::Replace { .. } => {
-            temporary.persist(path)?;
+            staged.commit()?;
         }
         #[cfg(test)]
         WriteMode::OverwriteExisting { .. } => {
-            temporary.persist(path)?;
+            staged.commit()?;
         }
     }
     // The rename is the commit point. A parent directory sync failure means the
     // new bytes are visible but may not survive a sudden power loss.
-    let durability_error = sync_parent(parent_dir(path)).err();
+    let durability_error =
+        match durability::finish_parent_sync(path, ParentSync::CommittedButUncertain, sync_parent)?
+        {
+            WriteOutcome::Durable => None,
+            WriteOutcome::CommittedButUncertain(error) => Some(error),
+        };
     Ok(WrittenFile {
         stamp,
         durability_error,
@@ -823,6 +851,50 @@ mod tests {
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
             original.replace("标题", "修改")
+        );
+    }
+
+    #[test]
+    fn polling_refreshes_the_stamp_after_a_same_content_rewrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("touched.md");
+        fs::write(&path, "same\n").unwrap();
+        let (document, _) = Document::open(&path).unwrap();
+        let original = *document
+            .stamp
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        // `touch`-style rewrite: bytes are identical, metadata moves.
+        let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_modified(SystemTime::now() + std::time::Duration::from_secs(5))
+            .unwrap();
+        let observed = DiskStamp::from_metadata(&fs::symlink_metadata(&path).unwrap());
+        assert_ne!(observed, original, "the fixture must move the stamp");
+
+        assert_eq!(
+            document.poll_external_change().unwrap(),
+            ExternalChange::Unchanged
+        );
+        assert_eq!(
+            *document
+                .stamp
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            observed,
+            "an unchanged poll must adopt the observed stamp"
+        );
+        assert_eq!(
+            document.poll_external_change().unwrap(),
+            ExternalChange::Unchanged,
+            "the second poll should stay on the cheap metadata path"
+        );
+
+        fs::write(&path, "changed\n").unwrap();
+        assert_eq!(
+            document.poll_external_change().unwrap(),
+            ExternalChange::Modified,
+            "a real external modification must still be detected"
         );
     }
 

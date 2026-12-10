@@ -31,10 +31,10 @@
 
 ## 跨编辑面行为
 
-- **字体**：应用壳设置正文字体，Source、Native Rich、Zorite、Reading 受外层字体影响；代码和 UI 使用各自字体。
+- **字体**：应用壳设置正文字体，Source、Native Rich、Reading 受外层字体影响；代码和 UI 使用各自字体。
 - **字号和宽度**：Editor 与 Reader 有对应 typography setter；所有已打开视图随设置更新。
 - **专注**：隐藏侧栏和标签区的应用外壳模式，不改变文档内容。
-- **打字机**：Native Source、Native Rich 与 Zorite 都会跟随活动编辑光标居中；Zorite 使用自己的滚动容器，并在布局后校准。Reading 没有活动编辑光标，因此不会改变阅读位置。
+- **打字机**：Native Source 与 Native Rich 都会跟随活动编辑光标居中，并在软换行后校准滚动位置。Reading 没有活动编辑光标，因此不会改变阅读位置。
 
 ## 与 MarkText 等产品的边界
 
@@ -60,7 +60,7 @@ MarkText 把正文字体、字号、行高、代码字体和栏宽作为持久�
 - 写作偏好只接受当前格式；历史 v1、旧自动保存字段和未知字段保留逻辑已删除。
 - `appearance.v1` 使用当前 v1/schema v1/kind envelope，并与写作偏好、启动偏好和会话一样拒绝覆盖损坏或更高版本文件。
 - 应用与工作区共享同一个状态目录 resolver，统一处理 `INKLING_DATA_DIR`、空 `XDG_DATA_HOME` 和缺失用户目录。
-- Zorite 打字机模式已补齐光标移动、输入与软换行后的定位。
+- Native Rich 打字机模式已补齐光标移动、输入与软换行后的定位。
 
 ## 剩余问题
 

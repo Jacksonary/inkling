@@ -15,13 +15,13 @@ Additional dot separated SemVer identifiers work after `alpha`, `beta` or `rc`. 
 
 The installed version determines which updates Inkling can receive. Stable builds receive stable releases. Beta and release candidates can also receive beta and release candidate builds. Alpha builds can receive any supported release. Inkling only offers versions newer than the installed build.
 
-In Settings under Software Updates, use the refresh icon next to the version to check now or choose whether Inkling checks automatically. The Website row links to the official repositories on GitHub and Gitee.
+In Settings under Software Updates, use the refresh icon next to the version to check now or choose whether Inkling checks automatically. The About section at the end of Settings links to the GitHub repository (primary), the Gitee mirror (secondary), and the `LICENSE` on GitHub.
 
 ## Repository configuration
 
 The only required repository secret is the existing shared `TAURI_SIGNING_PRIVATE_KEY`. Set `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` if the key requires a password. Set `GITEE_TOKEN` for automatic Gitee mirroring.
 
-Use tag rules to restrict creation of `v*` tags to release maintainers and prevent moving or deleting them. You can also protect the named release environments with reviewers and deployment tag rules and store the same secrets there instead. The project currently records its license as `NOASSERTION`, so the owner should review distribution rights before tagging.
+Use tag rules to restrict creation of `v*` tags to release maintainers and prevent moving or deleting them. You can also protect the named release environments with reviewers and deployment tag rules and store the same secrets there instead. The project is licensed under `Apache-2.0`; see `LICENSE` and `NOTICE`, and review distribution rights before tagging.
 
 | Environment | Secrets | Optional variables |
 | --- | --- | --- |
@@ -40,15 +40,23 @@ Partial native signing configuration or failed signing stops publication. If all
 
 ## Build and promotion
 
-Run the regular CI before tagging. Check the version locally with:
+Before tagging, confirm all of the following:
+
+- Bump the full version in `Cargo.toml` and refresh `Cargo.lock`; do not reuse a version that was already published.
+- Confirm the new tag is unused, both locally and on the remote (`git tag --list 'v*'` and `git ls-remote --tags origin 'refs/tags/v*'`).
+- Run the regular CI on the exact release commit.
+
+The release tag must match the bumped `Cargo.toml` version exactly with a leading `v`; `prepare-release.py tag` rejects a mismatch. Check the version locally with:
 
 ```sh
 python3 scripts/prepare-release.py tag --tag v1.2.3-beta.1
 ```
 
-After changing dependencies or bundled assets, refresh the notices and SBOM with `python3 scripts/generate-third-party-notices.py` and commit the resulting disclosure changes before tagging.
+After changing dependencies or bundled assets, refresh the notices and SBOM with `python3 scripts/generate-third-party-notices.py` and commit the resulting disclosure changes before tagging. The packaging scripts run the generator with `--check` and also include the repository `LICENSE`/`NOTICE`; `check-ci-package.py` validates the archive bytes against the `PACKAGE_METADATA.json` digests and anchors the notices/SBOM to the committed repository `third_party/` copies. It never reruns Cargo, regenerates disclosures, or independently verifies `Cargo.lock` checksums.
 
-A matching tag pushed by a release maintainer starts [native-release](../.github/workflows/native-release.yml). Three native runners test and build locked dependencies, package the exact tested commit and check the final archives. The staging job requires successful native metadata and CLI checks, identical revision and build identity, and a single source tree hash for all three packages. It also checks the Apple and Windows signing results.
+The root `LICENSE` and the Settings → About link to it (`https://github.com/Jacksonary/inkling/blob/main/LICENSE`) must reach `main` in the same merge batch. The link only resolves once both are present on `main`; if one lands without the other, About → License returns 404. As a release smoke check, open Settings → About → License from a build of the release commit and confirm the GitHub page resolves before tagging.
+
+A matching tag pushed by a release maintainer starts [native-release](../.github/workflows/native-release.yml). Three native runners test and build locked dependencies, package the exact tested commit and check the final archives. The staging job requires successful native metadata and CLI checks, identical revision and build identity, and a single source tree hash for all three packages. It also checks the Apple and Windows signing results. Because `native-build`'s `push` trigger has no tag filter, the same tag push also starts an ordinary `native-build` run in parallel; that run produces trial artifacts only and never signs or publishes. `native-release`'s `validate` job also runs for a supported mirror-only `workflow_dispatch`, but `safety-gates` and all packaging/publication jobs run only on tag pushes.
 
 The release contains:
 
@@ -64,19 +72,19 @@ On macOS, **Install and Restart** is available for a writable, user owned Develo
 
 On Linux, quit Inkling and run `install.sh` from the extracted, verified archive. On Windows, quit Inkling and open `inkling.exe` from the extracted, verified ZIP.
 
-The final job creates a draft after it has verified the complete signed asset set. It checks uploaded names, sizes and GitHub's SHA-256 digests, then publishes the release with the matching stable or prerelease flag. An existing tag release is left alone. If a failure leaves a partial draft, review its run and remove that draft before retrying. Re-run all jobs together to maintain the same build identity across platforms.
+The final job creates a draft only after it has verified the complete signed asset set. It checks uploaded names, sizes and GitHub's SHA-256 digests, then publishes the release with the matching stable or prerelease flag. Publication is idempotent: a rerun that finds an existing draft for the tag reuses it, replaces every asset with the verified bytes, and promotes it; a rerun that finds an already published release verifies its remote assets against the same local digests and exits as a no-op when they match (failing loudly when they do not). For a stable release the no-op path also rechecks `/releases/latest`, so a rerun cannot leave the Latest pointer stale. There is no need to delete a partial draft before retrying. Because uploaded artifact names include the workflow attempt number, use **Re-run all jobs** rather than re-running only the failed job; a partial rerun cannot download packages or signed assets uploaded by an earlier attempt.
 
-Ordinary [native-build CI](../.github/workflows/native-build.yml) produces downloadable test artifacts with local package signing defaults and update checks disabled.
+Ordinary [native-build CI](../.github/workflows/native-build.yml) produces downloadable test artifacts with local package signing defaults and update checks disabled. Its `push` trigger has no tag filter, so a release tag starts it alongside `native-release`; that parallel run only produces trial artifacts. To validate a build or runner-image change without cutting a tag, use **Actions → native-build → Run workflow** (`workflow_dispatch`); select `desktop_smoke` only when the optional macOS or Windows desktop check is needed.
 
 ## Optional Gitee mirror
 
 GitHub is the canonical source. Inkling checks GitHub first and checks Gitee if GitHub fails. Download starts with the source of the verified manifest and retries the other source on failure. Either source must pass the same signature and archive hash checks.
 
-The mirror has no Inkling releases yet. Set a repository or `release-gitee` environment secret named `GITEE_TOKEN` with attachment publishing access to `weiguoliu/inkling`. The mirror runs when the token is configured. The destination must already contain the exact tag and commit from GitHub. The mirror job verifies that tag and publishes attachments after GitHub succeeds.
+The mirror currently has no mirrored platform archives; its Gitee release entry carries only Gitee's source archives. Set a repository or `release-gitee` environment secret named `GITEE_TOKEN` with attachment publishing access to `weiguoliu/inkling`. The mirror runs when the token is configured. The destination must already contain the exact tag and commit from GitHub. The mirror job verifies that tag and publishes attachments after GitHub succeeds.
 
 Gitee limits individual attachments to about 30 MiB. The mirror copies each eligible platform archive byte for byte and lists larger archives as GitHub only. After verifying the reflected archive downloads, it adds the original detached signature and manifest. If no platform archive fits, it skips the Gitee release. If the current platform has no mirrored archive, its download needs GitHub.
 
-To recover a partial mirror, open **Actions → native-release → Run workflow**, select the default branch, keep `mirror_only` enabled, and enter the already published tag in `release_tag`. The job uses the branch's current mirror code and copies the verified assets from that GitHub release. The tag must match its own Cargo version and point to a commit already on the default branch. The job verifies existing Gitee attachments and uploads only missing ones. A conflicting attachment or tag requires maintainer review.
+To recover a partial mirror, open **Actions → native-release → Run workflow**, select the default branch, keep `mirror_only` enabled, and enter the already published tag in `release_tag`. The job uses the branch's current mirror code and copies the verified assets from that GitHub release. The tag must match its own Cargo version and point to a commit already on the default branch. The job verifies existing Gitee attachments and uploads only missing ones. A conflicting attachment or tag requires maintainer review. `mirror_only=false`, or running from a branch other than the default branch, is not a supported manual dispatch: no downstream job can run, so `reject-unsupported-dispatch` fails the run explicitly instead of reporting an all-skipped success.
 
 ## Credentials and recovery
 

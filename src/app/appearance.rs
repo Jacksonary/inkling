@@ -2,14 +2,14 @@
 
 use std::{
     fs,
-    io::{self, Read as _, Write as _},
+    io::{self, Read as _},
     path::Path,
     sync::Mutex,
 };
 
 use super::WindowAppearance;
 
-use crate::durability::sync_directory;
+use crate::durability::{self, AtomicWriteOptions, FileMode};
 
 const FILE_NAME: &str = "appearance.v1";
 const SCHEMA: u32 = 1;
@@ -243,43 +243,42 @@ fn read_text(path: &Path) -> io::Result<Option<String>> {
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
-fn ensure_directory(directory: &Path) -> io::Result<()> {
-    fs::create_dir_all(directory)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?;
-    }
-    Ok(())
-}
-
 fn write_atomic(directory: &Path, text: &str) -> io::Result<()> {
-    ensure_directory(directory)?;
-    let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        temporary
-            .as_file()
-            .set_permissions(fs::Permissions::from_mode(0o600))?;
-    }
-    temporary.write_all(text.as_bytes())?;
-    temporary.as_file().sync_all()?;
-    temporary
-        .persist(directory.join(FILE_NAME))
-        .map_err(|error| error.error)?;
-    sync_directory(directory)
+    durability::write_atomic(
+        &directory.join(FILE_NAME),
+        text.as_bytes(),
+        &AtomicWriteOptions {
+            file_mode: FileMode::Unix(0o600),
+            create_parent: true,
+            parent_mode: Some(0o700),
+            ..AtomicWriteOptions::default()
+        },
+    )?
+    .into_result()
 }
 
 pub(super) fn load(state_dir: Option<&Path>) -> AppearanceSettings {
     let Some(directory) = state_dir else {
         return AppearanceSettings::default();
     };
-    read_text(&directory.join(FILE_NAME))
-        .ok()
-        .flatten()
-        .and_then(|text| AppearanceSettings::decode_file(&text))
-        .unwrap_or_default()
+    match read_text(&directory.join(FILE_NAME)) {
+        Ok(Some(text)) => match AppearanceSettings::decode_file(&text) {
+            Some(settings) => settings,
+            None => {
+                crate::diagnostics::log_error(
+                    "appearance settings file could not be decoded; using defaults",
+                );
+                AppearanceSettings::default()
+            }
+        },
+        Ok(None) => AppearanceSettings::default(),
+        Err(error) => {
+            crate::diagnostics::log_error(&format!(
+                "appearance settings read failed; using defaults: {error}"
+            ));
+            AppearanceSettings::default()
+        }
+    }
 }
 
 pub(super) fn save(state_dir: Option<&Path>, settings: AppearanceSettings) -> io::Result<()> {

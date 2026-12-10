@@ -23,25 +23,27 @@ use std::{
     sync::Arc,
 };
 
+use gpui::Font;
+
+use super::prose;
 use super::{
-    Fenwick, MediaBitmap, MediaProvider,
+    Fenwick, MediaBitmap, MediaProvider, PreciseRows,
     blocks::{BlockId, BlockIndex, BlockKind, BlockPayload},
     scrollbar::TABLE_SCROLL_STRIP_HEIGHT,
     table_chrome,
 };
 use crate::rendering::AssetKind;
-use zorite_editor::prose;
+use crate::rendering::media_geometry::{
+    DIAGRAM_MAX_HEIGHT, INLINE_IMAGE_WIDTHLESS_MAX_HEIGHT, INLINE_MATH_HEIGHT_EM,
+    INLINE_MATH_MIN_WIDTH, INLINE_MATH_WIDTH_SHARE, MATH_EM, MATH_MAX_HEIGHT, MERMAID_MAX_HEIGHT,
+    PREVIEW_PADDING,
+};
 
 const MEDIA_CACHE_LIMIT: usize = 32;
 const MEDIA_REQUESTS_PER_PREPARE: usize = 8;
-const PREVIEW_PADDING: f32 = 12.;
 #[cfg(feature = "harness-observability")]
 static LAYOUT_INCREMENTAL_REBASES: AtomicU64 = AtomicU64::new(0);
 const MIN_PREVIEW_HEIGHT: f32 = 48.;
-const MATH_EM: f32 = 32.;
-const MATH_MAX_HEIGHT: f32 = 360.;
-const MERMAID_MAX_HEIGHT: f32 = 960.;
-const DIAGRAM_MAX_HEIGHT: f32 = 760.;
 fn table_row_height_for(font_size: f32) -> f32 {
     (font_size * prose::TABLE_LINE_RATIO + prose::TABLE_CELL_Y * 2. + 1.).ceil()
 }
@@ -130,8 +132,7 @@ pub(crate) fn paragraph_display_math_size(
     let height = (media.height.max(1.) * ratio).max(1.);
     let scale = (content_width.max(1.) / width)
         .min(max_height.max(1.) / height)
-        .min(1.)
-        .max(0.001);
+        .clamp(0.001, 1.);
     ((width * scale).max(1.), (height * scale).max(1.))
 }
 
@@ -143,10 +144,12 @@ pub(crate) fn inline_math_display_size(
     let ratio = font_size.max(8.) / MATH_EM;
     let width = (media.width.max(1.) * ratio).max(1.);
     let height = (media.height.max(1.) * ratio).max(1.);
-    let scale = (((content_width * 0.78).max(80.).min(content_width.max(1.))) / width)
-        .min((font_size.max(8.) * 3.2) / height)
-        .min(1.)
-        .max(0.001);
+    let scale = ((content_width * INLINE_MATH_WIDTH_SHARE)
+        .max(INLINE_MATH_MIN_WIDTH)
+        .min(content_width.max(1.))
+        / width)
+        .min((font_size.max(8.) * INLINE_MATH_HEIGHT_EM) / height)
+        .clamp(0.001, 1.);
     ((width * scale).max(1.), (height * scale).max(1.))
 }
 
@@ -158,7 +161,9 @@ pub(crate) fn inline_image_display_size(
 ) -> (f32, f32) {
     let natural_width = media.width.max(1.);
     let natural_height = media.height.max(1.);
-    let height_limit = width.map_or(height_limit.min(40.), |_| height_limit);
+    let height_limit = width.map_or(height_limit.min(INLINE_IMAGE_WIDTHLESS_MAX_HEIGHT), |_| {
+        height_limit
+    });
     let width = width.unwrap_or(natural_width);
     let height = natural_height * width / natural_width;
     let scale = (content_width.max(1.) / width)
@@ -226,6 +231,14 @@ pub(crate) struct PreviewTable {
     pub columns: usize,
     pub alignments: Vec<CellAlignment>,
     pub column_units: Vec<f32>,
+    /// Byte length of the block source this geometry belongs to. A parsed
+    /// table records its source length; the cell fast path advances it by the
+    /// edit delta and marks the owning cache entry dirty. `sync_index` and
+    /// `prepare_visible` only reuse an entry that is clean *and* whose length
+    /// matches the block they are about to project, so rewritten geometry left
+    /// under a pre-edit key (undo, a net-zero pair of fast-path edits, or a
+    /// byte-identical sibling table) is never handed to the wrong source.
+    pub source_len: usize,
     /// Header and body rows only. Ranges are relative to the start of the
     /// table block, so cached geometry remains valid when unrelated bytes move
     /// the table in the document.
@@ -256,9 +269,40 @@ impl PreviewTable {
         let Some(row) = self.rows.get_mut(row) else {
             return;
         };
+        self.source_len = self.source_len.saturating_add_signed(delta);
         for cell in &mut row.cells {
             remap_range(cell, &edit, delta);
         }
+    }
+}
+
+/// Cached table geometry plus the provenance of the cache key it is stored
+/// under.
+///
+/// The cell fast path rebases a `PreviewTable` in place while the visual still
+/// carries its pre-edit `VisualKey`, so the map key alone no longer proves
+/// which source produced the geometry. `dirty` records that: the entry may
+/// still be correct for the *active* block (the fast path keeps ranges in
+/// sync), but it must never be handed to another block or to an older source
+/// that happens to share the key. Both `sync_index` and `prepare_visible`
+/// reparse dirty entries before reuse; a clean entry is proven by its key.
+#[derive(Clone)]
+struct CachedTable {
+    table: Arc<PreviewTable>,
+    dirty: bool,
+}
+
+impl CachedTable {
+    fn clean(table: Arc<PreviewTable>) -> Self {
+        Self {
+            table,
+            dirty: false,
+        }
+    }
+
+    /// Whether this entry is proven to belong to a block of `source_len`.
+    fn reusable_for(&self, source_len: usize) -> bool {
+        !self.dirty && self.table.source_len == source_len
     }
 }
 
@@ -280,6 +324,13 @@ pub(crate) struct VisualBlock {
     /// render; the transparent/empty fallback never draws the old bitmap.
     footprint: Option<(f32, f32)>,
     table: Option<Arc<PreviewTable>>,
+    /// Per-visual provenance for the table fast path: this geometry was
+    /// rebased in place while `key` still names the pre-edit source. A clean
+    /// cache entry under the same key (for example, a byte-identical sibling
+    /// parsed first) must not clear this flag, so `prepare_visible` reparses
+    /// and rekeys this visual instead of trusting a shared key. Fresh parses in
+    /// `sync_index` / `prepare_visible` reset it.
+    table_dirty: bool,
     pub(super) table_metadata: table_chrome::Metadata,
 }
 
@@ -357,8 +408,7 @@ impl VisualBlock {
         };
         let scale = (available_width / width)
             .min(self.kind.max_media_height() / height)
-            .min(1.)
-            .max(0.001);
+            .clamp(0.001, 1.);
         Some(((width * scale).max(1.), (height * scale).max(1.)))
     }
 
@@ -416,19 +466,105 @@ impl VisualBlock {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct NativeLayout {
     lines: Vec<usize>,
     tops: Vec<f32>,
     leads: Vec<f32>,
     heights: Vec<f32>,
+    /// Lazy per-row height adjustments from bounded scroll refinement. Kept
+    /// out of `tops`/`heights` so one window update costs O(window log rows)
+    /// instead of rewriting every later row.
+    deltas: HeightDeltas,
     total_height: f32,
     active_visuals: [Option<BlockId>; 2],
     fold_generation: u64,
     visible_len: usize,
     row_height: f32,
+    font: Option<Font>,
     font_size: f32,
     content_width: f32,
+    /// Rows that received a real estimate in the layout that produced these
+    /// heights. A pure scroll moves this window without changing any other
+    /// input; newly entered rows still need one bounded refinement.
+    precise_rows: PreciseRows,
+}
+
+/// Fenwick tree of f64 row-height deltas. It stays empty for a freshly built
+/// layout, so the common path reads the original `tops`/`heights` vectors
+/// directly; incremental refinement only pays log(rows) per changed row.
+#[derive(Clone, Debug, Default)]
+struct HeightDeltas {
+    tree: Vec<f64>,
+    total: f64,
+}
+
+impl PartialEq for HeightDeltas {
+    fn eq(&self, other: &Self) -> bool {
+        (self.total - other.total).abs() < 1e-6 && self.tree == other.tree
+    }
+}
+
+impl PartialEq for NativeLayout {
+    fn eq(&self, other: &Self) -> bool {
+        // Compare effective geometry, not the internal storage split between
+        // materialized vectors and lazy deltas. Errors below a hundredth of a
+        // pixel are irrelevant for row hit testing and scroll geometry.
+        self.lines == other.lines
+            && self.leads == other.leads
+            && (self.total_height() - other.total_height()).abs() < 0.01
+            && self.active_visuals == other.active_visuals
+            && self.fold_generation == other.fold_generation
+            && self.visible_len == other.visible_len
+            && (self.row_height - other.row_height).abs() < 0.01
+            && self.font == other.font
+            && (self.font_size - other.font_size).abs() < 0.01
+            && (self.content_width - other.content_width).abs() < 0.01
+            && (0..self.lines.len()).all(|row| {
+                (self.top(row) - other.top(row)).abs() < 0.01
+                    && (self.height(row) - other.height(row)).abs() < 0.01
+            })
+    }
+}
+impl HeightDeltas {
+    fn is_empty(&self) -> bool {
+        self.tree.is_empty() && self.total.abs() < 1e-6
+    }
+
+    fn ensure_len(&mut self, len: usize) {
+        if self.tree.len() != len + 1 {
+            self.tree.resize(len + 1, 0.0);
+        }
+    }
+
+    fn add(&mut self, len: usize, index: usize, delta: f64) {
+        self.ensure_len(len);
+        self.total += delta;
+        let mut cursor = index + 1;
+        while cursor < self.tree.len() {
+            self.tree[cursor] += delta;
+            cursor += cursor.isolate_lowest_one();
+        }
+    }
+
+    fn prefix(&self, count: usize) -> f64 {
+        let mut cursor = count.min(self.tree.len().saturating_sub(1));
+        let mut sum = 0.0;
+        while cursor > 0 {
+            sum += self.tree[cursor];
+            cursor &= cursor - 1;
+        }
+        sum
+    }
+
+    fn at(&self, index: usize) -> f64 {
+        self.prefix(index + 1) - self.prefix(index)
+    }
+
+    fn clear(&mut self) {
+        self.tree.clear();
+        self.total = 0.0;
+    }
 }
 
 impl NativeLayout {
@@ -444,19 +580,64 @@ impl NativeLayout {
         // `tops` records the end of the previous row. The row's own `lead` is
         // the paragraph/heading gap that precedes it, so the visible top is
         // the stored boundary plus that lead. Keeping the lead separate lets
-        // the leading-blank splice shift both fields together.
-        self.tops
-            .get(row)
-            .map(|top| top + self.leads.get(row).copied().unwrap_or(0.))
-            .unwrap_or(self.total_height)
+        // the leading-blank splice shift both fields together. Lazy refinement
+        // deltas are added on top without rewriting every later row.
+        let Some(top) = self.tops.get(row) else {
+            return self.total_height();
+        };
+        top + self.leads.get(row).copied().unwrap_or(0.) + self.deltas.prefix(row) as f32
     }
 
     pub(crate) fn height(&self, row: usize) -> f32 {
-        self.heights.get(row).copied().unwrap_or(0.)
+        self.heights.get(row).copied().unwrap_or(0.) + self.deltas.at(row) as f32
     }
 
     pub(crate) fn total_height(&self) -> f32 {
-        self.total_height
+        self.total_height + self.deltas.total as f32
+    }
+
+    /// Apply one row's refined height without shifting the full `tops` vector.
+    fn adjust_height(&mut self, row: usize, delta: f32) {
+        if delta.abs() < 1e-6 || row >= self.lines.len() || !delta.is_finite() {
+            return;
+        }
+        // Never let an incremental correction drive a row below zero. Negative
+        // heights break top/bottom monotonicity and the scrollbar geometry.
+        let current = self.height(row);
+        let delta = if current + delta < 0. {
+            -current
+        } else {
+            delta
+        };
+        self.deltas.add(self.lines.len(), row, f64::from(delta));
+    }
+
+    /// Fold pending refinements back into the materialized vectors before an
+    /// operation that must splice row indices (currently the leading-blank
+    /// incremental rebase).
+    fn flush_height_deltas(&mut self) {
+        if self.deltas.is_empty() {
+            return;
+        }
+        let mut running = 0.0f64;
+        for row in 0..self.lines.len() {
+            let delta = self.deltas.at(row);
+            running += delta;
+            self.heights[row] = (self.heights[row] + delta as f32).max(0.);
+            self.tops[row] = (self.tops[row] + running as f32 - delta as f32).max(0.);
+        }
+        self.total_height = (self.total_height + self.deltas.total as f32).max(0.);
+        self.deltas.clear();
+    }
+
+    /// Identity of the inputs that determine soft-wrap measurements. Exact
+    /// measurements recorded under another font/width/size must not be reused.
+    fn wrap_key(&self) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        self.font.hash(&mut hasher);
+        self.font_size.to_bits().hash(&mut hasher);
+        self.content_width.to_bits().hash(&mut hasher);
+        hasher.finish()
     }
 
     #[cfg(feature = "harness-observability")]
@@ -521,7 +702,7 @@ impl NativeLayout {
             return None;
         }
         let y = y.max(0.);
-        if y >= self.total_height {
+        if y >= self.total_height() {
             return Some(self.lines.len() - 1);
         }
         let row = self.first_row_ending_after(y);
@@ -537,9 +718,9 @@ impl NativeLayout {
     /// would skip a table whose start has scrolled off screen.
     pub(crate) fn rows_intersecting(&self, top: f32, bottom: f32) -> Range<usize> {
         if self.lines.is_empty()
-            || self.total_height <= 0.
+            || self.total_height() <= 0.
             || bottom <= 0.
-            || top >= self.total_height
+            || top >= self.total_height()
         {
             return 0..0;
         }
@@ -549,10 +730,23 @@ impl NativeLayout {
             return 0..0;
         }
         let first = self.first_row_ending_after(top);
-        let last = self
-            .tops
-            .partition_point(|row_top| *row_top < bottom)
-            .min(self.lines.len());
+        let last = if self.deltas.is_empty() {
+            self.tops
+                .partition_point(|row_top| *row_top < bottom)
+                .min(self.lines.len())
+        } else {
+            let mut low = 0;
+            let mut high = self.lines.len();
+            while low < high {
+                let middle = low + (high - low) / 2;
+                if self.top(middle) < bottom {
+                    low = middle + 1;
+                } else {
+                    high = middle;
+                }
+            }
+            low.min(self.lines.len())
+        };
         if first >= last { 0..0 } else { first..last }
     }
 
@@ -572,6 +766,21 @@ impl NativeLayout {
     }
 }
 
+/// One extra-height measurement for a wrapped Rich line. Estimates come from
+/// the same line wrapper the paint pass uses; exact measurements come from the
+/// shaped row that was actually painted. `key` ties both to the current
+/// font/size/width so a stale cache can never leak across a layout change.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct WrapMeasure {
+    extra: f32,
+    exact: bool,
+    /// True for a cheap placeholder computed from byte length instead of the
+    /// text system. A provisional measure is replaced by a real estimate as
+    /// soon as the line enters the bounded estimate window.
+    provisional: bool,
+    key: u64,
+}
+
 pub(crate) struct NativeBlocks {
     visuals: HashMap<BlockId, VisualBlock>,
     last_visual_line: Option<usize>,
@@ -587,10 +796,25 @@ pub(crate) struct NativeBlocks {
     /// its replacement renders. They keep paragraph rows and caret geometry
     /// still without drawing the previous theme's ink.
     placeholders: HashMap<VisualKey, MediaBitmap>,
-    tables: HashMap<VisualKey, Arc<PreviewTable>>,
+    tables: HashMap<VisualKey, CachedTable>,
     layout: NativeLayout,
-    // Additional height measured for visible wrapped text; keep it when scrolling away.
-    wrap_heights: HashMap<usize, f32>,
+    // Additional height for wrapped text; estimates cover lines that have not
+    // entered the viewport yet, and paint feedback replaces them with exact
+    // measurements. Keep both when scrolling away.
+    wrap_heights: HashMap<usize, WrapMeasure>,
+    /// Number of `wrap_heights` entries with a positive extra. Memoized
+    /// single-row estimates are stored as zero so a layout rebuild does not
+    /// re-wrap them; this count keeps `has_variable_rows` O(1) instead of
+    /// scanning every estimated line.
+    positive_wraps: usize,
+    /// Number of real (text-system) estimate calls. Test-only proof that a
+    /// layout rebuild stays bounded instead of re-wrapping the document.
+    #[cfg(test)]
+    precise_estimate_calls: usize,
+    /// Number of full row-map rebuilds. Test-only proof that scrolling only
+    /// refines the window instead of reallocating all visible rows.
+    #[cfg(test)]
+    full_layout_rebuilds: usize,
     table_row_heights: HashMap<BlockId, TableRowHeights>,
     dirty: bool,
 }
@@ -612,6 +836,11 @@ impl Default for NativeBlocks {
             tables: HashMap::new(),
             layout: NativeLayout::default(),
             wrap_heights: HashMap::new(),
+            positive_wraps: 0,
+            #[cfg(test)]
+            precise_estimate_calls: 0,
+            #[cfg(test)]
+            full_layout_rebuilds: 0,
             table_row_heights: HashMap::new(),
             dirty: true,
         }
@@ -672,7 +901,27 @@ impl NativeBlocks {
                 .as_ref()
                 .map(|media| (media.width.max(1.), media.height.max(1.)))
                 .or_else(|| previous.and_then(|visual| visual.footprint));
-            let table = self.tables.get(&key).cloned();
+            // A cell edit rebases the cached geometry in place but leaves it
+            // under the pre-edit key. Reuse it only when the entry is clean and
+            // its source length still matches this block; otherwise it belongs
+            // to some other source that happened to share the key (the pre-edit
+            // text after undo, the net-zero echo of two fast-path edits, or a
+            // byte-identical sibling table) and must be reparsed before
+            // projection. Reparsing overwrites the entry under the *current*
+            // key, so the fresh geometry can never leak back to the stale one.
+            let table = match self.tables.get(&key) {
+                Some(entry) if entry.reusable_for(block.source_range.len()) => {
+                    Some(entry.table.clone())
+                }
+                Some(_) => {
+                    let slice = source.get(block.source_range.clone()).unwrap_or("");
+                    let table = Arc::new(parse_table_preview(slice));
+                    self.tables
+                        .insert(key.clone(), CachedTable::clean(table.clone()));
+                    Some(table)
+                }
+                None => None,
+            };
             let table_metadata = if kind == VisualKind::Table {
                 table_chrome::Metadata::read(index, source, block, render_html)
             } else {
@@ -701,6 +950,7 @@ impl NativeBlocks {
                     diagram_failed,
                     footprint,
                     table,
+                    table_dirty: false,
                     table_metadata,
                 },
             );
@@ -732,6 +982,7 @@ impl NativeBlocks {
         self.tables.clear();
         self.layout = NativeLayout::default();
         self.wrap_heights.clear();
+        self.positive_wraps = 0;
         self.table_row_heights.clear();
         self.dirty = true;
     }
@@ -741,9 +992,18 @@ impl NativeBlocks {
             self.placeholders
                 .insert(key, transparent_media_bitmap(&media));
         }
+        // Table geometry does not depend on the theme, but dirty entries only
+        // prove their provenance while their cache entry exists. Null those
+        // visuals so a later projection reparses instead of trusting geometry
+        // the fast path rewrote under a pre-edit key. Clean geometry keeps its
+        // handle; its provenance still comes from a clean parse and the key.
         self.tables.clear();
         for visual in self.visuals.values_mut() {
             visual.diagram_failed = false;
+            if visual.kind == VisualKind::Table && visual.table_dirty {
+                visual.table = None;
+                visual.table_dirty = false;
+            }
             if let Some(media) = visual.media.take() {
                 visual.footprint = Some((media.width.max(1.), media.height.max(1.)));
             }
@@ -771,21 +1031,166 @@ impl NativeBlocks {
         }
     }
 
+    /// Extra height the current layout uses for `line`: an exact measurement
+    /// wins, otherwise the estimate for the current key, otherwise zero.
     pub(crate) fn wrap_height(&self, line: usize) -> f32 {
-        self.wrap_heights.get(&line).copied().unwrap_or(0.)
+        let key = self.layout.wrap_key();
+        self.wrap_heights
+            .get(&line)
+            .filter(|measure| measure.key == key)
+            .map_or(0., |measure| measure.extra)
     }
 
+    /// Keep `positive_wraps` in sync while storing a measurement. Borrowing
+    /// the two fields separately lets callers keep a `visuals` borrow alive.
+    fn store_wrap_measure(
+        wrap_heights: &mut HashMap<usize, WrapMeasure>,
+        positive_wraps: &mut usize,
+        line: usize,
+        measure: WrapMeasure,
+    ) {
+        let positive = measure.extra > 0.;
+        match wrap_heights.insert(line, measure) {
+            Some(previous) => match (previous.extra > 0., positive) {
+                (false, true) => *positive_wraps += 1,
+                (true, false) => {
+                    *positive_wraps = positive_wraps.saturating_sub(1);
+                }
+                _ => {}
+            },
+            None if positive => *positive_wraps += 1,
+            None => {}
+        }
+    }
+
+    fn remove_wrap_measure(&mut self, line: usize) -> bool {
+        let removed = self.wrap_heights.remove(&line);
+        if removed.is_some_and(|measure| measure.extra > 0.) {
+            self.positive_wraps = self.positive_wraps.saturating_sub(1);
+        }
+        removed.is_some()
+    }
+
+    /// Paint feedback: record the exact extra for a painted row. A zero value
+    /// is pinned so a later layout rebuild cannot resurrect an overestimate.
+    /// Callers that want the estimate recomputed (for example after text
+    /// changes) use [`Self::clear_line_wrap_height`] instead.
     pub(crate) fn set_wrap_height(&mut self, line: usize, extra: f32) -> bool {
-        if (self.wrap_height(line) - extra).abs() < 0.01 {
+        let key = self.layout.wrap_key();
+        let extra = extra.max(0.);
+        if let Some(measure) = self
+            .wrap_heights
+            .get(&line)
+            .filter(|measure| measure.key == key)
+            && (measure.extra - extra).abs() < 0.01
+        {
+            if !measure.exact {
+                // Paint confirmed the estimate, so no geometry changes and no
+                // rebuild is needed. Record the provenance so a later layout
+                // keeps this line instead of wrapping it again.
+                Self::store_wrap_measure(
+                    &mut self.wrap_heights,
+                    &mut self.positive_wraps,
+                    line,
+                    WrapMeasure {
+                        extra,
+                        exact: true,
+                        provisional: false,
+                        key,
+                    },
+                );
+            }
             return false;
         }
-        if extra > 0. {
-            self.wrap_heights.insert(line, extra);
-        } else {
-            self.wrap_heights.remove(&line);
-        }
+        Self::store_wrap_measure(
+            &mut self.wrap_heights,
+            &mut self.positive_wraps,
+            line,
+            WrapMeasure {
+                extra,
+                exact: true,
+                provisional: false,
+                key,
+            },
+        );
         self.invalidate_layout();
         true
+    }
+
+    /// Re-estimate one logical line after a same-line text edit and patch the
+    /// existing row map in place. The row's height and every later top shift by
+    /// the delta; leads and block flow cannot change for a same-line edit, so
+    /// a full rebuild would only recompute the same values in O(rows).
+    pub(crate) fn set_estimated_wrap_height(&mut self, line: usize, extra: f32) -> bool {
+        let key = self.layout.wrap_key();
+        let extra = extra.max(0.);
+        let old = self
+            .wrap_heights
+            .get(&line)
+            .filter(|measure| measure.key == key)
+            .map_or(0., |measure| measure.extra);
+        Self::store_wrap_measure(
+            &mut self.wrap_heights,
+            &mut self.positive_wraps,
+            line,
+            WrapMeasure {
+                extra,
+                exact: false,
+                provisional: false,
+                key,
+            },
+        );
+        if (extra - old).abs() < 0.01 || self.dirty {
+            // A dirty layout rebuilds from the stored estimate.
+            return false;
+        }
+        let Some(row) = self.layout.row_of_line(line) else {
+            return false;
+        };
+        let delta = extra - old;
+        self.layout.adjust_height(row, delta);
+        true
+    }
+
+    /// Whether this block paints as a collapsed presence surface rather than
+    /// ordinary prose rows. Such lines do not share the prose wrap estimate.
+    pub(crate) fn is_collapsed_visual(&self, id: BlockId) -> bool {
+        self.visuals.contains_key(&id)
+    }
+
+    /// Whether the line carries display math, whose surface ignores prose
+    /// soft-wrap extra height in the layout.
+    pub(crate) fn line_has_display_math(&self, line: usize) -> bool {
+        self.math_rows
+            .get(&line)
+            .is_some_and(|rows| rows.iter().any(|(_, display)| *display))
+    }
+
+    /// Drop the measurement for one line so the next layout re-estimates it.
+    pub(crate) fn clear_line_wrap_height(&mut self, line: usize) {
+        if self.remove_wrap_measure(line) {
+            self.invalidate_layout();
+        }
+    }
+
+    /// Drop measurements for a block whose parsed kind or boundaries changed.
+    /// A fence opening or closing, for example, changes every following line's
+    /// font and container inset; reusing those estimates would keep stale
+    /// heights until each row happened to paint.
+    pub(crate) fn clear_line_wrap_height_range(&mut self, lines: Range<usize>) {
+        if lines.is_empty() {
+            return;
+        }
+        let before = self.wrap_heights.len();
+        self.wrap_heights.retain(|line, _| !lines.contains(line));
+        if self.wrap_heights.len() != before {
+            self.positive_wraps = self
+                .wrap_heights
+                .values()
+                .filter(|measure| measure.extra > 0.)
+                .count();
+            self.invalidate_layout();
+        }
     }
 
     pub(crate) fn clear_wrap_heights(&mut self) {
@@ -799,6 +1204,7 @@ impl NativeBlocks {
     pub(crate) fn clear_line_wrap_heights(&mut self) {
         if !self.wrap_heights.is_empty() {
             self.wrap_heights.clear();
+            self.positive_wraps = 0;
             self.invalidate_layout();
         }
     }
@@ -838,11 +1244,26 @@ impl NativeBlocks {
         !self.dirty
     }
 
+    /// Test-only proof that a layout rebuild only wrapped the bounded window.
+    #[cfg(test)]
+    pub(crate) fn precise_estimate_calls(&self) -> usize {
+        self.precise_estimate_calls
+    }
+
+    #[cfg(test)]
+    pub(crate) fn full_layout_rebuilds(&self) -> usize {
+        self.full_layout_rebuilds
+    }
+
     /// Insert one proven blank prose row without reclassifying the document.
     /// The caller has already proved a single LF/CRLF immediately before an
     /// isolated paragraph. Width, font, folds and active visuals must still be
     /// the ones represented by the current row map; every other shape falls
     /// back to the caller's normal invalidation path.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "layout compatibility is checked field by field; tests vary one input at a time"
+    )]
     pub(super) fn try_rebase_leading_blank_layout(
         &mut self,
         line: usize,
@@ -863,10 +1284,11 @@ impl NativeBlocks {
             || self.layout.fold_generation != fold_generation
             || font_size <= 0.
             || content_width <= 0.
-            || !self.layout.total_height.is_finite()
+            || !self.layout.total_height().is_finite()
         {
             return false;
         }
+        self.layout.flush_height_deltas();
         let Some(row) = self.layout.row_of_line(line) else {
             return false;
         };
@@ -894,10 +1316,17 @@ impl NativeBlocks {
             suffix_top += self.layout.heights[current];
         }
         self.layout.visible_len = line_count;
+        // The splice changes visible-row coordinates. The next bounded layout
+        // recomputes the window; geometry comparison ignores this bookkeeping.
+        self.layout.precise_rows = PreciseRows::default();
         self.layout.total_height = suffix_top;
         if !self.layout.total_height.is_finite() {
             return false;
         }
+        // The caller already shifted cached soft-wrap estimates through
+        // [`Self::rebase_after_plain_paragraph`] before attempting this
+        // incremental row splice. Shifting them here too would move every
+        // later estimate down a second line.
         self.dirty = false;
         #[cfg(feature = "harness-observability")]
         {
@@ -960,13 +1389,54 @@ impl NativeBlocks {
             .drain()
             .map(|(line, value)| (updated_key(line), value))
             .collect();
+        let mut dropped_positive = 0usize;
         self.wrap_heights = self
             .wrap_heights
             .drain()
             .filter_map(|(line, value)| {
-                (!edited_rows.contains(&line)).then(|| (updated_key(line), value))
+                if edited_rows.contains(&line) {
+                    if value.extra > 0. {
+                        dropped_positive += 1;
+                    }
+                    None
+                } else {
+                    Some((updated_key(line), value))
+                }
             })
             .collect();
+        self.positive_wraps = self.positive_wraps.saturating_sub(dropped_positive);
+        self.invalidate_layout();
+    }
+
+    /// Shift memoized soft-wrap estimates after one newline was inserted into
+    /// `block`. Lines inside the edited block may split or change container
+    /// shape, so their estimates are dropped; every later line only moves down
+    /// by `line_delta` and keeps its estimate. This keeps a structural Enter
+    /// from re-wrapping the whole document on the next layout.
+    pub(crate) fn rebase_wrap_estimates_for_newline(
+        &mut self,
+        block: std::ops::Range<usize>,
+        line_delta: isize,
+    ) {
+        if line_delta <= 0 || block.is_empty() {
+            return;
+        }
+        let mut dropped_positive = 0usize;
+        self.wrap_heights = self
+            .wrap_heights
+            .drain()
+            .filter_map(|(line, measure)| {
+                if line < block.start {
+                    Some((line, measure))
+                } else if line >= block.end {
+                    Some((line.saturating_add_signed(line_delta), measure))
+                } else {
+                    dropped_positive += usize::from(measure.extra > 0.);
+                    None
+                }
+            })
+            .collect();
+        self.positive_wraps = self.positive_wraps.saturating_sub(dropped_positive);
         self.invalidate_layout();
     }
 
@@ -978,6 +1448,48 @@ impl NativeBlocks {
         for visual in self.visuals.values_mut() {
             remap_range(&mut visual.source_range, &edit, delta);
         }
+    }
+
+    /// Rebase one table row after a cell edit without copying the whole table.
+    /// The inline table editor reads this canonical projection instead of
+    /// holding a second snapshot, so dropping the cache handle lets
+    /// `Arc::make_mut` update the visual in place in the common single-table
+    /// case. A shared visual (two identical table blocks) still clones once,
+    /// which keeps copy-on-write semantics correct.
+    pub(crate) fn rebase_table_row_edit(
+        &mut self,
+        id: BlockId,
+        row: usize,
+        edit: Range<usize>,
+        inserted_len: usize,
+    ) {
+        let Some(visual) = self.visuals.get_mut(&id) else {
+            return;
+        };
+        if visual.table.is_none() {
+            return;
+        }
+        let key = visual.key.clone();
+        // Temporarily keep the canonical `Arc` unique; reinsert the cache
+        // entry below so later `sync_index` calls reuse the new geometry.
+        self.tables.remove(&key);
+        let table = visual.table.as_mut().expect("checked table");
+        Arc::make_mut(table).rebase_row_edit(row, edit, inserted_len);
+        visual.table_dirty = true;
+        let updated = table.clone();
+        // The geometry now belongs to the edited text, but `key` still names
+        // the pre-edit source. Mark the entry dirty (O(1), no rehash) so any
+        // lookup from a different source reparses instead of reusing it.
+        self.tables.insert(
+            key,
+            CachedTable {
+                table: updated,
+                dirty: true,
+            },
+        );
+        // The row map only depends on line count and row heights. Painting
+        // reads the updated cell ranges directly; row heights are refreshed by
+        // the paint pass. Do not invalidate the whole layout per keystroke.
     }
 
     pub(crate) fn layout(&self) -> &NativeLayout {
@@ -1006,12 +1518,33 @@ impl NativeBlocks {
         self.cache.get(&key).or_else(|| self.placeholders.get(&key))
     }
 
-    pub(crate) fn set_table_for_block(&mut self, id: BlockId, table: Arc<PreviewTable>) {
-        if let Some(visual) = self.visuals.get_mut(&id) {
-            visual.table = Some(table.clone());
-            self.tables.insert(visual.key.clone(), table);
-            self.dirty = true;
+    /// Whether every inline media span starting on `line` is already laid out.
+    /// The row's base height then contains `max(text, media)`, so a provisional
+    /// estimator must not add the media height a second time.
+    pub(crate) fn inline_media_resolved(&self, index: &BlockIndex, line: usize) -> bool {
+        let Some(block) = index.block_at_line(line) else {
+            return false;
+        };
+        let mut saw_media = false;
+        for span in &block.inline_maths {
+            if index.line_of_byte(span.source_range.start) != line {
+                continue;
+            }
+            saw_media = true;
+            if self.inline_math(&span.latex).is_none() {
+                return false;
+            }
         }
+        for span in &block.inline_images {
+            if index.line_of_byte(span.source_range.start) != line {
+                continue;
+            }
+            saw_media = true;
+            if self.inline_image(&span.image.destination).is_none() {
+                return false;
+            }
+        }
+        saw_media
     }
 
     /// Innermost visual block that owns a source line. Fence contents remain
@@ -1032,7 +1565,11 @@ impl NativeBlocks {
             || !self.visuals.is_empty()
             || !self.math_rows.is_empty()
             || !self.image_rows.is_empty()
-            || !self.wrap_heights.is_empty()
+            // Exact zero-height entries are kept to pin a measurement, and
+            // single-row estimates are memoized as zero extras, so the map
+            // being non-empty is not enough: only multi-row estimates or
+            // measurements make the row map variable.
+            || self.positive_wraps > 0
     }
 
     pub(crate) fn has_preview_after_line(&self, line: usize) -> bool {
@@ -1042,7 +1579,14 @@ impl NativeBlocks {
     }
 
     /// Rebuild the row map only when geometry inputs change. Ordinary same-line
-    /// typing leaves the cached map intact.
+    /// typing leaves the cached map intact. This form is used by host/tests
+    /// that do not have a text system; unmeasured wrapped lines stay at one
+    /// row. The editor uses [`Self::ensure_layout_with_estimates`].
+    #[cfg(test)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "test-only layout harness mirrors ensure_layout_inner's explicit inputs"
+    )]
     pub(crate) fn ensure_layout(
         &mut self,
         index: &BlockIndex,
@@ -1056,29 +1600,359 @@ impl NativeBlocks {
         active_visuals: [Option<BlockId>; 2],
         fold_generation: u64,
     ) -> bool {
+        self.ensure_layout_inner(
+            index,
+            line_count,
+            visible_len,
+            line_at,
+            blank_at,
+            row_height,
+            font_size,
+            content_width,
+            active_visuals,
+            fold_generation,
+            None,
+            PreciseRows::from(0..visible_len),
+            |_, _| 1,
+        )
+    }
+
+    /// Rebuild the row map with soft-wrap estimates for lines that have not
+    /// been measured yet. Estimates are keyed by the same font/size/width as
+    /// exact paint feedback, so a key change invalidates both.
+    ///
+    /// This form estimates every visible row and exists for tests and callers
+    /// without a viewport. The editor uses
+    /// [`Self::ensure_layout_with_bounded_estimates`] so a key change (open,
+    /// resize, marker edit) cannot wrap a whole large document on the UI
+    /// thread.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn ensure_layout_with_estimates(
+        &mut self,
+        index: &BlockIndex,
+        line_count: usize,
+        visible_len: usize,
+        line_at: impl Fn(usize) -> Option<usize>,
+        blank_at: impl Fn(usize) -> bool,
+        row_height: f32,
+        font_size: f32,
+        content_width: f32,
+        active_visuals: [Option<BlockId>; 2],
+        fold_generation: u64,
+        font: Option<&Font>,
+        estimate_rows: impl Fn(usize) -> usize,
+    ) -> bool {
+        self.ensure_layout_inner(
+            index,
+            line_count,
+            visible_len,
+            line_at,
+            blank_at,
+            row_height,
+            font_size,
+            content_width,
+            active_visuals,
+            fold_generation,
+            font,
+            PreciseRows::from(0..visible_len),
+            |line, _| estimate_rows(line),
+        )
+    }
+
+    /// Rebuild the row map with real estimates only for `precise_rows` (the
+    /// viewport plus a few screens). Every other unmeasured row receives a
+    /// cheap upper-bound placeholder that is refined on a later layout when
+    /// it enters the window. `estimate_rows(line, precise)` must return the
+    /// same result shape for both modes; `precise == false` must not touch the
+    /// text system.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn ensure_layout_with_bounded_estimates(
+        &mut self,
+        index: &BlockIndex,
+        line_count: usize,
+        visible_len: usize,
+        line_at: impl Fn(usize) -> Option<usize>,
+        blank_at: impl Fn(usize) -> bool,
+        row_height: f32,
+        font_size: f32,
+        content_width: f32,
+        active_visuals: [Option<BlockId>; 2],
+        fold_generation: u64,
+        font: Option<&Font>,
+        precise_rows: impl Into<PreciseRows>,
+        estimate_rows: impl Fn(usize, bool) -> usize,
+    ) -> bool {
+        self.ensure_layout_inner(
+            index,
+            line_count,
+            visible_len,
+            line_at,
+            blank_at,
+            row_height,
+            font_size,
+            content_width,
+            active_visuals,
+            fold_generation,
+            font,
+            precise_rows.into(),
+            estimate_rows,
+        )
+    }
+
+    /// Extra height for one prose row: an exact paint measurement, a memoized
+    /// estimate, a real estimate for a row inside the bounded window, or a
+    /// cheap provisional upper bound for everything farther away.
+    #[allow(clippy::too_many_arguments)]
+    fn wrap_extra_for_line(
+        &mut self,
+        line: usize,
+        row: usize,
+        wrap_key: u64,
+        text_height: f32,
+        blank: bool,
+        display_math: bool,
+        precise_rows: &PreciseRows,
+        estimate_rows: &impl Fn(usize, bool) -> usize,
+    ) -> f32 {
+        let precise = precise_rows.contains(row);
+        // Blank and display-math rows paint no prose wrap. Drop any old prose
+        // measurement first so a line that just became display math cannot
+        // keep its previous extra through the cache fast path.
+        if blank || display_math {
+            self.remove_wrap_measure(line);
+            return 0.;
+        }
+        let cached = self
+            .wrap_heights
+            .get(&line)
+            .filter(|measure| measure.key == wrap_key)
+            .map(|measure| (measure.extra, measure.provisional));
+        let refine = cached.is_some_and(|(_, provisional)| provisional && precise);
+        if let Some((extra, _)) = cached.filter(|_| !refine) {
+            return extra;
+        }
+        #[cfg(test)]
+        if precise {
+            self.precise_estimate_calls += 1;
+        }
+        let rows = estimate_rows(line, precise).max(1);
+        let extra = if rows > 1 {
+            text_height * (rows as f32 - 1.)
+        } else {
+            0.
+        };
+        Self::store_wrap_measure(
+            &mut self.wrap_heights,
+            &mut self.positive_wraps,
+            line,
+            WrapMeasure {
+                extra,
+                exact: false,
+                provisional: !precise,
+                key: wrap_key,
+            },
+        );
+        extra
+    }
+
+    /// Refine only rows that just entered the precise window, adjusting their
+    /// height through the lazy delta tree. No row map is reallocated and no
+    /// unrelated row is visited. Returns false when the window contains a
+    /// visual surface whose geometry needs the full block-flow pass.
+    #[allow(clippy::too_many_arguments)]
+    fn refine_precise_window(
+        &mut self,
+        index: &BlockIndex,
+        line_count: usize,
+        line_at: &impl Fn(usize) -> Option<usize>,
+        blank_at: &impl Fn(usize) -> bool,
+        row_height: f32,
+        font_size: f32,
+        precise_rows: &PreciseRows,
+        estimate_rows: &impl Fn(usize, bool) -> usize,
+    ) -> bool {
+        let key = self.layout.wrap_key();
+        let mut rows = precise_rows.rows().collect::<Vec<_>>();
+        rows.sort_unstable();
+        rows.dedup();
+        let mut candidates = Vec::new();
+        for row in rows {
+            let Some(line) = line_at(row).filter(|line| *line < line_count) else {
+                continue;
+            };
+            let Some(cached) = self
+                .wrap_heights
+                .get(&line)
+                .filter(|measure| measure.key == key && measure.provisional)
+            else {
+                continue;
+            };
+            if blank_at(line) {
+                // A stale prose measurement on a blank row needs the full pass
+                // to drop its old flow height.
+                return false;
+            }
+            if index.block_at_line(line).is_some_and(|block| {
+                self.visuals.contains_key(&block.id)
+                    && !self.layout.active_visuals.contains(&Some(block.id))
+            }) {
+                return false;
+            }
+            let Some(layout_row) = self.layout.row_of_line(line) else {
+                return false;
+            };
+            candidates.push((layout_row, line, cached.extra));
+        }
+        for (row, line, old_extra) in candidates {
+            #[cfg(test)]
+            {
+                self.precise_estimate_calls += 1;
+            }
+            let text_height = heading_at_line(index, line).map_or(row_height, |level| {
+                font_size * prose::heading_scale(level) * prose::HEADING_LINE_RATIO
+            });
+            let rows = estimate_rows(line, true).max(1);
+            let extra = if rows > 1 {
+                text_height * (rows as f32 - 1.)
+            } else {
+                0.
+            };
+            Self::store_wrap_measure(
+                &mut self.wrap_heights,
+                &mut self.positive_wraps,
+                line,
+                WrapMeasure {
+                    extra,
+                    exact: false,
+                    provisional: false,
+                    key,
+                },
+            );
+            self.layout.adjust_height(row, extra - old_extra);
+        }
+        self.layout.precise_rows = precise_rows.clone();
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_layout_inner(
+        &mut self,
+        index: &BlockIndex,
+        line_count: usize,
+        visible_len: usize,
+        line_at: impl Fn(usize) -> Option<usize>,
+        blank_at: impl Fn(usize) -> bool,
+        row_height: f32,
+        font_size: f32,
+        content_width: f32,
+        active_visuals: [Option<BlockId>; 2],
+        fold_generation: u64,
+        font: Option<&Font>,
+        precise_rows: PreciseRows,
+        estimate_rows: impl Fn(usize, bool) -> usize,
+    ) -> bool {
         let row_height = row_height.max(1.);
         let font_size = font_size.max(1.);
         let content_width = content_width.max(1.);
-        if !self.dirty
+        let geometry_current = !self.dirty
             && self.layout.active_visuals == active_visuals
             && self.layout.fold_generation == fold_generation
             && self.layout.visible_len == visible_len
             && (self.layout.row_height - row_height).abs() < 0.01
+            && self.layout.font.as_ref() == font
             && (self.layout.font_size - font_size).abs() < 0.01
-            && (self.layout.content_width - content_width).abs() < 0.01
-        {
-            return false;
+            && (self.layout.content_width - content_width).abs() < 0.01;
+        if geometry_current {
+            if self.layout.precise_rows == precise_rows {
+                return false;
+            }
+            let key = self.layout.wrap_key();
+            let provisional = precise_rows.rows().any(|row| {
+                line_at(row).is_some_and(|line| {
+                    self.wrap_heights
+                        .get(&line)
+                        .is_some_and(|measure| measure.key == key && measure.provisional)
+                })
+            });
+            if !provisional {
+                // No row in the new window needs the text system. Remember the
+                // window so later calls do not rescan it.
+                self.layout.precise_rows = precise_rows;
+                return false;
+            }
+            // Scrolling must not rebuild the row map on every frame. Refine
+            // once the viewport window has moved by roughly an eighth of its
+            // span (at least four rows); caret-only window changes refine now.
+            let stride = (precise_rows.viewport.len() / 8).max(4);
+            let viewport_moved = precise_rows.viewport != self.layout.precise_rows.viewport;
+            if viewport_moved
+                && precise_rows
+                    .viewport
+                    .start
+                    .abs_diff(self.layout.precise_rows.viewport.start)
+                    < stride
+            {
+                return false;
+            }
+            if self.refine_precise_window(
+                index,
+                line_count,
+                &line_at,
+                &blank_at,
+                row_height,
+                font_size,
+                &precise_rows,
+                &estimate_rows,
+            ) {
+                return true;
+            }
         }
 
+        #[cfg(test)]
+        {
+            self.full_layout_rebuilds += 1;
+        }
         let mut layout = NativeLayout {
             active_visuals,
             fold_generation,
             visible_len,
             row_height,
+            font: font.cloned(),
             font_size,
             content_width,
+            precise_rows: precise_rows.clone(),
             ..NativeLayout::default()
         };
+        let wrap_key = layout.wrap_key();
+        if self.layout.wrap_key() != wrap_key {
+            // Estimates and exact measurements are only valid for the exact
+            // font family, size and text width that produced them.
+            self.wrap_heights
+                .retain(|_, measure| measure.key == wrap_key);
+            self.positive_wraps = self
+                .wrap_heights
+                .values()
+                .filter(|measure| measure.extra > 0.)
+                .count();
+        }
+        if self.layout.active_visuals != active_visuals {
+            // Expanded visual lines paint their raw Markdown while collapsed
+            // surfaces paint one preview row (plus a caption). Measurements
+            // from the other shape do not describe these lines.
+            let visual_lines = self
+                .visuals
+                .values()
+                .map(|visual| visual.lines.clone())
+                .collect::<Vec<_>>();
+            self.wrap_heights
+                .retain(|line, _| !visual_lines.iter().any(|range| range.contains(line)));
+            self.positive_wraps = self
+                .wrap_heights
+                .values()
+                .filter(|measure| measure.extra > 0.)
+                .count();
+        }
         let mut skipped_visual = None;
         let mut flow = prose::Flow::default();
         let mut previous_visual = None;
@@ -1102,7 +1976,7 @@ impl NativeBlocks {
             skipped_visual = None;
 
             let block = index.block_at_line(line);
-            // Match Zorite: keep metadata out of the rendered rows unless a
+            // Match the Reader: keep metadata out of the rendered rows unless a
             // caret or selection endpoint is editing its source line.
             if block.is_some_and(|block| {
                 block.kind == BlockKind::TableStyleComment
@@ -1129,6 +2003,11 @@ impl NativeBlocks {
             match visual {
                 Some(visual) if visual.should_collapse(active_visuals) => {
                     if line == visual.lines.start {
+                        // Copy what the row needs after the mutable estimate
+                        // call below ends the borrow of `self.visuals`.
+                        let visual_lines = visual.lines.clone();
+                        let visual_block_id = visual.block_id;
+                        let has_caption = visual.image_caption().is_some();
                         let height = self
                             .table_row_heights
                             .get(&visual.block_id)
@@ -1147,17 +2026,28 @@ impl NativeBlocks {
                                         )
                                 },
                             );
-                        let height = if visual.image_caption().is_some() {
-                            height + self.wrap_height(line)
+                        let extra = if has_caption {
+                            let caption_height = font_size * prose::BODY_LINE_RATIO;
+                            self.wrap_extra_for_line(
+                                line,
+                                row,
+                                wrap_key,
+                                caption_height,
+                                false,
+                                false,
+                                &precise_rows,
+                                &estimate_rows,
+                            )
                         } else {
-                            height
+                            0.
                         };
+                        let height = height + extra;
                         let lead = flow.lead_with_minimum(None, false, font_size, visual_gap);
                         layout.push_with_lead(line, lead, height);
                         flow.advance(None, false, height);
                         previous_visual = current_visual;
-                        if visual.lines.end > visual.lines.start.saturating_add(1) {
-                            skipped_visual = Some(visual.block_id);
+                        if visual_lines.end > visual_lines.start.saturating_add(1) {
+                            skipped_visual = Some(visual_block_id);
                         }
                     }
                 }
@@ -1190,8 +2080,13 @@ impl NativeBlocks {
                         .filter_map(|(source, width)| {
                             let media = self.inline_image(source)?;
                             Some(
-                                inline_image_display_size(media, *width, content_width, 160.).1
-                                    + 4.,
+                                inline_image_display_size(
+                                    media,
+                                    *width,
+                                    content_width,
+                                    crate::rendering::media_geometry::INLINE_IMAGE_MAX_HEIGHT,
+                                )
+                                .1 + 4.,
                             )
                         })
                         .fold(0., f32::max);
@@ -1211,8 +2106,25 @@ impl NativeBlocks {
                     } else {
                         row_height
                     };
-                    let height =
-                        text_height.max(math_height).max(image_height) + self.wrap_height(line);
+                    // Display math paints its own surface; wrapping the raw
+                    // TeX source would inflate the row permanently.
+                    let display_math = self
+                        .math_rows
+                        .get(&line)
+                        .into_iter()
+                        .flatten()
+                        .any(|(_, display)| *display);
+                    let extra = self.wrap_extra_for_line(
+                        line,
+                        row,
+                        wrap_key,
+                        text_height,
+                        blank,
+                        display_math,
+                        &precise_rows,
+                        &estimate_rows,
+                    );
+                    let height = text_height.max(math_height).max(image_height) + extra;
                     let adjacent_items = previous_list_item
                         .zip(previous_list_line)
                         .is_some_and(|(previous, current)| previous != current);
@@ -1239,6 +2151,10 @@ impl NativeBlocks {
 
     /// Resolve rendered blocks only for lines currently entering the viewport.
     /// Misses are retried at a bounded rate after the provider's async notify.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "media viewport entry point keeps source, resolver, and visible geometry explicit"
+    )]
     pub(crate) fn prepare_visible(
         &mut self,
         index: &BlockIndex,
@@ -1270,12 +2186,34 @@ impl NativeBlocks {
                 continue;
             };
             if visual.kind == VisualKind::Table {
-                if visual.table.is_none() {
+                let stale = visual.table_dirty
+                    || match visual.table.as_ref() {
+                        None => true,
+                        Some(table) => {
+                            table.source_len != visual.source_range.len()
+                                // The fast path rewrote this exact geometry
+                                // under a pre-edit key. Reparse unless the
+                                // entry was since replaced by a clean
+                                // projection.
+                                || self.tables.get(&visual.key).is_some_and(|entry| {
+                                    entry.dirty && Arc::ptr_eq(&entry.table, table)
+                                })
+                        }
+                    };
+                if stale {
                     let slice = source_of(visual.source_range.clone());
                     let table = Arc::new(parse_table_preview(&slice));
-                    self.tables.insert(visual.key.clone(), table.clone());
+                    // The fast path never advances `visual.key`, so it may name
+                    // the pre-edit source. Key the reparsed geometry from the
+                    // text we just parsed; writing it under the stale key would
+                    // hand this block's ranges to a byte-identical sibling.
+                    let key = table_key(&slice);
+                    self.tables
+                        .insert(key.clone(), CachedTable::clean(table.clone()));
                     if let Some(visual) = self.visuals.get_mut(&id) {
+                        visual.key = key;
                         visual.table = Some(table);
+                        visual.table_dirty = false;
                     }
                     self.dirty = true;
                     changed = true;
@@ -1324,20 +2262,20 @@ impl NativeBlocks {
                 VisualKind::Image => provider.image(&visual.key.source, path).map(image_bitmap),
                 VisualKind::Table | VisualKind::Metadata => None,
             };
-            if let Some(visual) = self.visuals.get_mut(&id) {
-                if let Some(media) = media {
-                    visual.footprint = Some((media.width.max(1.), media.height.max(1.)));
-                    visual.media = Some(media.clone());
-                    self.placeholders.remove(&visual.key);
-                    self.cache.insert(visual.key.clone(), media);
-                    changed = true;
-                }
+            if let Some(visual) = self.visuals.get_mut(&id)
+                && let Some(media) = media
+            {
+                visual.footprint = Some((media.width.max(1.), media.height.max(1.)));
+                visual.media = Some(media.clone());
+                self.placeholders.remove(&visual.key);
+                self.cache.insert(visual.key.clone(), media);
+                changed = true;
             }
         }
 
         // Resolve inline formulas on visible lines and cache them with display
         // math. The row geometry grows for fractions and other tall formulas.
-        for id in ids {
+        for &id in &ids {
             let Some(block) = index.block(id) else {
                 continue;
             };
@@ -1421,25 +2359,49 @@ impl NativeBlocks {
             }
         }
 
-        self.trim_media_cache();
+        self.trim_media_cache(active_visuals, &ids);
         if changed {
             self.dirty = true;
         }
         changed
     }
 
-    fn trim_media_cache(&mut self) {
+    fn trim_media_cache(&mut self, active_visuals: [Option<BlockId>; 2], visible: &[BlockId]) {
         while self.cache.len() > MEDIA_CACHE_LIMIT {
             let Some(key) = self.cache.keys().next().cloned() else {
                 break;
             };
             self.cache.remove(&key);
         }
+        // Clean offscreen table geometry is evictable down to the cache limit;
+        // only dirty entries (their `dirty` flag is the provenance that must
+        // survive) and the tables the viewport or the active editor is reading
+        // are pinned. A table visual reads its geometry through
+        // `visual.table`, so an eviction must also drop that handle; the next
+        // `prepare_visible` then reparses it from source.
+        let protected = self
+            .visuals
+            .values()
+            .filter(|visual| {
+                visual.kind == VisualKind::Table
+                    && (visual.table_dirty
+                        || active_visuals.contains(&Some(visual.block_id))
+                        || visible.contains(&visual.block_id))
+            })
+            .map(|visual| visual.key.clone())
+            .collect::<HashSet<_>>();
+        let mut evicted = HashSet::new();
         while self.tables.len() > MEDIA_CACHE_LIMIT {
-            let Some(key) = self.tables.keys().next().cloned() else {
+            let Some(key) = self
+                .tables
+                .keys()
+                .find(|key| !protected.contains(*key))
+                .cloned()
+            else {
                 break;
             };
             self.tables.remove(&key);
+            evicted.insert(key);
         }
         for visual in self.visuals.values_mut() {
             if visual.kind != VisualKind::Table
@@ -1453,9 +2415,10 @@ impl NativeBlocks {
             }
             if visual.kind == VisualKind::Table
                 && visual.table.is_some()
-                && !self.tables.contains_key(&visual.key)
+                && evicted.contains(&visual.key)
             {
                 visual.table = None;
+                visual.table_dirty = false;
                 self.dirty = true;
             }
         }
@@ -1533,17 +2496,26 @@ fn visual_identity(
             let table_source = source.get(block.source_range.clone()).unwrap_or("");
             Some((
                 VisualKind::Table,
-                VisualKey {
-                    kind: VisualKind::Table,
-                    source: String::new(),
-                    source_len: table_source.len(),
-                    fingerprint: fingerprint(table_source),
-                },
+                table_key(table_source),
                 tr!("表格", "Table").into(),
                 None,
             ))
         }
         _ => None,
+    }
+}
+
+/// Cache key for one table source. Shared by `visual_identity` and by
+/// `prepare_visible`, which may learn the current source before a
+/// `sync_index` pass and must not file fresh geometry under a stale key.
+fn table_key(source: &str) -> VisualKey {
+    VisualKey {
+        kind: VisualKind::Table,
+        // Tables are keyed only by their bounded fingerprint; the text itself
+        // is never retained in the key so typing does not clone the table.
+        source: String::new(),
+        source_len: source.len(),
+        fingerprint: fingerprint(source),
     }
 }
 
@@ -1559,6 +2531,7 @@ fn parse_table_preview(source: &str) -> PreviewTable {
             columns: fallback_columns,
             alignments: vec![CellAlignment::Left; fallback_columns],
             column_units: vec![1.; fallback_columns],
+            source_len: source.len(),
             rows: Vec::new(),
         };
     };
@@ -1612,6 +2585,7 @@ fn parse_table_preview(source: &str) -> PreviewTable {
         columns: layout.columns.max(1),
         alignments,
         column_units,
+        source_len: source.len(),
         rows,
     }
 }
@@ -1888,6 +2862,7 @@ mod tests {
             footprint: Some((width, height)),
             diagram_failed: false,
             table: None,
+            table_dirty: false,
             table_metadata: table_chrome::Metadata::default(),
         }
     }
@@ -1952,7 +2927,7 @@ mod tests {
         let mut blocks = NativeBlocks::default();
         blocks.sync_index(&index, &source);
         let mut app = gpui::TestAppContext::single();
-        let (editor, cx) = app.add_window_view(|window, cx| crate::editor::Editor::new(window, cx));
+        let (editor, cx) = app.add_window_view(crate::editor::Editor::new);
         let provider = cx.update(|_, cx| crate::media::new(editor.downgrade(), cx));
         let lines = (0..index.line_count()).collect::<Vec<_>>();
         let prepare = |blocks: &mut NativeBlocks| {
@@ -1977,7 +2952,9 @@ mod tests {
             bitmap
                 .image
                 .as_bytes(0)?
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .find(|pixel| pixel[3] == 255)
                 .map(|pixel| pixel[0])
         };
@@ -2269,6 +3246,472 @@ mod tests {
         assert_eq!(table.rows[1].cells[0].end, 7);
     }
 
+    fn table_block_ids(index: &BlockIndex) -> Vec<BlockId> {
+        index
+            .blocks()
+            .iter()
+            .filter(|block| block.kind == BlockKind::Table)
+            .map(|block| block.id)
+            .collect()
+    }
+
+    fn table_start_line(index: &BlockIndex, id: BlockId) -> usize {
+        index
+            .blocks()
+            .iter()
+            .find(|block| block.id == id)
+            .expect("table block")
+            .lines
+            .start
+    }
+
+    fn prepare_tables(blocks: &mut NativeBlocks, index: &BlockIndex, source: &str) {
+        let lines = table_block_ids(index)
+            .into_iter()
+            .map(|id| table_start_line(index, id))
+            .collect::<Vec<_>>();
+        blocks.prepare_visible(
+            index,
+            |range| source[range].to_owned(),
+            None,
+            None,
+            &lines,
+            0.0..480.0,
+            [None, None],
+        );
+    }
+
+    /// Asserts the cached geometry is byte-ranged exactly like a fresh parse
+    /// of the block's current source.
+    fn assert_table_matches_fresh(
+        blocks: &NativeBlocks,
+        id: BlockId,
+        index: &BlockIndex,
+        source: &str,
+    ) {
+        let block = index
+            .blocks()
+            .iter()
+            .find(|block| block.id == id)
+            .expect("table block");
+        let fresh = parse_table_preview(&source[block.source_range.clone()]);
+        let cached = blocks
+            .visual_for_block(id)
+            .and_then(VisualBlock::table)
+            .expect("cached table geometry");
+        assert_eq!(cached.source_len, fresh.source_len);
+        assert_eq!(cached.columns, fresh.columns);
+        assert_eq!(cached.alignments, fresh.alignments);
+        assert_eq!(cached.rows, fresh.rows);
+    }
+
+    /// Start of the cell's absolute document range and its end byte, which is
+    /// where a fast-path insertion at the cell tail begins.
+    fn cell_insertion_point(
+        blocks: &NativeBlocks,
+        id: BlockId,
+        row: usize,
+        column: usize,
+        index: &BlockIndex,
+    ) -> (usize, usize) {
+        let table = blocks.table_for_block(id).expect("parsed table");
+        let line_start = index
+            .line_source_range(table_start_line(index, id) + table.rows[row].line_offset)
+            .start;
+        let cell = table.cell(row, column).expect("cell");
+        (line_start, line_start + cell.end)
+    }
+
+    /// Mirrors the editor's table cell fast path: rebase visual ranges and the
+    /// cached row geometry in place, without rebuilding the block index.
+    fn fast_path_edit(
+        blocks: &mut NativeBlocks,
+        id: BlockId,
+        row: usize,
+        line_start: usize,
+        edit: Range<usize>,
+        inserted_len: usize,
+    ) {
+        blocks.rebase_after_edit(edit.clone(), inserted_len);
+        blocks.rebase_table_row_edit(
+            id,
+            row,
+            (edit.start - line_start)..(edit.end - line_start),
+            inserted_len,
+        );
+    }
+
+    #[test]
+    fn table_fast_path_geometry_is_reparsed_after_undo_and_keeps_columns() {
+        let original = "| a | b |\n| --- | --- |\n| one | two |\n";
+        let index = BlockIndex::new(original);
+        let id = table_block_ids(&index)[0];
+        let mut blocks = NativeBlocks::default();
+        blocks.sync_index(&index, original);
+        prepare_tables(&mut blocks, &index, original);
+        assert_eq!(blocks.table_for_block(id).expect("table").columns, 2);
+
+        // Type one ordinary character at the end of cell (0, 0).
+        let (line_start, insert_at) = cell_insertion_point(&blocks, id, 0, 0, &index);
+        fast_path_edit(&mut blocks, id, 0, line_start, insert_at..insert_at, 1);
+        let edited = format!("{}Z{}", &original[..insert_at], &original[insert_at..]);
+        assert_eq!(edited.matches('|').count(), original.matches('|').count());
+        assert_eq!(blocks.table_for_block(id).expect("table").columns, 2);
+
+        // Escape leaves the editor without syncing. One undo restores the
+        // original text, whose fingerprint still names the rewritten geometry,
+        // so `sync_index` must reject that cache entry and reparse.
+        blocks.sync_index(&index, original);
+        assert_table_matches_fresh(&blocks, id, &index, original);
+
+        // Type and backspace again at a cell tail: the column structure must
+        // stay intact. This is the path that could otherwise escape the real
+        // `|` delimiter through `normalize_cell_input`.
+        let (line_start, insert_at) = cell_insertion_point(&blocks, id, 1, 0, &index);
+        fast_path_edit(&mut blocks, id, 1, line_start, insert_at..insert_at, 1);
+        let inserted = format!("{}Z{}", &original[..insert_at], &original[insert_at..]);
+        assert_eq!(inserted.matches('|').count(), original.matches('|').count());
+        assert_eq!(blocks.table_for_block(id).expect("table").columns, 2);
+
+        fast_path_edit(&mut blocks, id, 1, line_start, insert_at..insert_at + 1, 0);
+        let after_backspace = format!("{}{}", &inserted[..insert_at], &inserted[insert_at + 1..]);
+        assert_eq!(after_backspace, original);
+        assert_eq!(
+            after_backspace.matches('|').count(),
+            original.matches('|').count()
+        );
+        assert_eq!(blocks.table_for_block(id).expect("table").columns, 2);
+        assert_table_matches_fresh(&blocks, id, &index, original);
+    }
+
+    #[test]
+    fn byte_identical_sibling_table_is_reparsed_after_a_cell_fast_path_edit() {
+        let table = "| a | b |\n| --- | --- |\n| one | two |\n";
+        let original = format!("{table}\n{table}");
+        let index = BlockIndex::new(&original);
+        let ids = table_block_ids(&index);
+        assert_eq!(ids.len(), 2);
+        let (t1, t2) = (ids[0], ids[1]);
+        let mut blocks = NativeBlocks::default();
+        blocks.sync_index(&index, &original);
+        prepare_tables(&mut blocks, &index, &original);
+        assert_eq!(
+            blocks.visual_for_block(t1).expect("t1").key,
+            blocks.visual_for_block(t2).expect("t2").key,
+            "the fixture must produce byte-identical table cache keys"
+        );
+
+        // Edit T1 through the fast path; the cache entry keeps the pre-edit
+        // key even though its geometry now belongs to the edited source.
+        let (line_start, insert_at) = cell_insertion_point(&blocks, t1, 0, 0, &index);
+        fast_path_edit(&mut blocks, t1, 0, line_start, insert_at..insert_at, 1);
+        let edited = format!("{}Z{}", &original[..insert_at], &original[insert_at..]);
+        assert_eq!(edited.matches('|').count(), original.matches('|').count());
+
+        // Any rebuild re-indexes the edited document. T2 still uses the
+        // pre-edit key, so it must never inherit T1's rewritten cell ranges.
+        let rebuilt = BlockIndex::new(&edited);
+        let rebuilt_ids = table_block_ids(&rebuilt);
+        blocks.sync_index(&rebuilt, &edited);
+        assert_table_matches_fresh(&blocks, rebuilt_ids[1], &rebuilt, &edited);
+
+        // Editing T2 afterwards keeps the source column count unchanged.
+        let (line_start, insert_at) = cell_insertion_point(&blocks, rebuilt_ids[1], 0, 0, &rebuilt);
+        fast_path_edit(
+            &mut blocks,
+            rebuilt_ids[1],
+            0,
+            line_start,
+            insert_at..insert_at,
+            1,
+        );
+        let edited_twice = format!("{}Z{}", &edited[..insert_at], &edited[insert_at..]);
+        assert_eq!(
+            edited_twice.matches('|').count(),
+            original.matches('|').count()
+        );
+        assert_eq!(
+            blocks
+                .table_for_block(rebuilt_ids[1])
+                .expect("t2 table")
+                .columns,
+            2
+        );
+    }
+
+    /// Residual H1 ordering: two fast-path cell edits whose byte deltas
+    /// cancel. The second rewrite leaves the dirty geometry under the
+    /// *original* key with the original length, so a pure `source_len` guard
+    /// cannot distinguish it from a fresh parse. `sync_index` must still
+    /// reject it, including for a byte-identical sibling sharing the key.
+    #[test]
+    fn table_fast_path_net_zero_undo_restores_fresh_geometry_for_siblings() {
+        let table = "| a | b |\n| --- | --- |\n| one | two |\n";
+        let original = format!("{table}\n{table}");
+        let index = BlockIndex::new(&original);
+        let ids = table_block_ids(&index);
+        assert_eq!(ids.len(), 2);
+        let (t1, t2) = (ids[0], ids[1]);
+        let mut blocks = NativeBlocks::default();
+        blocks.sync_index(&index, &original);
+        prepare_tables(&mut blocks, &index, &original);
+
+        // Insert in T1's header cell, then delete at the tail of its last
+        // cell. Both are fast-path edits, so the visual keeps its original key
+        // while its geometry is rewritten twice.
+        let (line_start, at) = cell_insertion_point(&blocks, t1, 0, 0, &index);
+        fast_path_edit(&mut blocks, t1, 0, line_start, at..at, 1);
+        let after_insert = format!("{}Z{}", &original[..at], &original[at..]);
+        let insert_index = BlockIndex::new(&after_insert);
+        let (line_start, at) = cell_insertion_point(&blocks, t1, 1, 1, &insert_index);
+        fast_path_edit(&mut blocks, t1, 1, line_start, at - 1..at, 0);
+        let current = format!("{}{}", &after_insert[..at - 1], &after_insert[at..]);
+        assert_eq!(current.len(), original.len());
+        assert_ne!(current, original);
+
+        // Escape does not rebuild. Undo 1 returns the insert-only text (a
+        // different key); undo 2 returns the original text whose key names the
+        // dirty entry. Both siblings must project fresh ranges, not the
+        // rewritten geometry.
+        blocks.sync_index(&insert_index, &after_insert);
+        blocks.sync_index(&index, &original);
+        assert_table_matches_fresh(&blocks, t1, &index, &original);
+        assert_table_matches_fresh(&blocks, t2, &index, &original);
+
+        // A further tail insertion and Backspace must keep the real `|`
+        // delimiters and the column count intact.
+        let (line_start, at) = cell_insertion_point(&blocks, t1, 0, 0, &index);
+        fast_path_edit(&mut blocks, t1, 0, line_start, at..at, 1);
+        let typed = format!("{}Z{}", &original[..at], &original[at..]);
+        assert_eq!(typed.matches('|').count(), original.matches('|').count());
+        assert_eq!(blocks.table_for_block(t1).expect("t1").columns, 2);
+        fast_path_edit(&mut blocks, t1, 0, line_start, at..at + 1, 0);
+        assert_eq!(blocks.table_for_block(t1).expect("t1").columns, 2);
+        assert_table_matches_fresh(&blocks, t1, &index, &original);
+    }
+
+    /// Escape does not run `sync_index`. A dirty table seen later by
+    /// `prepare_visible` must reparse the current source and re-key the visual
+    /// from it, so the fresh geometry is not filed under the stale key where a
+    /// byte-identical sibling would pick it up.
+    #[test]
+    fn table_fast_path_net_zero_prepare_rekeys_without_polluting_sibling() {
+        let table = "| a | b |\n| --- | --- |\n| one | two |\n";
+        let original = format!("{table}\n{table}");
+        let index = BlockIndex::new(&original);
+        let ids = table_block_ids(&index);
+        assert_eq!(ids.len(), 2);
+        let (t1, t2) = (ids[0], ids[1]);
+        let mut blocks = NativeBlocks::default();
+        blocks.sync_index(&index, &original);
+        prepare_tables(&mut blocks, &index, &original);
+
+        let (line_start, at) = cell_insertion_point(&blocks, t1, 0, 0, &index);
+        fast_path_edit(&mut blocks, t1, 0, line_start, at..at, 1);
+        let after_insert = format!("{}Z{}", &original[..at], &original[at..]);
+        let insert_index = BlockIndex::new(&after_insert);
+        let (line_start, at) = cell_insertion_point(&blocks, t1, 1, 1, &insert_index);
+        fast_path_edit(&mut blocks, t1, 1, line_start, at - 1..at, 0);
+        let current = format!("{}{}", &after_insert[..at - 1], &after_insert[at..]);
+        let current_index = BlockIndex::new(&current);
+
+        // Simulate Escape plus the next viewport pass. The edited table is
+        // reparsed and re-keyed; the untouched sibling keeps its own geometry
+        // instead of inheriting the rewritten entry.
+        prepare_tables(&mut blocks, &current_index, &current);
+        assert_table_matches_fresh(&blocks, t1, &current_index, &current);
+        assert_table_matches_fresh(&blocks, t2, &current_index, &current);
+        assert_ne!(
+            blocks.visual_for_block(t1).expect("t1").key,
+            blocks.visual_for_block(t2).expect("t2").key,
+            "the re-keyed table must not share the sibling's cache key"
+        );
+    }
+
+    /// Document-order sibling: an unresolved byte-identical table is visited
+    /// before the dirty visual that shares its key. Parsing the sibling writes
+    /// a clean entry under that key; the dirty visual's per-visual provenance
+    /// must still force its own reparse and rekey.
+    #[test]
+    fn prepare_parses_unresolved_sibling_first_and_still_rekeys_the_dirty_visual() {
+        let table = "| a | b |\n| --- | --- |\n| one | two |\n";
+        let original = format!("{table}\n{table}");
+        let index = BlockIndex::new(&original);
+        let ids = table_block_ids(&index);
+        assert_eq!(ids.len(), 2);
+        // `unresolved` comes first in the document and is never prepared until
+        // after the dirty edit, so `prepare_visible` sees it first.
+        let (unresolved, dirty) = (ids[0], ids[1]);
+        let mut blocks = NativeBlocks::default();
+        blocks.sync_index(&index, &original);
+
+        let dirty_line = table_start_line(&index, dirty);
+        blocks.prepare_visible(
+            &index,
+            |range| original[range].to_owned(),
+            None,
+            None,
+            &[dirty_line],
+            0.0..480.0,
+            [None, None],
+        );
+        assert!(blocks.table_for_block(dirty).is_some());
+        assert!(blocks.table_for_block(unresolved).is_none());
+
+        // Net-zero fast edits keep `visual.key` at the pre-edit key (which is
+        // also the sibling's key) while the geometry is rewritten twice.
+        let (line_start, at) = cell_insertion_point(&blocks, dirty, 0, 0, &index);
+        fast_path_edit(&mut blocks, dirty, 0, line_start, at..at, 1);
+        let after_insert = format!("{}Z{}", &original[..at], &original[at..]);
+        let insert_index = BlockIndex::new(&after_insert);
+        let (line_start, at) = cell_insertion_point(&blocks, dirty, 1, 1, &insert_index);
+        fast_path_edit(&mut blocks, dirty, 1, line_start, at - 1..at, 0);
+        let current = format!("{}{}", &after_insert[..at - 1], &after_insert[at..]);
+        assert_eq!(current.len(), original.len());
+        assert_ne!(current, original);
+        assert!(
+            blocks
+                .visual_for_block(dirty)
+                .expect("dirty visual")
+                .table_dirty
+        );
+        let current_index = BlockIndex::new(&current);
+        assert_eq!(table_block_ids(&current_index), ids);
+
+        // `prepare_tables` visits the unresolved sibling first, inserts a clean
+        // entry under the shared key, and only then reaches the dirty visual.
+        prepare_tables(&mut blocks, &current_index, &current);
+        assert_table_matches_fresh(&blocks, unresolved, &current_index, &current);
+        assert_table_matches_fresh(&blocks, dirty, &current_index, &current);
+        assert_ne!(
+            blocks.visual_for_block(unresolved).expect("sibling").key,
+            blocks.visual_for_block(dirty).expect("dirty").key,
+            "the dirty visual must rekey away from the sibling's shared key"
+        );
+        assert!(
+            !blocks
+                .visual_for_block(dirty)
+                .expect("dirty visual")
+                .table_dirty,
+            "the reparse clears the per-visual provenance"
+        );
+    }
+
+    #[test]
+    fn trim_evicts_clean_offscreen_tables_but_keeps_dirty_and_visible_geometry() {
+        let count = MEDIA_CACHE_LIMIT + 4;
+        let mut source = String::new();
+        for index in 0..count {
+            source.push_str(&format!(
+                "| h{index} | b |\n| --- | --- |\n| one | two |\n\n"
+            ));
+        }
+        let index = BlockIndex::new(&source);
+        let ids = table_block_ids(&index);
+        assert_eq!(ids.len(), count);
+        let mut blocks = NativeBlocks::default();
+        blocks.sync_index(&index, &source);
+        prepare_tables(&mut blocks, &index, &source);
+        assert_eq!(blocks.tables.len(), count);
+        assert!(ids.iter().all(|id| blocks.table_for_block(*id).is_some()));
+
+        // The last table is offscreen but dirty through the fast path.
+        let dirty = *ids.last().expect("last table");
+        let (line_start, at) = cell_insertion_point(&blocks, dirty, 0, 0, &index);
+        fast_path_edit(&mut blocks, dirty, 0, line_start, at..at, 1);
+        let current = format!("{}Z{}", &source[..at], &source[at..]);
+        let current_index = BlockIndex::new(&current);
+        assert!(blocks.visual_for_block(dirty).expect("dirty").table_dirty);
+
+        // Prepare only the first ten tables. Trim must drop clean offscreen
+        // geometry down to the limit instead of pinning every parsed table.
+        let visible = ids[..10].to_vec();
+        let visible_lines = visible
+            .iter()
+            .map(|id| table_start_line(&current_index, *id))
+            .collect::<Vec<_>>();
+        blocks.prepare_visible(
+            &current_index,
+            |range| current[range].to_owned(),
+            None,
+            None,
+            &visible_lines,
+            0.0..480.0,
+            [None, None],
+        );
+        assert_eq!(blocks.tables.len(), MEDIA_CACHE_LIMIT);
+        assert_eq!(
+            ids.iter()
+                .filter(|id| blocks.table_for_block(**id).is_none())
+                .count(),
+            count - MEDIA_CACHE_LIMIT,
+            "clean offscreen tables are evicted and their handles dropped"
+        );
+        let dirty_visual = blocks.visual_for_block(dirty).expect("dirty visual");
+        assert!(dirty_visual.table.is_some(), "dirty geometry is pinned");
+        assert!(dirty_visual.table_dirty);
+        assert!(
+            visible
+                .iter()
+                .all(|id| blocks.table_for_block(*id).is_some()),
+            "visible tables are pinned"
+        );
+
+        // Evicted geometry reparses exactly from the current source.
+        let evicted = ids
+            .iter()
+            .copied()
+            .find(|id| blocks.table_for_block(*id).is_none())
+            .expect("an evicted offscreen table");
+        let line = table_start_line(&current_index, evicted);
+        blocks.prepare_visible(
+            &current_index,
+            |range| current[range].to_owned(),
+            None,
+            None,
+            &[line],
+            0.0..480.0,
+            [None, None],
+        );
+        assert_table_matches_fresh(&blocks, evicted, &current_index, &current);
+        assert!(blocks.tables.len() <= MEDIA_CACHE_LIMIT);
+    }
+
+    #[test]
+    fn clear_document_cache_drops_only_dirty_table_geometry() {
+        let table_a = "| a | b |\n| --- | --- |\n| one | two |\n";
+        let table_b = "| c | d |\n| --- | --- |\n| three | four |\n";
+        let source = format!("{table_a}\n{table_b}");
+        let index = BlockIndex::new(&source);
+        let ids = table_block_ids(&index);
+        assert_eq!(ids.len(), 2);
+        let (dirty, clean) = (ids[0], ids[1]);
+        let mut blocks = NativeBlocks::default();
+        blocks.sync_index(&index, &source);
+        prepare_tables(&mut blocks, &index, &source);
+
+        let (line_start, at) = cell_insertion_point(&blocks, dirty, 0, 0, &index);
+        fast_path_edit(&mut blocks, dirty, 0, line_start, at..at, 1);
+        assert!(blocks.visual_for_block(dirty).expect("dirty").table_dirty);
+
+        blocks.clear_document_cache();
+        assert!(blocks.tables.is_empty());
+        let dirty_visual = blocks.visual_for_block(dirty).expect("dirty visual");
+        assert!(
+            dirty_visual.table.is_none(),
+            "dirty geometry is dropped so the next projection reparses"
+        );
+        assert!(!dirty_visual.table_dirty);
+        assert!(
+            blocks
+                .visual_for_block(clean)
+                .expect("clean visual")
+                .table
+                .is_some(),
+            "clean geometry keeps its handle"
+        );
+    }
+
     #[test]
     fn large_table_media_preparation_uses_wrapped_row_positions() {
         struct Provider;
@@ -2373,6 +3816,21 @@ mod tests {
         assert_eq!(blocks.layout.row_of_line(table_line), Some(0));
         assert_eq!(blocks.layout.row_of_line(table_line + 1), None);
         assert_eq!(blocks.layout.row_count(), 4);
+    }
+
+    fn timing_budget(strict_ms: u64) -> std::time::Duration {
+        // Mirror the editor tests: strict only for a serial release run. The
+        // default parallel `cargo test --release` suite can pause a one-shot
+        // sample on a shared runner without a real regression.
+        let serial = std::env::var("RUST_TEST_THREADS").is_ok_and(|value| value.trim() == "1")
+            || std::env::args().any(|arg| arg == "--test-threads=1");
+        let strict = !cfg!(debug_assertions) && serial;
+        let millis = if strict {
+            strict_ms
+        } else {
+            (strict_ms.saturating_mul(4)).max(200)
+        };
+        std::time::Duration::from_millis(millis)
     }
 
     fn layout_with_heights(heights: &[f32]) -> NativeLayout {
@@ -2515,5 +3973,420 @@ mod tests {
             );
         }
         assert_eq!(blocks.layout.active_visuals, [Some(first), Some(second)]);
+    }
+
+    fn estimated_layout_blocks(source: &str) -> (BlockIndex, NativeBlocks) {
+        let index = BlockIndex::new(source);
+        let mut blocks = NativeBlocks::default();
+        blocks.sync_index(&index, source);
+        (index, blocks)
+    }
+
+    #[test]
+    fn wrap_estimates_are_keyed_by_font_family_and_width() {
+        let source = "A long enough paragraph that the estimator can wrap.";
+        let (index, mut blocks) = estimated_layout_blocks(source);
+        let font_a = gpui::font("Helvetica");
+        let font_b = gpui::font("Courier");
+        let ensure = |blocks: &mut NativeBlocks,
+                      font: &Font,
+                      width: f32,
+                      rows: usize,
+                      calls: &std::cell::Cell<usize>| {
+            blocks.ensure_layout_with_estimates(
+                &index,
+                index.line_count(),
+                index.line_count(),
+                folded_rows(index.line_count()),
+                |_| false,
+                20.,
+                15.,
+                width,
+                [None, None],
+                0,
+                Some(font),
+                |_| {
+                    calls.set(calls.get() + 1);
+                    rows
+                },
+            )
+        };
+
+        let first_calls = std::cell::Cell::new(0);
+        assert!(ensure(&mut blocks, &font_a, 300., 4, &first_calls));
+        assert_eq!(first_calls.get(), 1);
+        // 4 rows of a 20px base row: three extra rows.
+        assert_eq!(blocks.wrap_height(0), 60.);
+        assert_eq!(blocks.layout.height_of_line(0), Some(80.));
+        assert!(blocks.has_variable_rows());
+
+        // Same key: the estimate is cached, not recomputed.
+        assert!(!ensure(&mut blocks, &font_a, 300., 4, &first_calls));
+        assert_eq!(first_calls.get(), 1);
+
+        // A different family must invalidate the estimate even when size and
+        // width are unchanged.
+        let second_calls = std::cell::Cell::new(0);
+        assert!(ensure(&mut blocks, &font_b, 300., 2, &second_calls));
+        assert_eq!(second_calls.get(), 1);
+        assert_eq!(blocks.wrap_height(0), 20.);
+        assert_eq!(blocks.layout.height_of_line(0), Some(40.));
+
+        // Same for width.
+        let third_calls = std::cell::Cell::new(0);
+        assert!(ensure(&mut blocks, &font_b, 240., 3, &third_calls));
+        assert_eq!(third_calls.get(), 1);
+        assert_eq!(blocks.wrap_height(0), 40.);
+        assert_eq!(blocks.layout.height_of_line(0), Some(60.));
+    }
+
+    #[test]
+    fn single_row_estimates_are_memoized_across_layout_rebuilds() {
+        let source = "A short paragraph that fits on one row.";
+        let (index, mut blocks) = estimated_layout_blocks(source);
+        let font = gpui::font("Helvetica");
+        let calls = std::cell::Cell::new(0);
+        let ensure = |blocks: &mut NativeBlocks, calls: &std::cell::Cell<usize>| {
+            blocks.ensure_layout_with_estimates(
+                &index,
+                index.line_count(),
+                index.line_count(),
+                folded_rows(index.line_count()),
+                |_| false,
+                20.,
+                15.,
+                300.,
+                [None, None],
+                0,
+                Some(&font),
+                |_| {
+                    calls.set(calls.get() + 1);
+                    1
+                },
+            )
+        };
+
+        assert!(ensure(&mut blocks, &calls));
+        assert_eq!(calls.get(), 1);
+        assert_eq!(blocks.wrap_height(0), 0.);
+        assert!(!blocks.has_variable_rows());
+
+        // A structural edit invalidates the row map. The memoized single-row
+        // estimate must survive instead of re-wrapping the whole document.
+        blocks.invalidate_layout();
+        assert!(ensure(&mut blocks, &calls));
+        assert_eq!(calls.get(), 1);
+        assert_eq!(blocks.layout.height_of_line(0), Some(20.));
+
+        // Only the edited line loses its estimate.
+        blocks.clear_line_wrap_height(0);
+        assert!(ensure(&mut blocks, &calls));
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[test]
+    fn bounded_layout_only_wraps_the_precise_window() {
+        let source = (0..1_000)
+            .map(|index| format!("paragraph line {index} with several words"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (index, mut blocks) = estimated_layout_blocks(&source);
+        let font = gpui::font("Helvetica");
+        let precise_calls = std::cell::Cell::new(0usize);
+        let estimate_calls = std::cell::Cell::new(0usize);
+        let ensure = |blocks: &mut NativeBlocks, window: std::ops::Range<usize>| {
+            blocks.ensure_layout_with_bounded_estimates(
+                &index,
+                index.line_count(),
+                index.line_count(),
+                folded_rows(index.line_count()),
+                |_| false,
+                20.,
+                15.,
+                300.,
+                [None, None],
+                0,
+                Some(&font),
+                window,
+                |_, precise| {
+                    estimate_calls.set(estimate_calls.get() + 1);
+                    if precise {
+                        precise_calls.set(precise_calls.get() + 1);
+                        4
+                    } else {
+                        2
+                    }
+                },
+            )
+        };
+
+        assert!(ensure(&mut blocks, 10..20));
+        assert_eq!(precise_calls.get(), 10);
+        // Every row received a cheap placeholder, but only the window used
+        // the text-system estimator.
+        assert_eq!(estimate_calls.get(), index.line_count());
+        assert_eq!(blocks.wrap_height(0), 20.);
+        assert_eq!(blocks.wrap_height(500), 20.);
+
+        // Moving the window refines only the new rows. The old provisional
+        // measure is reused instead of being re-wrapped.
+        blocks.invalidate_layout();
+        assert!(ensure(&mut blocks, 500..510));
+        assert_eq!(precise_calls.get(), 20);
+        assert_eq!(estimate_calls.get(), index.line_count() + 10);
+        assert_eq!(blocks.wrap_height(0), 20.);
+        assert_eq!(blocks.wrap_height(500), 60.);
+        assert_eq!(blocks.wrap_height(900), 20.);
+    }
+
+    #[test]
+    fn pure_scrolling_refines_new_window_rows_without_an_explicit_invalidate() {
+        let source = (0..1_000)
+            .map(|index| format!("paragraph line {index} with several words"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (index, mut blocks) = estimated_layout_blocks(&source);
+        let font = gpui::font("Helvetica");
+        let precise_calls = std::cell::Cell::new(0usize);
+        let ensure = |blocks: &mut NativeBlocks, window: std::ops::Range<usize>| {
+            blocks.ensure_layout_with_bounded_estimates(
+                &index,
+                index.line_count(),
+                index.line_count(),
+                folded_rows(index.line_count()),
+                |_| false,
+                20.,
+                15.,
+                300.,
+                [None, None],
+                0,
+                Some(&font),
+                window,
+                |_, precise| {
+                    if precise {
+                        precise_calls.set(precise_calls.get() + 1);
+                        4
+                    } else {
+                        2
+                    }
+                },
+            )
+        };
+
+        assert!(ensure(&mut blocks, 0..20));
+        assert_eq!(precise_calls.get(), 20);
+        assert_eq!(blocks.full_layout_rebuilds(), 1);
+        assert_eq!(blocks.wrap_height(25), 20.);
+        // A one-row scroll stays inside the throttling stride and reuses the
+        // cached provisional height.
+        assert!(!ensure(&mut blocks, 1..21));
+        assert_eq!(precise_calls.get(), 20);
+        assert_eq!(blocks.wrap_height(25), 20.);
+        // Moving by the stride refines exactly the rows that entered the
+        // window; no explicit `invalidate_layout` or full row-map rebuild.
+        assert!(ensure(&mut blocks, 6..26));
+        assert_eq!(precise_calls.get(), 26);
+        assert_eq!(blocks.full_layout_rebuilds(), 1);
+        assert_eq!(blocks.wrap_height(25), 60.);
+        assert_eq!(blocks.wrap_height(900), 20.);
+    }
+
+    #[test]
+    fn scroll_refinement_does_not_rebuild_an_eighty_thousand_row_layout() {
+        let source = (0..80_000)
+            .map(|index| format!("paragraph line {index} with several words"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (index, mut blocks) = estimated_layout_blocks(&source);
+        let font = gpui::font("Helvetica");
+        let ensure = |blocks: &mut NativeBlocks, window: std::ops::Range<usize>| {
+            blocks.ensure_layout_with_bounded_estimates(
+                &index,
+                index.line_count(),
+                index.line_count(),
+                folded_rows(index.line_count()),
+                |_| false,
+                20.,
+                15.,
+                300.,
+                [None, None],
+                0,
+                Some(&font),
+                window,
+                |_, precise| if precise { 4 } else { 2 },
+            )
+        };
+        assert!(ensure(&mut blocks, 0..20));
+        assert_eq!(blocks.full_layout_rebuilds(), 1);
+        let started = std::time::Instant::now();
+        assert!(ensure(&mut blocks, 40_000..40_020));
+        let elapsed = started.elapsed();
+        assert_eq!(
+            blocks.full_layout_rebuilds(),
+            1,
+            "a pure scroll must refine the window, not rebuild every row"
+        );
+        assert!(
+            elapsed < timing_budget(100),
+            "incremental scroll refinement took {elapsed:?}"
+        );
+        assert_eq!(blocks.wrap_height(20_000), 20.);
+        assert_eq!(blocks.wrap_height(40_010), 60.);
+    }
+
+    #[test]
+    fn display_math_and_blank_rows_drop_stale_prose_extra_before_cache() {
+        let source = "A paragraph line with enough words to wrap in a narrow column.";
+        let (index, mut blocks) = estimated_layout_blocks(source);
+        let key = blocks.layout.wrap_key();
+        blocks.set_estimated_wrap_height(0, 40.);
+        assert_eq!(blocks.wrap_height(0), 40.);
+        let extra = blocks.wrap_extra_for_line(
+            0,
+            0,
+            key,
+            20.,
+            false,
+            true, // display math
+            &PreciseRows::from(0..1),
+            &|_, _| 1,
+        );
+        assert_eq!(extra, 0.);
+        assert_eq!(blocks.wrap_height(0), 0.);
+
+        blocks.set_estimated_wrap_height(0, 40.);
+        let extra = blocks.wrap_extra_for_line(
+            0,
+            0,
+            key,
+            20.,
+            true, // blank
+            false,
+            &PreciseRows::from(0..1),
+            &|_, _| 1,
+        );
+        assert_eq!(extra, 0.);
+        assert_eq!(blocks.wrap_height(0), 0.);
+        let _ = index;
+    }
+
+    #[test]
+    fn newline_rebase_drops_only_the_edited_block_and_shifts_later_lines() {
+        let source = "first\n\nsecond\n\nthird\n\nfourth\n";
+        let (index, mut blocks) = estimated_layout_blocks(source);
+        let font = gpui::font("Helvetica");
+        blocks.ensure_layout_with_estimates(
+            &index,
+            index.line_count(),
+            index.line_count(),
+            folded_rows(index.line_count()),
+            |_| false,
+            20.,
+            15.,
+            300.,
+            [None, None],
+            0,
+            Some(&font),
+            |line| if line == 0 { 1 } else { 2 },
+        );
+        assert_eq!(blocks.wrap_height(0), 0.);
+        assert_eq!(blocks.wrap_height(2), 20.);
+        assert_eq!(blocks.wrap_height(4), 20.);
+
+        // Inserting a newline inside the block on line 2 drops that block's
+        // estimate and moves every later estimate down one line.
+        blocks.rebase_wrap_estimates_for_newline(2..3, 1);
+        assert_eq!(blocks.wrap_height(0), 0.);
+        assert_eq!(blocks.wrap_height(2), 0.);
+        assert_eq!(blocks.wrap_height(5), 20.);
+        assert_eq!(blocks.wrap_height(7), 20.);
+    }
+
+    #[test]
+    fn paint_confirming_an_estimate_does_not_invalidate_the_layout() {
+        let source = "A short paragraph that fits on one row.";
+        let (index, mut blocks) = estimated_layout_blocks(source);
+        let font = gpui::font("Helvetica");
+        blocks.ensure_layout_with_estimates(
+            &index,
+            index.line_count(),
+            index.line_count(),
+            folded_rows(index.line_count()),
+            |_| false,
+            20.,
+            15.,
+            300.,
+            [None, None],
+            0,
+            Some(&font),
+            |_| 1,
+        );
+        assert!(blocks.layout_is_current());
+        // The estimate already says one row; confirming it must not force the
+        // next frame to rebuild the whole row map.
+        assert!(!blocks.set_wrap_height(0, 0.));
+        assert!(blocks.layout_is_current());
+        assert_eq!(blocks.wrap_height(0), 0.);
+    }
+
+    #[test]
+    fn exact_wrap_measurement_overrides_the_estimate() {
+        let source = "A long enough paragraph that the estimator can wrap.";
+        let (index, mut blocks) = estimated_layout_blocks(source);
+        let font = gpui::font("Helvetica");
+        blocks.ensure_layout_with_estimates(
+            &index,
+            index.line_count(),
+            index.line_count(),
+            folded_rows(index.line_count()),
+            |_| false,
+            20.,
+            15.,
+            300.,
+            [None, None],
+            0,
+            Some(&font),
+            |_| 4,
+        );
+        assert_eq!(blocks.layout.height_of_line(0), Some(80.));
+
+        // The paint pass proves the line fits one row. The exact zero must win
+        // over the stale multi-row estimate.
+        assert!(blocks.set_wrap_height(0, 0.));
+        assert_eq!(blocks.wrap_height(0), 0.);
+        blocks.ensure_layout_with_estimates(
+            &index,
+            index.line_count(),
+            index.line_count(),
+            folded_rows(index.line_count()),
+            |_| false,
+            20.,
+            15.,
+            300.,
+            [None, None],
+            0,
+            Some(&font),
+            |_| 4,
+        );
+        assert_eq!(blocks.layout.height_of_line(0), Some(20.));
+        assert!(!blocks.has_variable_rows());
+
+        // A text edit clears that pin and lets the estimate apply again.
+        blocks.clear_line_wrap_height(0);
+        blocks.ensure_layout_with_estimates(
+            &index,
+            index.line_count(),
+            index.line_count(),
+            folded_rows(index.line_count()),
+            |_| false,
+            20.,
+            15.,
+            300.,
+            [None, None],
+            0,
+            Some(&font),
+            |_| 4,
+        );
+        assert_eq!(blocks.layout.height_of_line(0), Some(80.));
     }
 }

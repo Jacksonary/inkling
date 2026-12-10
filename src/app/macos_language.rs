@@ -154,7 +154,7 @@ impl AppleLanguagesDomain for SystemDefaults {
         let key = NSString::from_str(APPLE_LANGUAGES_KEY);
         match saved {
             Some(value) => {
-                let object: &AnyObject = &**value;
+                let object: &AnyObject = value;
                 // SAFETY: `value` came from this same persistent domain and is
                 // a property-list object, which is what this API accepts.
                 unsafe {

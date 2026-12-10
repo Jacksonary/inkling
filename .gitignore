@@ -2,4 +2,3 @@ target/
 __pycache__/
 *.pyc
 /.DS_Store
-/vendor/zorite-editor/Cargo.lock

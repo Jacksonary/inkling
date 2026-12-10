@@ -143,7 +143,7 @@ fn posix_ui_lang(read_locale: impl Fn(&str) -> Option<String>) -> Lang {
     // must not fall through to a lower-priority variable.
     let locale = ["LC_ALL", "LC_MESSAGES", "LANG"]
         .into_iter()
-        .filter_map(|name| read_locale(name))
+        .filter_map(&read_locale)
         .find(|value| !value.trim().is_empty());
     let base = locale.as_deref().map_or(Lang::En, locale_lang);
     // With none of LC_ALL, LC_MESSAGES, and LANG set, the process locale is

@@ -218,7 +218,7 @@ mod tests {
     #[test]
     fn long_linux_prompt_scrolls_without_moving_actions_and_stays_in_the_viewport() {
         let mut test_app = TestAppContext::single();
-        let (_, mut cx) = test_app.add_window_view(|_, _| Underlay);
+        let (_, cx) = test_app.add_window_view(|_, _| Underlay);
         cx.simulate_resize(size(px(440.), px(340.)));
         let detail = (1..=45)
             .map(|number| format!("• 有未保存更改的文档 {number}.md\n"))
@@ -240,11 +240,11 @@ mod tests {
                 cx,
             )
         });
-        draw(&mut cx);
+        draw(cx);
 
         for (width, height) in [(440., 340.), (300., 215.)] {
             cx.simulate_resize(size(px(width), px(height)));
-            draw(&mut cx);
+            draw(cx);
             let panel = cx.debug_bounds("linux-prompt-panel").unwrap();
             let body = cx.debug_bounds("linux-prompt-body").unwrap();
             let actions = cx.debug_bounds("linux-prompt-actions").unwrap();
@@ -270,7 +270,7 @@ mod tests {
                 touch_phase: TouchPhase::Moved,
                 source: ScrollSource::Pointer,
             });
-            draw(&mut cx);
+            draw(cx);
             let after_scroll = cx.debug_bounds("linux-prompt-detail").unwrap();
             if width == 440. {
                 assert!(after_scroll.top() < before_scroll.top());
@@ -280,7 +280,7 @@ mod tests {
 
         let last_action = cx.debug_bounds("linux-prompt-action-2").unwrap();
         cx.simulate_click(last_action.center(), Modifiers::default());
-        draw(&mut cx);
+        draw(cx);
         assert_eq!(response.try_recv().unwrap(), Some(2));
         assert!(cx.debug_bounds("linux-prompt-panel").is_none());
     }
@@ -288,7 +288,7 @@ mod tests {
     #[test]
     fn linux_prompt_keyboard_cycles_and_escape_uses_the_cancel_action() {
         let mut test_app = TestAppContext::single();
-        let (_, mut cx) = test_app.add_window_view(|_, _| Underlay);
+        let (_, cx) = test_app.add_window_view(|_, _| Underlay);
         let answers = [
             PromptButton::ok(tr!("保留当前编辑", "Keep Editing")),
             PromptButton::cancel(tr!("取消", "Cancel")),
@@ -304,9 +304,9 @@ mod tests {
                 cx,
             )
         });
-        draw(&mut cx);
+        draw(cx);
         cx.simulate_keystrokes("shift-tab enter");
-        draw(&mut cx);
+        draw(cx);
         assert_eq!(response.try_recv().unwrap(), Some(2));
 
         let mut response = cx.update(|window, cx| {
@@ -318,9 +318,9 @@ mod tests {
                 cx,
             )
         });
-        draw(&mut cx);
+        draw(cx);
         cx.simulate_keystrokes("escape");
-        draw(&mut cx);
+        draw(cx);
         assert_eq!(response.try_recv().unwrap(), Some(1));
     }
 }

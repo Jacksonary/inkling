@@ -32,16 +32,15 @@ target/tauri2/release/inkling-tauri-benchmark live examples/trial.md --keep-open
 
 ## 同功能长表格对照
 
-`grid` 对照在独立窗口加载第一张表，以固定行高限制可见范围。GPUI 用 `uniform_list`，Tauri 用 DOM 行窗口，切源码时分别接回原先的源码编辑器。两边支持点击单元格修改、提交、撤销、查看源码和另存。它不是完整的 Markdown 编辑器模式。
+`grid` 对照在独立窗口加载第一张表，以固定行高限制可见范围。Tauri 用 DOM 行窗口，切源码时接回原先的源码编辑器，支持点击单元格修改、提交、撤销、查看源码和另存。它不是完整的 Markdown 编辑器模式。产品内 Native 表格不再提供 `--table-bench` 命令行入口，因此这个基准只保留 Tauri 一侧，运行时必须显式指定 `--stack tauri`。
 
 ```sh
 python3 scripts/make-trial-notes.py target/trial-notes
-cargo build --locked --release
 (cd bench/tauri2 && npm run build -- --logLevel error)
 cargo build --locked --release --manifest-path bench/tauri2/src-tauri/Cargo.toml --target-dir target/tauri2
-python3 bench/tauri2/run.py --mode grid --exercise --runs 5 --timeout 15 \
+python3 bench/tauri2/run.py --stack tauri --mode grid --exercise --runs 5 --timeout 15 \
   --json target/tauri2/grid-results.json \
   target/trial-notes/table-200KiB.md target/trial-notes/table-1MiB.md target/trial-notes/table-5MiB.md
 ```
 
-`--exercise` 在临时目录生成副本，独立比较脚本确认只改了目标单元格。人工试用原生网格可用 `target/release/inkling --table-bench target/trial-notes/table-1MiB.md --keep-open`；Tauri 改用 `target/tauri2/release/inkling-tauri-benchmark grid ... --keep-open`。手动另存时加 `--output` 指定一个还不存在的新路径。详见[长表格复测与选型结论](../../docs/virtual-table-comparison.md)。
+`--exercise` 在临时目录生成副本，独立比较脚本确认只改了目标单元格。人工试用 Tauri 网格可用 `target/tauri2/release/inkling-tauri-benchmark grid target/trial-notes/table-1MiB.md --keep-open`。手动另存时加 `--output` 指定一个还不存在的新路径。详见[长表格复测与选型结论](../../docs/virtual-table-comparison.md)。

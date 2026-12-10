@@ -1,5 +1,7 @@
 # 轻墨：桌面编辑方案系统评估
 
+> **现状（2026-12）**：Zorite 富编辑后端与 vendored crate 已移除；当前仅保留 zorite-markdown 语法依赖，Rich 由 Native 实现。以下内容为当时的评估记录。
+
 2026-11-25 · macOS 实测，Windows/Linux 尚未实测
 
 > 后续：[同功能长表格复测与选型结论](virtual-table-comparison.md)已补上可逐格编辑的 GPUI / Tauri 两版。两边网格都达到了毫秒级，GPUI 小占用与源码切换较慢是当前的主要取舍。

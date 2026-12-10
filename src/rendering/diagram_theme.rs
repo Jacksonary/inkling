@@ -82,8 +82,7 @@ pub(super) fn escape_xml(text: &str) -> String {
 
 pub(super) fn push_text(
     out: &mut String,
-    x: f32,
-    y: f32,
+    (x, y): (f32, f32),
     size: f32,
     fill: &str,
     weight: Option<&str>,

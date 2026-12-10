@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import io
-import importlib.util
+import os
 import subprocess
 import sys
 import tempfile
@@ -10,17 +10,17 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from lib.checker import load_module
+from lib.fixtures import compiled_profile_marker
+
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "check-full-integration.py"
 
 
 def load_qa_module():
-    spec = importlib.util.spec_from_file_location("inkling_qa_integration_modes", SCRIPT)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
+    return load_module("inkling_qa_integration_modes", SCRIPT)
 
 
 PERF_PROBES = (
@@ -218,11 +218,11 @@ class OffscreenEvidenceTests(unittest.TestCase):
         )
         self.assertEqual(len(gap), 1)
 
-    def test_source_10_mib_accepts_legacy_budgetless_evidence(self) -> None:
+    def test_source_10_mib_rejects_legacy_budgetless_evidence(self) -> None:
         metrics = all_perf_lines()
         metrics[-1] = perf_line("source_10MiB", budget_ms=None)
         problem = self.qa.perf_problem(self.qa.parse_perf_metrics(metrics))
-        self.assertEqual(problem, "")
+        self.assertIn("source_10MiB has incomplete p95 or budget metrics", problem)
         gap = self.qa.performance_gaps(
             [perf_line("source_10MiB", edit_p95_ms="81", budget_ms=None)]
         )
@@ -331,6 +331,52 @@ class OffscreenEvidenceTests(unittest.TestCase):
         self.assertNotIn("structural p95 must differ from max", text)
         self.assertIn("rss_fields()", text)
         self.assertIn("rss_source={source} platform={}", text)
+
+    def test_five_mib_has_a_hard_regression_ceiling_not_only_a_gap(self) -> None:
+        # The product target is 50 ms and normally becomes a GAP. A gross
+        # regression must fail, so the ceiling must be enforced in both the
+        # Python runner and the Rust harness.
+        steady = self.qa.perf_problem(
+            self.qa.parse_perf_metrics(
+                all_perf_lines(edit_p50_ms="2", edit_p95_ms="301", edit_max_ms="302")
+            )
+        )
+        self.assertIn("300 ms regression ceiling", steady)
+
+        first = self.qa.perf_problem(
+            self.qa.parse_perf_metrics(
+                all_perf_lines(
+                    first_key_ms="501",
+                    first_heading_demotion_ms="501",
+                )
+            )
+        )
+        self.assertIn("500 ms regression ceiling", first)
+
+        at_ceiling = self.qa.perf_problem(
+            self.qa.parse_perf_metrics(
+                all_perf_lines(
+                    edit_p50_ms="2",
+                    edit_p95_ms="300",
+                    edit_max_ms="301",
+                    first_key_ms="500",
+                    first_heading_demotion_ms="500",
+                )
+            )
+        )
+        self.assertEqual(at_ceiling, "")
+
+        source = (
+            ROOT / "tests" / "qa" / "editor-harness" / "tests" / "rich_perf.rs"
+        ).read_text(encoding="utf-8")
+        self.assertIn("RICH_5M_FIRST_KEY_CEILING_MS: f64 = 500.0", source)
+        self.assertIn("RICH_5M_EDIT_P95_CEILING_MS: f64 = 300.0", source)
+        # The Python runner accepts a value exactly at the ceiling; the Rust
+        # harness must use an inclusive comparison for the same boundary.
+        self.assertIn("first_demotion <= Duration::from_millis", source)
+        self.assertIn("edit.p95 <= Duration::from_millis", source)
+        self.assertIn("first key exceeded", source)
+        self.assertIn("steady-state edit p95 exceeded", source)
 
     def test_accepts_real_show_output_and_interleaved_nocapture_status(self) -> None:
         first = self.qa.OFFSCREEN_REQUIRED_TESTS[0]
@@ -496,6 +542,88 @@ class PerformanceMarkerSchemaTests(unittest.TestCase):
             self.problem(structural_semantic_parser_runs="0"),
         )
 
+    def test_structural_boundaries_are_inclusive_in_both_layers(self) -> None:
+        # Exact-ceiling values must pass; one tenth over must fail. These are
+        # the values the Rust harness asserts with `<=` in rich_perf.rs, so a
+        # `<` regression there would make Rust fail where Python passes.
+        self.assertEqual(
+            self.problem(
+                structural_edit_p50_ms="30.0",
+                structural_edit_p95_ms="30.0",
+                structural_edit_max_ms="30.0",
+            ),
+            "",
+            "structural p50 at 30 ms must be accepted",
+        )
+        self.assertEqual(
+            self.problem(
+                structural_edit_p50_ms="2.0",
+                structural_edit_p95_ms="75.0",
+                structural_edit_max_ms="75.0",
+            ),
+            "",
+            "structural p95 at 75 ms must be accepted",
+        )
+        self.assertEqual(
+            self.problem(
+                structural_edit_p50_ms="2.0",
+                structural_edit_p95_ms="3.0",
+                structural_edit_max_ms="120.0",
+            ),
+            "",
+            "structural max at 120 ms must be accepted",
+        )
+        for overrides, expected in (
+            (
+                {"structural_edit_p50_ms": "30.1", "structural_edit_p95_ms": "30.1",
+                 "structural_edit_max_ms": "30.1"},
+                "structural edit+draw p50=30.1 ms exceeds 30 ms",
+            ),
+            (
+                {"structural_edit_p50_ms": "2.0", "structural_edit_p95_ms": "75.1",
+                 "structural_edit_max_ms": "75.1"},
+                "structural edit+draw p95=75.1 ms exceeds 75 ms",
+            ),
+            (
+                {"structural_edit_p50_ms": "2.0", "structural_edit_p95_ms": "3.0",
+                 "structural_edit_max_ms": "120.1"},
+                "structural edit+draw max=120.1 ms exceeds 120 ms",
+            ),
+        ):
+            with self.subTest(overrides=overrides):
+                self.assertIn(expected, self.problem(**overrides))
+        # Cold and warm groups share the same boundary contract.
+        self.assertEqual(
+            self.problem(
+                structural_cold_p50_ms="30.0",
+                structural_cold_p95_ms="75.0",
+                structural_cold_max_ms="120.0",
+                structural_warm_p50_ms="30.0",
+                structural_warm_p95_ms="75.0",
+                structural_warm_max_ms="120.0",
+            ),
+            "",
+        )
+        self.assertIn(
+            "structural_warm edit+draw max=120.1 ms exceeds 120 ms",
+            self.problem(structural_warm_max_ms="120.1"),
+        )
+
+        # The Rust harness must keep inclusive comparisons next to the same
+        # 30/75/120 ms ceilings.
+        source = (
+            ROOT / "tests" / "qa" / "editor-harness" / "tests" / "rich_perf.rs"
+        ).read_text(encoding="utf-8")
+        self.assertIn(
+            "summary.max <= Duration::from_millis(120)", source
+        )
+        self.assertIn(
+            "summary.p50 <= Duration::from_millis(30)", source
+        )
+        self.assertIn(
+            "summary.p95 <= Duration::from_millis(75)", source
+        )
+
     def test_rss_is_positive_when_available_and_honest_when_unavailable(self) -> None:
         self.assertEqual(self.problem(), "")
         self.assertIn(
@@ -589,10 +717,7 @@ class CompiledProfileAndExportsOnlyTests(unittest.TestCase):
 
     @staticmethod
     def marker(profile: str = "release", opt_level: str = "3", debug: str = "false") -> bytes:
-        return (
-            f"INKLING_COMPILED_PROFILE_V1;profile={profile};"
-            f"opt_level={opt_level};debug={debug}"
-        ).encode("ascii")
+        return compiled_profile_marker(profile, opt_level, debug)
 
     def test_compiled_profile_check_accepts_release_and_rejects_debug_or_missing(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -685,6 +810,363 @@ class CompiledProfileAndExportsOnlyTests(unittest.TestCase):
                     self.assertRaises(SystemExit),
                 ):
                     self.qa.main()
+
+    def test_record_build_identity_rejects_every_other_mode(self) -> None:
+        # `--all` expands to --perf/--smoke, but the record mode returns before
+        # that expansion. It must still be rejected instead of silently
+        # ignoring --all and exiting 0.
+        for extra in (
+            "--all",
+            "--exports-only",
+            "--quick",
+            "--perf",
+            "--smoke",
+            "--no-build",
+        ):
+            with self.subTest(extra=extra):
+                with (
+                    contextlib.redirect_stderr(io.StringIO()),
+                    mock.patch.object(
+                        sys,
+                        "argv",
+                        [str(SCRIPT), "--record-build-identity", extra],
+                    ),
+                    self.assertRaises(SystemExit),
+                ):
+                    self.qa.main()
+
+
+class BinaryFreshnessTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.qa = load_qa_module()
+
+    def test_cargo_target_dir_falls_back_to_cargo_target_dir_with_explicit_priority(self) -> None:
+        root = Path("/repo")
+        self.assertEqual(
+            self.qa.resolve_cargo_target({}, root),
+            root / "target",
+        )
+        self.assertEqual(
+            self.qa.resolve_cargo_target({"CARGO_TARGET_DIR": "/tmp/shared-target"}, root),
+            Path("/tmp/shared-target"),
+        )
+        self.assertEqual(
+            self.qa.resolve_cargo_target({"CARGO_TARGET_DIR": "build/target"}, root),
+            root / "build" / "target",
+        )
+        self.assertEqual(
+            self.qa.resolve_cargo_target(
+                {
+                    "CARGO_TARGET_DIR": "/tmp/shared-target",
+                    "INKLING_QA_CARGO_TARGET": "/tmp/qa-target",
+                },
+                root,
+            ),
+            Path("/tmp/qa-target"),
+        )
+
+    @staticmethod
+    def binary_name() -> str:
+        return "inkling.exe" if os.name == "nt" else "inkling"
+
+    def test_cargo_build_target_appends_the_cross_target_directory(self) -> None:
+        root = Path("/repo")
+        triple = "aarch64-apple-darwin"
+        self.assertEqual(
+            self.qa.resolve_cargo_binary({}, root),
+            root / "target" / "release" / self.binary_name(),
+        )
+        self.assertEqual(
+            self.qa.resolve_cargo_binary(
+                {
+                    "CARGO_TARGET_DIR": "/tmp/shared-target",
+                    "CARGO_BUILD_TARGET": triple,
+                },
+                root,
+            ),
+            Path("/tmp/shared-target") / triple / "release" / self.binary_name(),
+        )
+        self.assertEqual(
+            self.qa.resolve_cargo_binary(
+                {
+                    "CARGO_TARGET_DIR": "build/target",
+                    "CARGO_BUILD_TARGET": triple,
+                },
+                root,
+            ),
+            root / "build" / "target" / triple / "release" / self.binary_name(),
+        )
+        # The QA override still wins over CARGO_TARGET_DIR, and the build
+        # target applies on top of whichever directory won.
+        self.assertEqual(
+            self.qa.resolve_cargo_binary(
+                {
+                    "INKLING_QA_CARGO_TARGET": "/tmp/qa-target",
+                    "CARGO_TARGET_DIR": "/tmp/shared-target",
+                    "CARGO_BUILD_TARGET": triple,
+                },
+                root,
+            ),
+            Path("/tmp/qa-target") / triple / "release" / self.binary_name(),
+        )
+        # An empty or whitespace-only target is not a directory component.
+        self.assertEqual(
+            self.qa.resolve_cargo_binary(
+                {"CARGO_TARGET_DIR": "/tmp/shared-target", "CARGO_BUILD_TARGET": "  "},
+                root,
+            ),
+            Path("/tmp/shared-target") / "release" / self.binary_name(),
+        )
+
+    def test_examples_digest_hashes_only_build_inputs(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            examples = root / "examples"
+            examples.mkdir()
+            (examples / "trial.md").write_text("# tracked\n", encoding="utf-8")
+            try:
+                subprocess.run(
+                    ["git", "-C", str(root), "init", "-q"],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                subprocess.run(
+                    ["git", "-C", str(root), "add", "examples/trial.md"],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            except (OSError, subprocess.CalledProcessError):
+                self.skipTest("git is not available for the tracked-file fixture")
+
+            tracked_digest = self.qa.examples_sha256(root)
+            # A stray local file must not change the identity digest, or a
+            # correct release binary would look stale.
+            (examples / "scratch.md").write_text("# untracked\n", encoding="utf-8")
+            self.assertEqual(self.qa.examples_sha256(root), tracked_digest)
+            # A real tracked change must still invalidate the identity.
+            (examples / "trial.md").write_text("# changed\n", encoding="utf-8")
+            self.assertNotEqual(self.qa.examples_sha256(root), tracked_digest)
+
+    def test_examples_digest_uses_the_explicit_include_str_allowlist(self) -> None:
+        # Only `examples/trial.md` is compiled into the release binary. The
+        # full-demo tree is a test fixture; hashing it made the build identity
+        # depend on files the binary never contains, and a real but untracked
+        # trial.md used to be skipped whenever another example was tracked.
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            examples = root / "examples"
+            fixture = examples / "full-demo"
+            fixture.mkdir(parents=True)
+            trial = examples / "trial.md"
+            trial.write_text("# trial\n", encoding="utf-8")
+            demo = fixture / "home.zh-en.md"
+            demo.write_text("# fixture\n", encoding="utf-8")
+            (fixture / "README.md").write_text("fixture docs\n", encoding="utf-8")
+
+            paths = self.qa.examples_build_paths(root)
+            self.assertEqual(
+                [path.relative_to(root).as_posix() for path in paths],
+                ["examples/trial.md"],
+            )
+            digest = self.qa.examples_sha256(root)
+            # Test-only fixtures are not build inputs.
+            demo.write_text("# changed fixture\n", encoding="utf-8")
+            (fixture / "README.md").write_text("changed docs\n", encoding="utf-8")
+            self.assertEqual(self.qa.examples_sha256(root), digest)
+            # The real include_str! input still invalidates the identity even
+            # though the fixture tree is present and tracked.
+            trial.write_text("# changed trial\n", encoding="utf-8")
+            self.assertNotEqual(self.qa.examples_sha256(root), digest)
+
+    def test_untracked_examples_do_not_mark_a_fresh_binary_stale(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root, binary = self.make_tree(temporary, stale=False)
+            examples = root / "examples"
+            examples.mkdir()
+            trial = examples / "trial.md"
+            trial.write_text("# tracked\n", encoding="utf-8")
+            os.utime(trial, (1_000_000.0, 1_000_000.0))
+            try:
+                subprocess.run(
+                    ["git", "-C", str(root), "init", "-q"],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                subprocess.run(
+                    ["git", "-C", str(root), "add", "examples/trial.md"],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            except (OSError, subprocess.CalledProcessError):
+                self.skipTest("git is not available for the tracked-file fixture")
+            with (
+                mock.patch.object(self.qa, "ROOT", root),
+                mock.patch.object(self.qa, "BINARY", binary),
+            ):
+                self.qa.write_build_identity()
+                stray = examples / "scratch.md"
+                stray.write_text("# untracked\n", encoding="utf-8")
+                os.utime(stray, (3_000_000.0, 3_000_000.0))
+                strict = self.qa.binary_freshness(strict=True)
+            self.assertEqual(strict.status, "PASS", strict.detail)
+
+    @staticmethod
+    def make_tree(temporary: str, *, stale: bool) -> tuple[Path, Path]:
+        root = Path(temporary) / "repo"
+        (root / "src").mkdir(parents=True)
+        for name in ("Cargo.toml", "Cargo.lock"):
+            (root / name).write_text("", encoding="utf-8")
+        (root / "src" / "main.rs").write_text("", encoding="utf-8")
+        binary = root / "target" / "release" / "inkling"
+        binary.parent.mkdir(parents=True)
+        binary.write_bytes(b"binary")
+        old = 1_000_000.0
+        new = 2_000_000.0
+        if stale:
+            os.utime(binary, (old, old))
+            for path in (root / "Cargo.toml", root / "Cargo.lock", root / "src" / "main.rs"):
+                os.utime(path, (new, new))
+        else:
+            os.utime(binary, (new, new))
+            for path in (root / "Cargo.toml", root / "Cargo.lock", root / "src" / "main.rs"):
+                os.utime(path, (old, old))
+        return root, binary
+
+    def test_stale_binary_is_a_skip_for_no_build_but_a_failure_for_exports(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root, binary = self.make_tree(temporary, stale=True)
+            with (
+                mock.patch.object(self.qa, "ROOT", root),
+                mock.patch.object(self.qa, "BINARY", binary),
+            ):
+                relaxed = self.qa.binary_freshness(strict=False)
+                strict = self.qa.binary_freshness(strict=True)
+            self.assertEqual(relaxed.status, "SKIP")
+            self.assertEqual(strict.status, "FAIL")
+            self.assertIn("exports-only", strict.detail)
+
+    def test_fresh_binary_passes_in_both_modes(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root, binary = self.make_tree(temporary, stale=False)
+            with (
+                mock.patch.object(self.qa, "ROOT", root),
+                mock.patch.object(self.qa, "BINARY", binary),
+            ):
+                self.qa.write_build_identity()
+                self.assertEqual(self.qa.binary_freshness(strict=False).status, "PASS")
+                self.assertEqual(self.qa.binary_freshness(strict=True).status, "PASS")
+
+    def test_missing_build_identity_fails_exports_only(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root, binary = self.make_tree(temporary, stale=False)
+            with (
+                mock.patch.object(self.qa, "ROOT", root),
+                mock.patch.object(self.qa, "BINARY", binary),
+            ):
+                self.assertEqual(self.qa.binary_freshness(strict=False).status, "SKIP")
+                strict = self.qa.binary_freshness(strict=True)
+            self.assertEqual(strict.status, "FAIL")
+            self.assertIn("build identity is missing", strict.detail)
+
+    def test_source_change_with_unchanged_mtime_fails_the_identity_gate(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root, binary = self.make_tree(temporary, stale=False)
+            with (
+                mock.patch.object(self.qa, "ROOT", root),
+                mock.patch.object(self.qa, "BINARY", binary),
+            ):
+                self.qa.write_build_identity()
+                source = root / "src" / "main.rs"
+                old_mtime = source.stat().st_mtime
+                source.write_text("fn changed() {}\n", encoding="utf-8")
+                os.utime(source, (old_mtime, old_mtime))
+                # The timestamp check still passes, so only the recorded
+                # source-manifest digest can catch this change.
+                strict = self.qa.binary_freshness(strict=True)
+            self.assertEqual(strict.status, "FAIL")
+            self.assertIn("build identity does not match", strict.detail)
+
+    def test_examples_change_with_unchanged_mtime_fails_the_identity_gate(self) -> None:
+        # examples/trial.md is embedded in the release binary via include_str!,
+        # so it belongs to the identity digest, not only the timestamp scan.
+        with tempfile.TemporaryDirectory() as temporary:
+            root, binary = self.make_tree(temporary, stale=False)
+            sample = root / "examples" / "trial.md"
+            sample.parent.mkdir(parents=True, exist_ok=True)
+            old = 1_000_000.0
+            sample.write_text("# first\n", encoding="utf-8")
+            os.utime(sample, (old, old))
+            with (
+                mock.patch.object(self.qa, "ROOT", root),
+                mock.patch.object(self.qa, "BINARY", binary),
+            ):
+                self.qa.write_build_identity()
+                sample.write_text("# second\n", encoding="utf-8")
+                os.utime(sample, (old, old))
+                strict = self.qa.binary_freshness(strict=True)
+            self.assertEqual(strict.status, "FAIL")
+            self.assertIn("build identity does not match", strict.detail)
+
+    def test_build_script_and_embedded_assets_are_freshness_inputs(self) -> None:
+        for relative in (
+            Path("build.rs"),
+            Path("assets") / "update-public-key.txt",
+            Path("src") / "rendering" / "html.css",
+            Path("examples") / "trial.md",
+        ):
+            with self.subTest(relative=relative), tempfile.TemporaryDirectory() as temporary:
+                root, binary = self.make_tree(temporary, stale=False)
+                extra = root / relative
+                extra.parent.mkdir(parents=True, exist_ok=True)
+                extra.write_text("changed", encoding="utf-8")
+                os.utime(extra, (3_000_000.0, 3_000_000.0))
+                with (
+                    mock.patch.object(self.qa, "ROOT", root),
+                    mock.patch.object(self.qa, "BINARY", binary),
+                ):
+                    self.qa.write_build_identity()
+                    self.assertEqual(self.qa.binary_freshness(strict=False).status, "SKIP")
+                    strict = self.qa.binary_freshness(strict=True)
+                self.assertEqual(strict.status, "FAIL")
+                self.assertIn("older than product sources", strict.detail)
+
+    def test_missing_binary_is_a_skip_for_no_build_and_a_failure_for_exports(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            missing = Path(temporary) / "target" / "release" / "inkling"
+            with mock.patch.object(self.qa, "BINARY", missing):
+                self.assertEqual(self.qa.binary_freshness(strict=False).status, "SKIP")
+                self.assertEqual(self.qa.binary_freshness(strict=True).status, "FAIL")
+
+    def test_exports_only_refuses_to_run_with_a_stale_binary(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            work = Path(temporary) / "qa-work"
+            work.mkdir()
+            build_result = self.qa.Result("PASS", "P0", "release binary")
+            profile_result = self.qa.Result("PASS", "P0", "compiled release profile")
+            stale = self.qa.Result(
+                "FAIL", "P1", "release binary freshness", "binary is older"
+            )
+            with (
+                contextlib.redirect_stdout(io.StringIO()),
+                mock.patch.object(self.qa.tempfile, "mkdtemp", return_value=str(work)),
+                mock.patch.object(self.qa, "build_release", return_value=(build_result, True)),
+                mock.patch.object(self.qa, "compiled_profile_check", return_value=profile_result),
+                mock.patch.object(self.qa, "binary_freshness", return_value=stale) as freshness,
+                mock.patch.object(self.qa, "static_checks", return_value=[]),
+                mock.patch.object(self.qa, "cli_export_checks") as exports,
+                mock.patch.object(self.qa, "mermaid_cli_checks") as mermaid,
+                mock.patch.object(sys, "argv", [str(SCRIPT), "--exports-only"]),
+            ):
+                self.assertEqual(self.qa.main(), 1)
+
+            freshness.assert_called_once_with(strict=True)
+            exports.assert_not_called()
+            mermaid.assert_not_called()
 
 
 class QuickPerfModeTests(unittest.TestCase):
@@ -1160,6 +1642,102 @@ class RootPinnedFixtureLockTests(unittest.TestCase):
             self.assertEqual(workspace[0].status, "PASS")
             self.assertIn(lock_note, workspace[0].detail)
             self.assertEqual(prepare.call_args.args[0].name, "workspace-harness")
+
+
+class TableLockRetryTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.qa = load_qa_module()
+
+    @staticmethod
+    def lock_timeout() -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            ["cargo", "test"],
+            124,
+            stdout="Blocking waiting for file lock on build directory\nTIMEOUT after 7s\n",
+        )
+
+    def run_table(
+        self, cargo_results: list[tuple[subprocess.CompletedProcess[str], str]]
+    ) -> tuple[list[object], mock.Mock, mock.Mock]:
+        with tempfile.TemporaryDirectory() as temporary:
+            work = Path(temporary)
+            lock_done = subprocess.CompletedProcess(["cargo"], 0, stdout="")
+            with (
+                mock.patch.object(
+                    self.qa,
+                    "prepare_root_pinned_harness_lock",
+                    return_value=(lock_done, "harness lock state=root-pinned"),
+                ),
+                mock.patch.object(self.qa, "cargo_run", side_effect=cargo_results) as cargo,
+                mock.patch.object(self.qa.time, "sleep") as sleep,
+            ):
+                results = self.qa.table_checks(work / "tables", timeout=7)
+        return results, cargo, sleep
+
+    def test_lock_wait_retries_until_acceptance_runs(self) -> None:
+        success = subprocess.CompletedProcess(["cargo", "test"], 0, stdout="test result: ok\n")
+        results, cargo, sleep = self.run_table([(self.lock_timeout(), ""), (success, "")])
+
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0].status, "PASS")
+        self.assertEqual(results[0].priority, "P0")
+        self.assertIn("cargo target lock released after 2 attempts", results[0].detail)
+        self.assertEqual(cargo.call_count, 2)
+        sleep.assert_called_once_with(self.qa.TABLE_LOCK_RETRY_DELAY_SECONDS)
+
+    def test_exhausted_lock_retries_fail_instead_of_skipping(self) -> None:
+        results, cargo, sleep = self.run_table(
+            [(self.lock_timeout(), "")] * self.qa.TABLE_LOCK_ATTEMPTS
+        )
+
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0].status, "FAIL")
+        self.assertEqual(results[0].priority, "P0")
+        self.assertIn(
+            f"stayed busy after {self.qa.TABLE_LOCK_ATTEMPTS} attempts",
+            results[0].detail,
+        )
+        self.assertIn("cannot be treated as a pass", results[0].detail)
+        self.assertEqual(cargo.call_count, self.qa.TABLE_LOCK_ATTEMPTS)
+        self.assertEqual(sleep.call_count, self.qa.TABLE_LOCK_ATTEMPTS - 1)
+
+    def test_exhausted_table_lock_makes_main_exit_nonzero(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            work = Path(temporary) / "qa-work"
+            work.mkdir()
+            lock_done = subprocess.CompletedProcess(["cargo"], 0, stdout="")
+            timeout = self.lock_timeout()
+            with (
+                contextlib.redirect_stdout(io.StringIO()),
+                mock.patch.object(self.qa.tempfile, "mkdtemp", return_value=str(work)),
+                mock.patch.object(self.qa, "static_checks", return_value=[]),
+                mock.patch.object(self.qa, "fixture_checks", return_value=[]),
+                mock.patch.object(
+                    self.qa, "pure_table_source", return_value=("// table source\n", "")
+                ),
+                mock.patch.object(
+                    self.qa,
+                    "prepare_root_pinned_harness_lock",
+                    return_value=(lock_done, ""),
+                ),
+                mock.patch.object(self.qa, "cargo_run", return_value=(timeout, "")),
+                mock.patch.object(self.qa.time, "sleep"),
+                mock.patch.object(self.qa, "syntax_checks", return_value=[]),
+                mock.patch.object(self.qa, "workspace_checks", return_value=[]),
+                mock.patch.object(self.qa, "parity_audit", return_value=[]),
+                mock.patch.object(self.qa, "write_findings"),
+                mock.patch.object(sys, "argv", [str(SCRIPT), "--quick"]),
+            ):
+                self.assertEqual(self.qa.main(), 1)
+
+    def test_table_skip_is_converted_to_a_hard_fail(self) -> None:
+        results = self.qa.enforce_table_acceptance(
+            [self.qa.Result("SKIP", "P1", self.qa.TABLE_ACCEPTANCE, "lock busy")]
+        )
+        self.assertEqual(results[0].status, "FAIL")
+        self.assertEqual(results[0].priority, "P0")
+        self.assertIn("table acceptance was skipped: lock busy", results[0].detail)
 
 
 class PerfLockTimeoutTests(unittest.TestCase):

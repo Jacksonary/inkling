@@ -1719,13 +1719,13 @@ fn scan_number(source: &str, start: usize) -> usize {
     let mut at = start;
     while at < bytes.len() {
         let b = bytes[at];
-        if b.is_ascii_alphanumeric() || b == b'_' {
-            at += 1;
-        } else if b == b'.' && bytes.get(at + 1) != Some(&b'.') {
-            at += 1;
-        } else if matches!(b, b'+' | b'-')
+        let exponent_sign = matches!(b, b'+' | b'-')
             && at > start
-            && matches!(bytes[at - 1], b'e' | b'E' | b'p' | b'P')
+            && matches!(bytes[at - 1], b'e' | b'E' | b'p' | b'P');
+        if b.is_ascii_alphanumeric()
+            || b == b'_'
+            || (b == b'.' && bytes.get(at + 1) != Some(&b'.'))
+            || exponent_sign
         {
             at += 1;
         } else {
@@ -2311,15 +2311,14 @@ fn highlight_markdown(source: &str) -> Vec<CodeSpan> {
                     cursor = close;
                     continue;
                 }
-                if bytes[cursor] == b'[' {
-                    if let Some(close) =
+                if bytes[cursor] == b'['
+                    && let Some(close) =
                         bytes[cursor + 1..end].iter().position(|byte| *byte == b']')
-                    {
-                        let label_end = cursor + 1 + close;
-                        push_span(&mut spans, cursor, label_end + 1, TokenKind::Function);
-                        cursor = label_end + 1;
-                        continue;
-                    }
+                {
+                    let label_end = cursor + 1 + close;
+                    push_span(&mut spans, cursor, label_end + 1, TokenKind::Function);
+                    cursor = label_end + 1;
+                    continue;
                 }
                 cursor += 1;
             }

@@ -134,8 +134,9 @@ impl MarkdownImageWidth {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Default)]
 pub(crate) enum BlockPayload {
+    #[default]
     None,
     Alert(BlockQuoteKind),
     ListItem {
@@ -180,12 +181,6 @@ pub(crate) enum DocumentMarkup {
     FootnoteDefinition(String),
     ReferenceLink(String),
     ReferenceDefinition,
-}
-
-impl Default for BlockPayload {
-    fn default() -> Self {
-        Self::None
-    }
 }
 
 /// One formula span embedded in a text block. `source_range` is the exact absolute
@@ -272,13 +267,6 @@ impl Default for BlockIndex {
 }
 
 impl BlockIndex {
-    pub(crate) fn requires_native_metadata(&self) -> bool {
-        self.blocks
-            .first()
-            .is_some_and(|block| block.kind == BlockKind::Metadata)
-            || !self.document_markup.is_empty()
-    }
-
     pub(crate) fn document_markup(
         &self,
         start: usize,
@@ -337,10 +325,6 @@ impl BlockIndex {
             .filter(move |range| range.end > start)
     }
 
-    pub(crate) fn requires_native_inline_markup(&self) -> bool {
-        !self.inline_markup.is_empty()
-    }
-
     pub(crate) fn has_inline_markup_after(&self, offset: usize) -> bool {
         self.inline_markup
             .last()
@@ -371,24 +355,6 @@ impl BlockIndex {
         self.document_markup
             .last()
             .is_some_and(|(range, _)| range.end >= offset)
-    }
-
-    pub(crate) fn requires_native_inline_images(&self) -> bool {
-        self.blocks.iter().any(|block| {
-            block.inline_images.iter().any(|span| span.html)
-                || (block.kind == BlockKind::Table && !block.inline_images.is_empty())
-        })
-    }
-
-    pub(crate) fn requires_native_math(&self) -> bool {
-        self.blocks.iter().any(|block| {
-            (block.kind == BlockKind::Table && !block.inline_maths.is_empty())
-                || (block.kind == BlockKind::DisplayMath && block.parent.is_some())
-                || block.inline_maths.iter().any(|span| {
-                    self.line_of_byte(span.source_range.start)
-                        != self.line_of_byte(span.source_range.end.saturating_sub(1))
-                })
-        })
     }
 
     pub(crate) fn new(source: &str) -> Self {
@@ -1724,34 +1690,34 @@ impl<'a> Builder<'a> {
 
     fn classify_paragraph(&mut self, id: BlockId) {
         let raw = self.blocks[id].source_range.clone();
-        if let Some(math) = self.math.remove(&id) {
-            if math.count == 1 && only_markup(self.source, &raw, &math.range) {
-                self.blocks[id].kind = BlockKind::DisplayMath;
-                self.blocks[id].payload = BlockPayload::DisplayMath { latex: math.latex };
-                return;
-            }
+        if let Some(math) = self.math.remove(&id)
+            && math.count == 1
+            && only_markup(self.source, &raw, &math.range)
+        {
+            self.blocks[id].kind = BlockKind::DisplayMath;
+            self.blocks[id].payload = BlockPayload::DisplayMath { latex: math.latex };
+            return;
         }
 
-        if let Some(mut images) = self.images.remove(&id) {
-            if images.len() == 1 {
-                let image = images.pop().expect("one image");
-                if let Some((width, width_source)) =
-                    image_block_width(self.source, &raw, &image.range)
-                    && crate::rendering::safe_image_source(&image.destination)
-                {
-                    self.blocks[id].kind = BlockKind::Image;
-                    self.blocks[id].inline_images.clear();
-                    self.blocks[id].payload = BlockPayload::Image {
-                        image: ImageRef {
-                            destination: image.destination,
-                            title: image.title,
-                            alt: image.alt,
-                            width,
-                            width_source: Some(width_source),
-                        },
-                    };
-                    return;
-                }
+        if let Some(mut images) = self.images.remove(&id)
+            && images.len() == 1
+        {
+            let image = images.pop().expect("one image");
+            if let Some((width, width_source)) = image_block_width(self.source, &raw, &image.range)
+                && crate::rendering::safe_image_source(&image.destination)
+            {
+                self.blocks[id].kind = BlockKind::Image;
+                self.blocks[id].inline_images.clear();
+                self.blocks[id].payload = BlockPayload::Image {
+                    image: ImageRef {
+                        destination: image.destination,
+                        title: image.title,
+                        alt: image.alt,
+                        width,
+                        width_source: Some(width_source),
+                    },
+                };
+                return;
             }
         }
 
@@ -2719,9 +2685,15 @@ mod tests {
                 index.len(),
                 elapsed
             );
+            // CI runs this ignored smoke with the release optimizer (and via
+            // the tag safety-gates). The local release baseline is about
+            // 20 ms for 1 MiB and 100 ms for 5 MiB; these ceilings keep an
+            // order of magnitude of shared-runner headroom while still
+            // failing a complexity or allocation regression.
+            let ceiling = Duration::from_secs(if mebibyte == 1 { 2 } else { 4 });
             assert!(
-                elapsed < Duration::from_secs(15),
-                "indexing {mebibyte} MiB took {elapsed:?}"
+                elapsed < ceiling,
+                "indexing {mebibyte} MiB took {elapsed:?}, ceiling {ceiling:?}"
             );
             let probe = (0..index.line_count())
                 .step_by(index.line_count().max(1) / 64)

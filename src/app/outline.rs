@@ -545,7 +545,7 @@ mod tests {
             outline.pointer_transition(false),
             PointerTransition::Unchanged
         );
-        assert_eq!(outline.finish_pointer_leave(generation), true);
+        assert!(outline.finish_pointer_leave(generation));
         assert!(!outline.is_open());
     }
 

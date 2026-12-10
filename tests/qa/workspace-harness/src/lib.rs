@@ -10,4 +10,5 @@ pub mod assets;
 pub mod crash_fixture;
 pub mod document;
 pub mod durability;
+pub mod platform;
 pub mod workspace;

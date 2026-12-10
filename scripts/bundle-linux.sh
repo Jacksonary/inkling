@@ -169,17 +169,21 @@ done
 
 install -m 0755 "$binary" "$bundle_dir/bin/inkling"
 
-"$python" "$repo_dir/scripts/release-metadata.py" --root "$repo_dir" \
+"$python" -I "$repo_dir/scripts/release-metadata.py" --root "$repo_dir" \
     --exclude "$output_dir" --exclude "$target_dir" distribution \
     --platform linux --package-mode "$package_mode" --output "$bundle_dir/DISTRIBUTION.txt"
 disclosure_dir=$bundle_dir/share/doc/inkling
 mkdir -p "$disclosure_dir"
+# --check regenerates with the epoch recorded in DISCLOSURE_MANIFEST.json, not
+# the packaging SOURCE_DATE_EPOCH used for archive timestamps.
 "$python" -I "$repo_dir/scripts/generate-third-party-notices.py" \
     --root "$repo_dir" --check
 install -m 0644 "$repo_dir/third_party/THIRD_PARTY_NOTICES.txt" \
     "$disclosure_dir/THIRD_PARTY_NOTICES.txt"
 install -m 0644 "$repo_dir/third_party/sbom.spdx.json" \
     "$disclosure_dir/sbom.spdx.json"
+install -m 0644 "$repo_dir/LICENSE" "$disclosure_dir/LICENSE"
+install -m 0644 "$repo_dir/NOTICE" "$disclosure_dir/NOTICE"
 "$python" -I "$repo_dir/scripts/write-package-metadata.py" \
     --platform linux \
     --version "$version" \
@@ -188,14 +192,13 @@ install -m 0644 "$repo_dir/third_party/sbom.spdx.json" \
     --disclosure-dir "$disclosure_dir" \
     --disclosure-manifest "$repo_dir/third_party/DISCLOSURE_MANIFEST.json" \
     --archive-name "$artifact_name.tar.gz" \
-    --source-date-epoch "$source_date_epoch" \
     --output "$disclosure_dir/PACKAGE_METADATA.json"
 if [ "$make_archive" = 1 ]; then
     artifact_for_info=$artifact_name.tar.gz
 else
     artifact_for_info=none
 fi
-"$python" "$repo_dir/scripts/release-metadata.py" --root "$repo_dir" \
+"$python" -I "$repo_dir/scripts/release-metadata.py" --root "$repo_dir" \
     --exclude "$output_dir" --exclude "$target_dir" build-info \
     --platform linux \
     --architecture x86_64 \

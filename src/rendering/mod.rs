@@ -7,20 +7,24 @@
 mod block_compat;
 mod diagram_theme;
 mod font;
+pub(crate) mod footnotes;
 mod front;
 mod graphics;
 mod html;
 mod html_sanitize;
+pub(crate) mod image_decode;
 pub(crate) mod image_syntax;
 pub(crate) mod link_target;
 pub(crate) mod markdown_input;
 pub(crate) mod markdown_targets;
 mod markmap;
+pub(crate) mod media_geometry;
 mod obsidian;
 mod pdf;
 mod plantuml;
-mod source_lines;
+pub(crate) mod source_lines;
 mod syntax;
+pub(crate) mod text_metrics;
 
 pub use front::FrontMatter;
 pub(crate) use graphics::local_image_path;
@@ -173,7 +177,7 @@ pub enum Block {
         source_range: Option<Range<usize>>,
     },
     Paragraph(Vec<Inline>),
-    CodeBlock {
+    Code {
         language: Option<String>,
         text: String,
     },
@@ -448,10 +452,7 @@ fn handoff_print_artifact(
     artifact: PrintArtifact,
     open: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<std::path::PathBuf> {
-    if let Err(error) = open(&artifact.path) {
-        // Dropping the TempDir recursively removes the PDF.
-        return Err(error);
-    }
+    open(&artifact.path)?;
     let _kept_directory = artifact.directory.keep();
     Ok(artifact.path)
 }
@@ -669,7 +670,7 @@ pub(crate) fn source_render_html(source: &str) -> bool {
     front::split(source).0.render_html()
 }
 
-/// Match standalone table metadata written by Zorite.
+/// Match standalone table metadata written by the Markdown syntax.
 pub(crate) fn is_table_style_comment(raw: &str) -> bool {
     let raw = raw.trim();
     raw.strip_suffix("-->")
@@ -1159,11 +1160,11 @@ impl AstParser {
         let mut blocks = Vec::new();
         while self.at < limit {
             let event = self.events[self.at].clone();
-            if let Some(stop) = stop {
-                if matches!(&event, Event::End(end) if end_matches(*end, stop)) {
-                    self.at += 1;
-                    break;
-                }
+            if let Some(stop) = stop
+                && matches!(&event, Event::End(end) if end_matches(*end, stop))
+            {
+                self.at += 1;
+                break;
             }
             self.at += 1;
             let block = match event {
@@ -1211,7 +1212,7 @@ impl AstParser {
                         }
                         self.at += 1;
                     }
-                    Some(Block::CodeBlock { language, text })
+                    Some(Block::Code { language, text })
                 }
                 Event::Start(Tag::BlockQuote(kind)) => {
                     let kind = kind.map(|kind| match kind {
@@ -1370,11 +1371,11 @@ impl AstParser {
 
         let mut result = Vec::new();
         while let Some(event) = self.events.get(self.at).cloned() {
-            if let Some(stop) = stop {
-                if matches!(&event, Event::End(end) if *end == stop) {
-                    self.at += 1;
-                    break;
-                }
+            if let Some(stop) = stop
+                && matches!(&event, Event::End(end) if *end == stop)
+            {
+                self.at += 1;
+                break;
             }
             self.at += 1;
             if let Some(inline) = self.inline_event(event, depth) {
@@ -2047,7 +2048,7 @@ mod tests {
         let document = parse_document(source);
         assert!(matches!(
             &document.blocks[..],
-            [Block::Table { .. }, Block::CodeBlock { text, .. }, Block::Paragraph(trailing)]
+            [Block::Table { .. }, Block::Code { text, .. }, Block::Paragraph(trailing)]
                 if text.contains("<!-- table:minimal -->")
                     && plain_inlines(trailing).contains("visible text")
         ));
@@ -2112,7 +2113,7 @@ mod tests {
 
         let fenced =
             parse_document("```html\n<details>\n<summary>Code</summary>\n\n</details>\n```\n");
-        let Block::CodeBlock { text, .. } = &fenced.blocks[0] else {
+        let Block::Code { text, .. } = &fenced.blocks[0] else {
             panic!("expected code block");
         };
         assert!(text.contains("<details>"));

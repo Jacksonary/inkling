@@ -3,7 +3,7 @@
 //! The component owns no scroll state. It reads a positive
 //! `(offset, max_offset)` pair from its owner after layout, maps pointer travel
 //! through that range, and sends the result back through `scroll_to`. This keeps
-//! Zorite, the native editor canvas and the virtualized Reader on the same
+//! native editor canvas and the virtualized Reader on the same
 //! pointer behavior without coupling this module to any of them.
 //!
 //! The parent must be `position: relative`; the element places itself against
@@ -40,6 +40,10 @@ const MIN_OVERFLOW: f32 = 0.5;
 
 /// Positive viewport offset and positive maximum offset.
 pub(crate) type ScrollMetrics = (f32, f32);
+
+type MetricsFn<T> = Rc<dyn Fn(&mut T, &mut Context<T>) -> ScrollMetrics>;
+type ScrollToFn<T> = Rc<dyn Fn(&mut T, f32, &mut Window, &mut Context<T>)>;
+type DragChangedFn<T> = Rc<dyn Fn(&mut T, bool, &mut Context<T>)>;
 
 /// Viewport state shared by the two projections of a single open tab. The
 /// source header line identifies the table until the editor rebuilds its index.
@@ -299,9 +303,9 @@ struct VerticalScrollbar<T: 'static> {
     a11y_id: &'static str,
     owner: Entity<T>,
     palette: super::theme::DocumentPalette,
-    metrics: Rc<dyn Fn(&mut T, &mut Context<T>) -> ScrollMetrics>,
-    scroll_to: Rc<dyn Fn(&mut T, f32, &mut Window, &mut Context<T>)>,
-    drag_changed: Rc<dyn Fn(&mut T, bool, &mut Context<T>)>,
+    metrics: MetricsFn<T>,
+    scroll_to: ScrollToFn<T>,
+    drag_changed: DragChangedFn<T>,
     style: StyleRefinement,
 }
 

@@ -11,6 +11,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::durability::{self, AtomicWriteOptions, ParentSync};
+
 const LOCK: &str = "instance.lock";
 const INBOX: &str = "instance.inbox";
 const INBOX_PREFIX: &str = ".inkling-launch-";
@@ -98,14 +100,7 @@ impl Primary {
             // reuse the directory: a delayed sender may still hold its name.
             let _ = fs::remove_dir_all(stale);
         }
-        let mut builder = tempfile::Builder::new();
-        builder.prefix(INBOX_PREFIX);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            builder.permissions(fs::Permissions::from_mode(0o700));
-        }
-        let inbox = builder.tempdir_in(data_dir)?;
+        let inbox = crate::platform::fs::private_tempdir_in(data_dir, INBOX_PREFIX)?;
         let name = inbox
             .path()
             .file_name()
@@ -113,9 +108,17 @@ impl Primary {
             .ok_or_else(|| {
                 io::Error::other(tr!("单实例通信目录名称无效", "Invalid instance inbox name"))
             })?;
-        let mut pointer = tempfile::NamedTempFile::new_in(data_dir)?;
-        pointer.write_all(name.as_bytes())?;
-        pointer.persist(data_dir.join(INBOX))?;
+        // The pointer is replaced atomically, but this historical path does
+        // not fsync the file or its parent directory.
+        let _ = durability::write_atomic(
+            &data_dir.join(INBOX),
+            name.as_bytes(),
+            &AtomicWriteOptions {
+                sync_file: false,
+                parent_sync: ParentSync::Skip,
+                ..AtomicWriteOptions::default()
+            },
+        )?;
         Ok(Self { inbox, _lock: lock })
     }
 
@@ -219,7 +222,10 @@ pub(crate) fn collect(inbox: &Path) -> io::Result<Vec<Incoming>> {
             decode_request(&data)
         }) {
             Ok(paths) => paths,
-            Err(_) => {
+            Err(error) => {
+                crate::diagnostics::log_error(&format!(
+                    "discarding invalid launch request: {error}"
+                ));
                 let _ = fs::remove_file(ready);
                 continue;
             }

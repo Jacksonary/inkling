@@ -1,9 +1,12 @@
 //! Deliberately small process used by the crash-recovery acceptance verifier.
 //!
-//! `write` performs the production `StateStore` snapshot write, records a
-//! ready marker, then sleeps forever so the parent can SIGKILL this exact
-//! process. `restore` performs the production startup read and copies the
-//! recovered draft bytes to the requested output path.
+//! `seed` writes a known previous snapshot and exits. `write` publishes a
+//! pre-write ready marker, performs the production `StateStore` snapshot write,
+//! then publishes a completion marker and sleeps forever. Publishing readiness
+//! before the write lets the parent SIGKILL this exact process inside the
+//! atomic-write window instead of only after the snapshot is complete.
+//! `restore` performs the production startup read and copies the recovered
+//! draft bytes to the requested output path.
 
 use std::{
     env, fs,
@@ -12,6 +15,8 @@ use std::{
 };
 
 use inkling_qa_workspace::crash_fixture;
+
+const PROTOCOL: &str = "inkling-crash-recovery-v1";
 
 fn main() {
     if let Err(error) = run() {
@@ -24,12 +29,43 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args_os().skip(1);
     let command = args
         .next()
-        .ok_or("missing command: expected write or restore")?;
+        .ok_or("missing command: expected seed, write, or restore")?;
     match command.to_str() {
+        Some("seed") => seed_command(args.collect()),
         Some("write") => write_command(args.collect()),
         Some("restore") => restore_command(args.collect()),
-        _ => Err("unknown command: expected write or restore".into()),
+        _ => Err("unknown command: expected seed, write, or restore".into()),
     }
+}
+
+fn read_draft(path: &Path) -> Result<String, Box<dyn std::error::Error>> {
+    let draft = fs::read(path)?;
+    String::from_utf8(draft)
+        .map_err(|error| format!("draft is not UTF-8: {error}").into())
+}
+
+fn seed_command(args: Vec<std::ffi::OsString>) -> Result<(), Box<dyn std::error::Error>> {
+    let [data_dir, workspace_root, note_path, draft_path] = args.as_slice() else {
+        return Err(
+            "usage: inkling-recovery-child seed <data-dir> <workspace> <note> <draft>".into(),
+        );
+    };
+    let draft_text = read_draft(Path::new(draft_path))?;
+    crash_fixture::write_dirty_draft(
+        Path::new(data_dir),
+        Path::new(workspace_root),
+        Path::new(note_path),
+        &draft_text,
+    )?;
+    Ok(())
+}
+
+fn marker(phase: &str, nonce: &std::ffi::OsStr, bytes: usize) -> String {
+    format!(
+        "protocol={PROTOCOL}\npid={}\nnonce={}\nbytes={bytes}\nphase={phase}\n",
+        process::id(),
+        nonce.to_string_lossy(),
+    )
 }
 
 fn write_command(args: Vec<std::ffi::OsString>) -> Result<(), Box<dyn std::error::Error>> {
@@ -39,14 +75,20 @@ fn write_command(args: Vec<std::ffi::OsString>) -> Result<(), Box<dyn std::error
         note_path,
         draft_path,
         ready_path,
+        done_path,
         nonce,
     ] = args.as_slice()
     else {
-        return Err("usage: inkling-recovery-child write <data-dir> <workspace> <note> <draft> <ready> <nonce>".into());
+        return Err("usage: inkling-recovery-child write <data-dir> <workspace> <note> <draft> <ready> <done> <nonce>".into());
     };
-    let draft = fs::read(draft_path)?;
-    let draft_text =
-        String::from_utf8(draft.clone()).map_err(|error| format!("draft is not UTF-8: {error}"))?;
+    let draft_text = read_draft(Path::new(draft_path))?;
+    let bytes = draft_text.len();
+
+    // Publish readiness before entering the production write. The parent uses
+    // this only to learn the PID and byte count; it waits for observable write
+    // activity before killing so the signal lands inside the write window.
+    fs::write(ready_path, marker("pre-write", nonce, bytes))?;
+
     crash_fixture::write_dirty_draft(
         Path::new(data_dir),
         Path::new(workspace_root),
@@ -54,16 +96,9 @@ fn write_command(args: Vec<std::ffi::OsString>) -> Result<(), Box<dyn std::error
         &draft_text,
     )?;
 
-    // The marker appears only after the production snapshot write returned, so
-    // a parent that observes it knows the kill lands after the write and before
-    // any cleanup or quit path.
-    let marker = format!(
-        "protocol=inkling-crash-recovery-v1\npid={}\nnonce={}\nbytes={}\n",
-        process::id(),
-        nonce.to_string_lossy(),
-        draft.len()
-    );
-    fs::write(ready_path, marker)?;
+    // If the write won the race, say so explicitly. A crash after this marker
+    // can only observe the new, complete snapshot.
+    fs::write(done_path, marker("write-complete", nonce, bytes))?;
     loop {
         thread::sleep(std::time::Duration::from_secs(3600));
     }
@@ -72,7 +107,8 @@ fn write_command(args: Vec<std::ffi::OsString>) -> Result<(), Box<dyn std::error
 fn restore_command(args: Vec<std::ffi::OsString>) -> Result<(), Box<dyn std::error::Error>> {
     let [data_dir, output_path, metadata_path] = args.as_slice() else {
         return Err(
-            "usage: inkling-recovery-child restore <data-dir> <recovered-output> <metadata>".into(),
+            "usage: inkling-recovery-child restore <data-dir> <recovered-output> <metadata>"
+                .into(),
         );
     };
     let Some(restored) = crash_fixture::read_dirty_draft(Path::new(data_dir))? else {

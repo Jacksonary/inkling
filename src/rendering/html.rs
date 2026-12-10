@@ -1,16 +1,35 @@
-use std::{fmt::Write as _, path::Path};
+use std::{cell::RefCell, collections::HashMap, fmt::Write as _, path::Path};
 
 use base64::Engine as _;
+use sha2::{Digest as _, Sha256};
 
 use super::{
     AssetKind, Block, Document, FrontMatter, Inline, ListItem, RenderAsset, graphics,
     html_sanitize, remote_image_description, remote_image_omitted_label, syntax,
 };
 
+/// Total bytes of inline `data:` URIs in one exported document. Larger than
+/// any single image's 128 MiB limit, but bounded so a document cannot make the
+/// exporter allocate without limit. Repeated references are served from the
+/// content-hash cache and do not charge the budget again.
+const DATA_URI_BUDGET: usize = 64 * 1024 * 1024;
+
+#[derive(Default)]
+struct AssetBudget {
+    encoded_bytes: usize,
+    limit: usize,
+    /// Content hash to the already-encoded `data:` URI. The same diagram or
+    /// image referenced repeatedly is encoded once.
+    uris: HashMap<[u8; 32], String>,
+}
+
 #[derive(Clone, Copy)]
 struct Context<'a> {
     base: Option<&'a Path>,
     output_dir: Option<&'a Path>,
+    assets: &'a RefCell<AssetBudget>,
+    /// Document-order footnote numbers shared with Reading and PDF export.
+    footnotes: &'a HashMap<String, usize>,
 }
 
 pub(super) fn render(
@@ -19,7 +38,28 @@ pub(super) fn render(
     base: Option<&Path>,
     output_dir: Option<&Path>,
 ) -> String {
-    let context = Context { base, output_dir };
+    render_with_budget(document, metadata, base, output_dir, DATA_URI_BUDGET)
+}
+
+fn render_with_budget(
+    document: &Document,
+    metadata: &FrontMatter,
+    base: Option<&Path>,
+    output_dir: Option<&Path>,
+    budget: usize,
+) -> String {
+    let assets = RefCell::new(AssetBudget {
+        encoded_bytes: 0,
+        limit: budget,
+        uris: HashMap::new(),
+    });
+    let footnotes = super::footnotes::footnote_numbers(&document.blocks);
+    let context = Context {
+        base,
+        output_dir,
+        assets: &assets,
+        footnotes: &footnotes,
+    };
     let title = metadata
         .title()
         .or(document.title.as_deref())
@@ -88,21 +128,39 @@ fn render_block(block: &Block, context: Context<'_>, out: &mut String) {
             out.push_str(&format!("</h{level}>"));
         }
         Block::Paragraph(inlines) => {
-            if inlines.len() == 1 {
-                if let Inline::Math {
+            if inlines.len() == 1
+                && let Inline::Math {
                     source,
                     display: true,
                 } = &inlines[0]
-                {
-                    render_media_image(source, super::AssetKind::Math, "math", context, out);
-                    return;
+            {
+                render_media_image(source, super::AssetKind::Math, "math", context, out);
+                return;
+            }
+            // A paragraph that is only an image is a block figure, matching
+            // Reading's block media with an alt/title caption. Images inline
+            // with prose stay inline (and keep their alt text only).
+            if let [Inline::Image { alt, title, .. }] = inlines.as_slice() {
+                out.push_str("<figure class=\"image-figure\">");
+                render_inlines(inlines, context, out);
+                let caption = if alt.trim().is_empty() {
+                    title.trim()
+                } else {
+                    alt.trim()
+                };
+                if !caption.is_empty() {
+                    out.push_str("<figcaption>");
+                    escape_text(caption, out);
+                    out.push_str("</figcaption>");
                 }
+                out.push_str("</figure>");
+                return;
             }
             out.push_str("<p>");
             render_inlines(inlines, context, out);
             out.push_str("</p>");
         }
-        Block::CodeBlock { language, text } => {
+        Block::Code { language, text } => {
             let lang = language.as_deref().unwrap_or("");
             if let Some(kind) = AssetKind::from_fence(language.as_deref())
                 && let Some(class) = kind.fence_language()
@@ -238,8 +296,13 @@ fn render_block(block: &Block, context: Context<'_>, out: &mut String) {
             out.push_str("<aside class=\"footnote\" id=\"");
             escape_attr(&footnote_id(label), out);
             out.push_str("\"><strong>");
-            escape_text(label, out);
-            out.push_str(".</strong> ");
+            let number = context
+                .footnotes
+                .get(&label.to_lowercase())
+                .copied()
+                .unwrap_or(1);
+            escape_text(&format!("{number}."), out);
+            out.push_str("</strong> ");
             for block in blocks {
                 render_block(block, context, out);
             }
@@ -402,7 +465,12 @@ fn render_inlines(inlines: &[Inline], context: Context<'_>, out: &mut String) {
                 out.push_str("<sup class=\"footnote-ref\"><a href=\"#");
                 escape_attr(&footnote_id(label), out);
                 out.push_str("\">");
-                escape_text(label, out);
+                let number = context
+                    .footnotes
+                    .get(&label.to_lowercase())
+                    .copied()
+                    .unwrap_or(1);
+                escape_text(&super::footnotes::superscript_number(number), out);
                 out.push_str("</a></sup>");
             }
             Inline::Anchor(id) => {
@@ -433,41 +501,71 @@ fn render_media_image(
     };
     match assets {
         Ok((asset, dark)) => {
+            let Some(light_uri) = asset_data_uri(&asset, context) else {
+                write_render_fallback(source, out);
+                return;
+            };
+            let dark_uri = match dark.as_ref() {
+                Some(dark) => match asset_data_uri(dark, context) {
+                    Some(uri) => Some(uri),
+                    None => {
+                        write_render_fallback(source, out);
+                        return;
+                    }
+                },
+                None => None,
+            };
             out.push_str("<span class=\"");
             escape_attr(class, out);
             out.push_str("\">");
-            if let Some(dark) = dark.as_ref() {
+            if let Some(dark_uri) = dark_uri.as_ref() {
                 out.push_str(
                     "<picture><source media=\"screen and (prefers-color-scheme: dark)\" srcset=\"",
                 );
-                write_asset_data_url(dark, out);
+                out.push_str(dark_uri);
                 out.push_str("\">");
             }
             out.push_str("<img src=\"");
-            write_asset_data_url(&asset, out);
+            out.push_str(&light_uri);
             out.push_str("\" alt=\"");
             escape_attr(source, out);
             out.push('"');
             let (width, height) = media_dimensions(&asset, kind, class == "math-inline");
             let _ = write!(out, " width=\"{width}\" height=\"{height}\">");
-            if dark.is_some() {
+            if dark_uri.is_some() {
                 out.push_str("</picture>");
             }
             out.push_str("</span>");
         }
-        Err(_) => {
-            out.push_str("<pre class=\"render-fallback\"><code>");
-            escape_text(source, out);
-            out.push_str("</code></pre>");
-        }
+        Err(_) => write_render_fallback(source, out),
     }
 }
 
-fn write_asset_data_url(asset: &RenderAsset, out: &mut String) {
-    out.push_str("data:");
-    out.push_str(asset.mime);
-    out.push_str(";base64,");
-    base64::engine::general_purpose::STANDARD.encode_string(&asset.bytes, out);
+fn write_render_fallback(source: &str, out: &mut String) {
+    out.push_str("<pre class=\"render-fallback\"><code>");
+    escape_text(source, out);
+    out.push_str("</code></pre>");
+}
+
+/// Encode one asset as a `data:` URI, reusing the cached encoding for identical
+/// content and refusing to exceed the document's total embed budget.
+fn asset_data_uri(asset: &RenderAsset, context: Context<'_>) -> Option<String> {
+    let hash: [u8; 32] = Sha256::digest(&asset.bytes).into();
+    if let Some(cached) = context.assets.borrow().uris.get(&hash) {
+        return Some(cached.clone());
+    }
+    let mut uri = String::with_capacity(asset.bytes.len() * 4 / 3 + asset.mime.len() + 16);
+    uri.push_str("data:");
+    uri.push_str(asset.mime);
+    uri.push_str(";base64,");
+    base64::engine::general_purpose::STANDARD.encode_string(&asset.bytes, &mut uri);
+    let mut budget = context.assets.borrow_mut();
+    if budget.encoded_bytes.saturating_add(uri.len()) > budget.limit {
+        return None;
+    }
+    budget.encoded_bytes += uri.len();
+    budget.uris.insert(hash, uri.clone());
+    Some(uri)
 }
 
 fn media_dimensions(asset: &RenderAsset, kind: AssetKind, inline: bool) -> (u32, u32) {
@@ -514,12 +612,13 @@ fn normalized_html_image(url: &str, context: Context<'_>) -> Option<(String, u32
         super::AssetFormat::Png,
     )
     .ok()?;
-    let encoded = base64::engine::general_purpose::STANDARD.encode(asset.bytes);
-    Some((
-        format!("data:{};base64,{encoded}", asset.mime),
-        asset.width,
-        asset.height,
-    ))
+    let encoded = asset_data_uri(&asset, context)?;
+    // The raster may be supersampled for sharpness (SVGs use 2x), but the HTML
+    // box is the intrinsic CSS size: divide the raster back by its scale.
+    let scale = f64::from(asset.pixel_scale).max(0.01);
+    let width = (f64::from(asset.width) / scale).round().max(1.) as u32;
+    let height = (f64::from(asset.height) / scale).round().max(1.) as u32;
+    Some((encoded, width, height))
 }
 
 fn resolve_local_url(url: &str, context: Context<'_>) -> String {
@@ -592,7 +691,7 @@ fn encode_url_path(path: &str) -> String {
 
 pub(super) fn footnote_id(label: &str) -> String {
     let mut id = String::from("fn-");
-    for c in label.chars().take(96) {
+    for c in label.to_lowercase().chars().take(96) {
         if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':') {
             id.push(c);
         } else {
@@ -769,9 +868,72 @@ mod tests {
         );
         assert!(!html.contains("{width=760}"));
         assert!(html.contains("alt=\"sample\" width=\"760\""));
+        assert!(html.contains("<figure class=\"image-figure\">"));
+        assert!(html.contains("<figcaption>sample</figcaption>"));
         assert!(html.find("<img").unwrap() < html.find("<p>Description</p>").unwrap());
         assert!(html.find("<p>Distribution</p>").unwrap() < html.find("<table>").unwrap());
         assert!(html.contains("<th>A</th>") && html.contains("<td>y</td>"));
+    }
+
+    #[test]
+    fn footnote_labels_match_case_insensitively_and_share_one_anchor() {
+        let markdown = "A[^note]\n\n[^Note]: body\n";
+        let html = render(
+            &parse_document(markdown),
+            &FrontMatter::default(),
+            None,
+            None,
+        );
+        assert_eq!(html.matches("class=\"footnote-ref\"").count(), 1, "{html}");
+        assert_eq!(html.matches("class=\"footnote\"").count(), 1, "{html}");
+        assert!(
+            html.contains("<sup class=\"footnote-ref\"><a href=\"#fn-note\">¹</a></sup>"),
+            "{html}"
+        );
+        assert!(
+            html.contains("<aside class=\"footnote\" id=\"fn-note\"><strong>1.</strong> "),
+            "{html}"
+        );
+        assert!(!html.contains("id=\"fn-Note\""), "{html}");
+    }
+
+    #[test]
+    fn footnotes_use_document_order_numbers_like_reading() {
+        let markdown =
+            "First[^note] and second[^other].\n\n[^note]: Note body.\n\n[^other]: Other body.\n";
+        let html = render(
+            &parse_document(markdown),
+            &FrontMatter::default(),
+            None,
+            None,
+        );
+        assert!(
+            html.contains("<sup class=\"footnote-ref\"><a href=\"#fn-note\">¹</a></sup>"),
+            "{html}"
+        );
+        assert!(
+            html.contains("<sup class=\"footnote-ref\"><a href=\"#fn-other\">²</a></sup>"),
+            "{html}"
+        );
+        assert!(
+            html.contains("<aside class=\"footnote\" id=\"fn-note\"><strong>1.</strong> "),
+            "{html}"
+        );
+        assert!(
+            html.contains("<aside class=\"footnote\" id=\"fn-other\"><strong>2.</strong> "),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn soft_breaks_keep_the_source_line_break() {
+        let html = render(
+            &parse_document("first\nsecond  \nthird"),
+            &FrontMatter::default(),
+            None,
+            None,
+        );
+        assert!(html.contains("first<br>\nsecond<br>\nthird"), "{html}");
     }
 
     #[test]
@@ -876,7 +1038,7 @@ mod tests {
         assert!(html.contains("<table>"));
         assert!(html.contains("text-align:right"));
         assert!(html.contains("☑"));
-        assert!(html.contains("<del>") == false);
+        assert!(!html.contains("<del>"));
     }
 
     #[test]
@@ -1164,7 +1326,9 @@ mod tests {
             Some(dir.path()),
         );
         assert!(html.contains("src=\"data:image/png;base64,"));
-        assert!(html.contains("width=\"64\" height=\"32\""));
+        // The 32x16 SVG rasterizes at 2x, but the exported HTML box stays at
+        // the intrinsic 32x16 CSS size.
+        assert!(html.contains("width=\"32\" height=\"16\""));
     }
 
     #[test]
@@ -1301,6 +1465,33 @@ mod tests {
         );
         assert!(!html.contains("render-fallback"));
         assert!(!html.contains("https://"));
+    }
+
+    #[test]
+    fn repeated_diagrams_reuse_the_cached_data_uri_within_budget() {
+        let markdown = "```mermaid\npie title Pets\n  \"Dogs\": 386\n```\n\n\
+                        ```mermaid\npie title Pets\n  \"Dogs\": 386\n```";
+        let document = parse_document(markdown);
+        let full = render(&document, &FrontMatter::default(), None, None);
+        let start = full
+            .find("data:image/svg+xml;base64,")
+            .expect("diagram data URI");
+        let end = start + full[start..].find('"').expect("URI terminator");
+        let uri_len = end - start;
+
+        // Enough for one encoded asset, not two. The duplicate reference must
+        // reuse the content-hash cache instead of charging the budget twice.
+        let html = render_with_budget(&document, &FrontMatter::default(), None, None, uri_len + 32);
+        assert_eq!(html.matches("src=\"data:image/svg+xml;base64,").count(), 2);
+        assert!(!html.contains("render-fallback"), "{html}");
+    }
+
+    #[test]
+    fn data_uri_budget_falls_back_instead_of_embedding() {
+        let document = parse_document("```mermaid\npie title Pets\n  \"Dogs\": 386\n```");
+        let html = render_with_budget(&document, &FrontMatter::default(), None, None, 64);
+        assert!(!html.contains("data:image/svg+xml;base64,"));
+        assert!(html.contains("<pre class=\"render-fallback\">"));
     }
 
     #[test]

@@ -4,9 +4,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use image::{
-    DynamicImage, ImageDecoder as _, ImageFormat, ImageReader, Limits, imageops::FilterType,
-};
+use image::{DynamicImage, ImageDecoder as _, ImageFormat, ImageReader, Limits};
 use merman::{
     MermaidEngine, OperationControl, RenderOutput, RenderRequest, Renderer,
     SourcePresentationConfig, SvgRequest, svg::SvgRenderOptions,
@@ -199,7 +197,6 @@ fn mermaid_asset_inner(
                 options: SvgRenderOptions {
                     diagram_id: Some("merman".to_string()),
                     viewbox_padding: 8.0,
-                    ..Default::default()
                 },
                 ..Default::default()
             },
@@ -361,6 +358,11 @@ fn normalize_raster(bytes: Vec<u8>) -> io::Result<RenderAsset> {
 
     if matches!(format, ImageFormat::Png | ImageFormat::Jpeg) {
         drop(decoder);
+        // The bytes stay untouched so downstream decoders apply the EXIF
+        // orientation themselves. Report the dimensions after that rotation:
+        // callers derive the logical/Pdf box and the Reader's pixel scale from
+        // these values, and a Rotate90/270 swaps the axes.
+        let (width, height) = oriented_dimensions(width, height, orientation);
         return Ok(RenderAsset {
             bytes,
             mime: if matches!(format, ImageFormat::Png) {
@@ -377,7 +379,7 @@ fn normalize_raster(bytes: Vec<u8>) -> io::Result<RenderAsset> {
     let mut decoded = DynamicImage::from_decoder(decoder)
         .map_err(|error| asset_library_error(io::ErrorKind::InvalidData, error))?;
     decoded.apply_orientation(orientation);
-    let decoded = bound_image(decoded, MAX_NORMALIZED_PIXELS);
+    let decoded = super::image_decode::bound_image_pixels(decoded, MAX_NORMALIZED_PIXELS);
     let (width, height) = (decoded.width(), decoded.height());
     let mut png = Cursor::new(Vec::new());
     decoded
@@ -402,16 +404,25 @@ fn normalize_raster(bytes: Vec<u8>) -> io::Result<RenderAsset> {
     })
 }
 
-fn bound_image(image: DynamicImage, max_pixels: u64) -> DynamicImage {
-    let (width, height) = (image.width(), image.height());
-    let pixels = u64::from(width) * u64::from(height);
-    if pixels <= max_pixels || width == 0 || height == 0 {
-        return image;
+/// Dimensions after applying an EXIF orientation. Rotations by 90 or 270
+/// degrees (including their flipped variants) exchange the axes.
+fn oriented_dimensions(
+    width: u32,
+    height: u32,
+    orientation: image::metadata::Orientation,
+) -> (u32, u32) {
+    use image::metadata::Orientation;
+    if matches!(
+        orientation,
+        Orientation::Rotate90
+            | Orientation::Rotate270
+            | Orientation::Rotate90FlipH
+            | Orientation::Rotate270FlipH
+    ) {
+        (height, width)
+    } else {
+        (width, height)
     }
-    let scale = (max_pixels as f64 / pixels as f64).sqrt();
-    let target_width = ((f64::from(width) * scale).floor() as u32).max(1);
-    let target_height = ((f64::from(height) * scale).floor() as u32).max(1);
-    image.resize_exact(target_width, target_height, FilterType::Triangle)
 }
 
 /// Normalize bytes obtained from a file or an explicitly requested HTTPS image.
@@ -807,18 +818,14 @@ fn parse_svg(svg: &str) -> io::Result<resvg::usvg::Tree> {
         .map_err(|error| asset_library_error(io::ErrorKind::InvalidData, error))
 }
 
-fn rasterize_svg(svg: &str) -> io::Result<RenderAsset> {
-    let tree = parse_svg(svg)?;
-    let size = tree.size();
-    if !size.width().is_finite() || !size.height().is_finite() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            tr!("SVG 图表的尺寸无效", "The SVG has invalid dimensions"),
-        ));
-    }
-    let natural = size.to_int_size();
-    let natural_width = natural.width().max(1);
-    let natural_height = natural.height().max(1);
+/// Raster dimensions and the one scale shared by both axes.
+///
+/// The pixmap has to use integer dimensions, so each axis rounds up
+/// independently. Rendering with the pre-rounding `scale` on both axes keeps
+/// the drawing itself undistorted and lets `pixel_scale` describe both logical
+/// dimensions consistently; using one axis' post-rounding effective scale for
+/// the other axis sheared wide/tall SVGs near the raster limits.
+fn svg_raster_layout(natural_width: u32, natural_height: u32) -> (u32, u32, f32) {
     let preferred_scale = if natural_width > 2048 || natural_height > 2048 {
         1.0f32
     } else {
@@ -833,8 +840,22 @@ fn rasterize_svg(svg: &str) -> io::Result<RenderAsset> {
     let scale = preferred_scale.min(dimension_scale).min(area_scale);
     let width = ((natural_width as f32 * scale).ceil() as u32).clamp(1, MAX_SVG_RASTER_DIMENSION);
     let height = ((natural_height as f32 * scale).ceil() as u32).clamp(1, MAX_SVG_RASTER_DIMENSION);
-    let effective_scale_x = width as f32 / natural_width as f32;
-    let effective_scale_y = height as f32 / natural_height as f32;
+    (width, height, scale)
+}
+
+fn rasterize_svg(svg: &str) -> io::Result<RenderAsset> {
+    let tree = parse_svg(svg)?;
+    let size = tree.size();
+    if !size.width().is_finite() || !size.height().is_finite() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            tr!("SVG 图表的尺寸无效", "The SVG has invalid dimensions"),
+        ));
+    }
+    let natural = size.to_int_size();
+    let natural_width = natural.width().max(1);
+    let natural_height = natural.height().max(1);
+    let (width, height, scale) = svg_raster_layout(natural_width, natural_height);
     let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::OutOfMemory,
@@ -843,7 +864,7 @@ fn rasterize_svg(svg: &str) -> io::Result<RenderAsset> {
     })?;
     resvg::render(
         &tree,
-        resvg::tiny_skia::Transform::from_scale(effective_scale_x, effective_scale_y),
+        resvg::tiny_skia::Transform::from_scale(scale, scale),
         &mut pixmap.as_mut(),
     );
     let bytes = pixmap
@@ -861,7 +882,7 @@ fn rasterize_svg(svg: &str) -> io::Result<RenderAsset> {
     Ok(RenderAsset {
         bytes,
         mime: "image/png",
-        pixel_scale: effective_scale_x,
+        pixel_scale: scale,
         width,
         height,
     })
@@ -1080,6 +1101,49 @@ mod tests {
     }
 
     #[test]
+    fn raster_dimensions_follow_exif_orientation() {
+        // EXIF orientation 6 rotates 40x20 by 90 degrees; the logical box the
+        // renderers consume is 20x40 even though the JPEG bytes keep 40x20.
+        let rotated = image_asset_from_bytes(jpeg_with_orientation(40, 20, 6)).unwrap();
+        assert_eq!((rotated.width, rotated.height), (20, 40));
+        let rotated = image_asset_from_bytes(jpeg_with_orientation(40, 20, 8)).unwrap();
+        assert_eq!((rotated.width, rotated.height), (20, 40));
+        // A 180-degree rotation keeps the axes.
+        let upright = image_asset_from_bytes(jpeg_with_orientation(40, 20, 3)).unwrap();
+        assert_eq!((upright.width, upright.height), (40, 20));
+    }
+
+    /// Builds a JPEG whose first metadata segment is an Exif APP1 block with
+    /// the given orientation tag (a minimal little-endian TIFF IFD).
+    fn jpeg_with_orientation(width: u32, height: u32, orientation: u8) -> Vec<u8> {
+        let image = DynamicImage::new_rgb8(width, height);
+        let mut encoded = Cursor::new(Vec::new());
+        image.write_to(&mut encoded, ImageFormat::Jpeg).unwrap();
+        let jpeg = encoded.into_inner();
+        assert_eq!(&jpeg[..2], [0xFF, 0xD8]);
+        let mut exif = Vec::new();
+        exif.extend_from_slice(b"Exif\0\0");
+        exif.extend_from_slice(b"II");
+        exif.extend_from_slice(&42u16.to_le_bytes());
+        exif.extend_from_slice(&8u32.to_le_bytes());
+        exif.extend_from_slice(&1u16.to_le_bytes());
+        exif.extend_from_slice(&0x0112u16.to_le_bytes());
+        exif.extend_from_slice(&3u16.to_le_bytes());
+        exif.extend_from_slice(&1u32.to_le_bytes());
+        exif.extend_from_slice(&u32::from(orientation).to_le_bytes());
+        exif.extend_from_slice(&0u32.to_le_bytes());
+        let mut app1 = Vec::with_capacity(exif.len() + 2);
+        app1.extend_from_slice(&((exif.len() + 2) as u16).to_be_bytes());
+        app1.extend_from_slice(&exif);
+        let mut rotated = Vec::with_capacity(jpeg.len() + app1.len() + 2);
+        rotated.extend_from_slice(&jpeg[..2]);
+        rotated.extend_from_slice(&[0xFF, 0xE1]);
+        rotated.extend_from_slice(&app1);
+        rotated.extend_from_slice(&jpeg[2..]);
+        rotated
+    }
+
+    #[test]
     fn svg_raster_size_is_bounded() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -1091,6 +1155,38 @@ mod tests {
         assert!(asset.width <= MAX_SVG_RASTER_DIMENSION);
         assert!(asset.height <= MAX_SVG_RASTER_DIMENSION);
         assert!(u64::from(asset.width) * u64::from(asset.height) <= MAX_SVG_RASTER_PIXELS);
+    }
+
+    #[test]
+    fn svg_raster_uses_one_scale_for_both_axes() {
+        // Near the raster limits the two axes round up by different amounts.
+        // The layout keeps one shared scale, so both logical dimensions stay
+        // within one raster pixel of the natural size instead of one axis
+        // borrowing the other axis' post-rounding effective scale.
+        for (natural_width, natural_height) in [(10_000u32, 100u32), (9_001, 101), (5_000, 10)] {
+            let (width, height, scale) = svg_raster_layout(natural_width, natural_height);
+            assert!(scale.is_finite() && scale > 0.);
+            assert_eq!(
+                width,
+                ((natural_width as f32 * scale).ceil() as u32).clamp(1, MAX_SVG_RASTER_DIMENSION)
+            );
+            assert_eq!(
+                height,
+                ((natural_height as f32 * scale).ceil() as u32).clamp(1, MAX_SVG_RASTER_DIMENSION)
+            );
+            let logical_width = width as f32 / scale;
+            let logical_height = height as f32 / scale;
+            assert!(
+                logical_width >= natural_width as f32 - 0.01
+                    && logical_width <= natural_width as f32 + 1.0 / scale + 0.01,
+                "width {logical_width} must stay within one pixel of {natural_width} at {scale}"
+            );
+            assert!(
+                logical_height >= natural_height as f32 - 0.01
+                    && logical_height <= natural_height as f32 + 1.0 / scale + 0.01,
+                "height {logical_height} must stay within one pixel of {natural_height} at {scale}"
+            );
+        }
     }
 
     #[test]

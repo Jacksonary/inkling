@@ -2,9 +2,10 @@
 """Generate deterministic release notices and build provenance.
 
 The notices come from the locked Cargo metadata and the source files that are
-actually relevant to the desktop package. The project license is reported as
-undeclared unless the repository starts declaring one; this script never
-chooses or invents a license for the Inkling sources.
+actually relevant to the desktop package. The project license and copyright are
+read from Cargo.toml and NOTICE; when no license is declared both are reported
+as NOASSERTION. This script never chooses or invents a license for the Inkling
+sources.
 
 Requires Python 3.9 or newer.
 """
@@ -20,12 +21,31 @@ import re
 import subprocess
 import sys
 import urllib.parse
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+import dist_common  # noqa: E402
 
 SCHEMA = 1
 SOURCE_STATE_SCHEMA = 1
 UNVERSIONED = "unversioned-worktree"
 SOURCE_MANIFEST_NAME = "source-manifest.txt"
+# zorite-editor is no longer a Cargo dependency or a vendored crate, but
+# utility code copied into src/editor/ retains its MIT attribution. Keep the
+# notices and SBOM fallback record in sync with
+# scripts/generate-third-party-notices.py.
+ZORITE_DERIVED_NAME = "zorite-editor (derived portions)"
+ZORITE_DERIVED_VERSION = "0.11.7"
+ZORITE_DERIVED_SOURCE = "https://github.com/packetThrower/zorite-editor"
+ZORITE_DERIVED_DOWNLOAD = "https://crates.io/crates/zorite-editor/0.11.7"
+ZORITE_DERIVED_PURL = "pkg:cargo/zorite-editor@0.11.7"
+ZORITE_DERIVED_NOTE = (
+    "Portions derived from zorite-editor 0.11.7 (MIT). The crate is no longer "
+    "a dependency or a vendored component; only utility code copied into "
+    "src/editor/ retains this attribution."
+)
 IGNORED_DIRECTORIES = {
     ".git",
     ".claude",
@@ -35,7 +55,9 @@ IGNORED_DIRECTORIES = {
     "node_modules",
     "__pycache__",
 }
-IGNORED_NAMES = {".DS_Store"}
+# `.git` is a directory in a normal checkout and a file in a linked worktree.
+# Both are repository metadata, never source.
+IGNORED_NAMES = {".DS_Store", ".git"}
 GENERATED_SOURCE_PREFIXES = (
     "bench/tauri2/dist",
     "bench/tauri2/src-tauri/gen",
@@ -215,6 +237,27 @@ def source_files(root: Path, exclude_values: list[str]) -> tuple[list[Path], str
             raise MetadataError(f"source manifest file is missing or unsafe: {entry!r}")
         if not is_excluded(relative.as_posix(), excludes):
             selected.append(path)
+    # An explicit manifest is the only record of the source set when the
+    # snapshot has no .git directory. It must cover the whole tree, not only
+    # the files that happen to be listed: a stale manifest would otherwise
+    # produce a source_tree_sha256 that omits real compiled sources.
+    listed = {entry for entry in entries if not is_excluded(entry, excludes)}
+    expected = {
+        path.relative_to(root).as_posix()
+        for path in filesystem_source_files(root, excludes)
+    }
+    missing = sorted(expected - listed)
+    unexpected = sorted(listed - expected)
+    if missing or unexpected:
+        problems: list[str] = []
+        if missing:
+            problems.append("missing " + ", ".join(missing[:20]))
+        if unexpected:
+            problems.append("unlisted " + ", ".join(unexpected[:20]))
+        raise MetadataError(
+            f"{SOURCE_MANIFEST_NAME} does not match the source tree: "
+            + "; ".join(problems)
+        )
     return selected, "explicit-manifest", excludes
 
 
@@ -321,21 +364,72 @@ def reachable_packages(metadata: dict) -> list[dict]:
     )
 
 
-def declared_project_license(root: Path) -> str:
+def _root_package_section(root: Path) -> str:
     try:
         manifest = (root / "Cargo.toml").read_text(encoding="utf-8")
     except OSError:
-        return "NOASSERTION"
+        return ""
     package = re.search(r"(?ms)^\[package\]\s*$(.*?)(?=^\[|\Z)", manifest)
-    if package is None:
-        return "NOASSERTION"
-    section = package.group(1)
+    return package.group(1) if package is not None else ""
+
+
+def declared_project_license(root: Path) -> str:
+    """Return the root package SPDX license from Cargo.toml, or NOASSERTION.
+
+    ``license-file`` is not an SPDX license identifier. A manifest that only
+    names a license file keeps NOASSERTION here; the path is reported separately
+    by :func:`declared_project_license_file`.
+    """
+    section = _root_package_section(root)
     license_match = re.search(r'(?m)^\s*license\s*=\s*"([^"]+)"', section)
     if license_match:
         return license_match.group(1)
+    return "NOASSERTION"
+
+
+def declared_project_license_file(root: Path) -> str:
+    """Return the Cargo.toml ``license-file`` path, or an empty string."""
+    section = _root_package_section(root)
     file_match = re.search(r'(?m)^\s*license-file\s*=\s*"([^"]+)"', section)
-    if file_match:
-        return f"license-file:{file_match.group(1)}"
+    return file_match.group(1) if file_match else ""
+
+
+def license_file_is_shipped(license_file: str) -> bool:
+    """True only for a root LICENSE/NOTICE that the packagers copy verbatim.
+
+    Mirrors ``generate-third-party-notices.py`` so the two metadata writers use
+    the same shipped/not-shipped wording.
+    """
+    normalized = (license_file or "").strip().replace("\\", "/")
+    return PurePosixPath(normalized).parts in {("LICENSE",), ("NOTICE",)}
+
+
+def validate_declared_project_license(
+    root: Path, project_license: str, project_license_file: str = ""
+) -> str:
+    """Fail closed unless the declared license is backed by its authoritative text.
+
+    Shares :func:`dist_common.validate_project_license` with the disclosure
+    generator so the two metadata writers cannot drift.
+    """
+    try:
+        return dist_common.validate_project_license(
+            root, project_license, project_license_file
+        )
+    except dist_common.ProjectLicenseError as error:
+        raise MetadataError(str(error)) from error
+
+
+def declared_project_copyright(root: Path) -> str:
+    """Return the first Copyright line in NOTICE, or NOASSERTION when absent."""
+    try:
+        notice = (root / "NOTICE").read_text(encoding="utf-8")
+    except OSError:
+        return "NOASSERTION"
+    for line in notice.splitlines():
+        line = line.strip()
+        if re.fullmatch(r"(?i)copyright\b.*", line):
+            return line
     return "NOASSERTION"
 
 
@@ -461,11 +555,45 @@ def render_spdx(root: Path, exclude_values: list[str] | None = None) -> str:
     root_package = packages_by_id[root_id]
     checksums = lock_checksums(root)
     source = source_snapshot(root, exclude_values or [])
+    project_license = declared_project_license(root)
+    project_license_file = declared_project_license_file(root)
+    project_license_note = validate_declared_project_license(
+        root, project_license, project_license_file
+    )
+    project_copyright = declared_project_copyright(root)
     missing_license_text = [package for package in packages if not package_license_files(package)]
     assets = relevant_assets(root)
     ids = {package["id"]: spdx_package_id(package) for package in packages}
     root_spdx_id = f"SPDXRef-Package-inkling-{root_package['version']}"
     ids[root_id] = root_spdx_id
+
+    root_comment = (
+        f"project_license={project_license};"
+        f"cargo_lock_sha256={sha256_file(root / 'Cargo.lock')};"
+        f"source_tree_sha256={source['source_tree_sha256']};"
+        f"source_set={source['source_set']}"
+    )
+    if project_license_file:
+        if project_license == "NOASSERTION":
+            if license_file_is_shipped(project_license_file):
+                root_comment += (
+                    f";Cargo.toml license-file={project_license_file} is the "
+                    "project-wide license text shipped with this package"
+                )
+            else:
+                root_comment += (
+                    f";Cargo.toml license-file={project_license_file} is "
+                    "declared in the manifest but is not shipped with this "
+                    "package; the packaged LICENSE and NOTICE files carry the "
+                    "shipped text"
+                )
+        else:
+            root_comment += (
+                f";Cargo.toml license-file={project_license_file} is additional "
+                f"to the declared license {project_license}"
+            )
+    if project_license_note:
+        root_comment += f";license_note={project_license_note}"
 
     spdx_packages = [
         {
@@ -474,16 +602,11 @@ def render_spdx(root: Path, exclude_values: list[str] | None = None) -> str:
             "versionInfo": root_package["version"],
             "downloadLocation": "NOASSERTION",
             "filesAnalyzed": False,
-            "licenseConcluded": "NOASSERTION",
-            "licenseDeclared": "NOASSERTION",
-            "copyrightText": "NOASSERTION",
+            "licenseConcluded": project_license,
+            "licenseDeclared": project_license,
+            "copyrightText": project_copyright,
             "primaryPackagePurpose": "APPLICATION",
-            "comment": (
-                f"project_license={declared_project_license(root)};"
-                f"cargo_lock_sha256={sha256_file(root / 'Cargo.lock')};"
-                f"source_tree_sha256={source['source_tree_sha256']};"
-                f"source_set={source['source_set']}"
-            ),
+            "comment": root_comment,
         }
     ]
     for package in packages:
@@ -521,8 +644,43 @@ def render_spdx(root: Path, exclude_values: list[str] | None = None) -> str:
             item["checksums"] = [{"algorithm": "SHA256", "checksumValue": checksum}]
         spdx_packages.append(item)
 
+    # Logical record for code copied from zorite-editor. Cargo metadata cannot
+    # discover it now that the crate is neither a dependency nor vendored, so
+    # the notices hardcode the same attribution; keep the SBOM consistent.
+    derived_id = (
+        "SPDXRef-Package-zorite-editor-derived-portions-"
+        + ZORITE_DERIVED_VERSION
+    )
+    spdx_packages.append(
+        {
+            "SPDXID": derived_id,
+            "name": ZORITE_DERIVED_NAME,
+            "versionInfo": ZORITE_DERIVED_VERSION,
+            "downloadLocation": ZORITE_DERIVED_DOWNLOAD,
+            "filesAnalyzed": False,
+            "licenseConcluded": "MIT",
+            "licenseDeclared": "MIT",
+            "copyrightText": "NOASSERTION",
+            "primaryPackagePurpose": "LIBRARY",
+            "externalRefs": [
+                {
+                    "referenceCategory": "PACKAGE-MANAGER",
+                    "referenceType": "purl",
+                    "referenceLocator": ZORITE_DERIVED_PURL,
+                }
+            ],
+            "comment": ZORITE_DERIVED_NOTE,
+        }
+    )
+
+    # The package test in `check-ci-package.py` requires the SBOM package array
+    # to be ordered by SPDXID, so emit it in that order here as well instead of
+    # relying on the (name-ordered) Cargo traversal.
+    spdx_packages.sort(key=lambda package: package["SPDXID"])
+
     relationship_set: set[tuple[str, str, str]] = {
-        ("SPDXRef-DOCUMENT", "DESCRIBES", root_spdx_id)
+        ("SPDXRef-DOCUMENT", "DESCRIBES", root_spdx_id),
+        (root_spdx_id, "DEPENDS_ON", derived_id),
     }
     for package_id in reachable:
         for dependency in nodes[package_id]["deps"]:
@@ -558,7 +716,7 @@ def render_spdx(root: Path, exclude_values: list[str] | None = None) -> str:
         "packages": spdx_packages,
         "relationships": relationships,
         "comment": (
-            f"project_license={declared_project_license(root)};"
+            f"project_license={project_license};"
             f"source_tree_sha256={source['source_tree_sha256']};"
             f"license_text_missing_count={len(missing_license_text)};"
             f"asset_license_not_declared_count={len(assets)}"
@@ -580,6 +738,11 @@ def render_notices(root: Path, exclude_values: list[str] | None = None) -> str:
     checksums = lock_checksums(root)
     source = source_snapshot(root, exclude_values or [])
     project_license = declared_project_license(root)
+    project_license_file = declared_project_license_file(root)
+    project_license_note = validate_declared_project_license(
+        root, project_license, project_license_file
+    )
+    project_copyright = declared_project_copyright(root)
     if project_license == "NOASSERTION":
         project_status = [
             "project_license=NOASSERTION",
@@ -592,8 +755,38 @@ def render_notices(root: Path, exclude_values: list[str] | None = None) -> str:
         project_status = [
             f"project_license={project_license}",
             "The project license value above is declared by Cargo.toml.",
+            "The authoritative license text is in LICENSE.",
             "This notice reports that declaration; it does not replace its license text.",
         ]
+        if project_copyright != "NOASSERTION":
+            project_status.append("Copyright attribution is recorded in NOTICE.")
+        if project_license_note:
+            project_status.append(project_license_note)
+    if project_license_file:
+        if project_license == "NOASSERTION":
+            project_status.append(
+                f"Cargo.toml license-file: {project_license_file} (not an SPDX "
+                "license identifier; the SBOM license fields remain "
+                "NOASSERTION)."
+            )
+            if license_file_is_shipped(project_license_file):
+                project_status.append(
+                    "See the license file shipped with this package: "
+                    f"{project_license_file}."
+                )
+            else:
+                project_status.append(
+                    "The license file is declared in Cargo.toml as "
+                    f"{project_license_file}, which is not shipped with this "
+                    "package; see the LICENSE and NOTICE files shipped with "
+                    "this package."
+                )
+        else:
+            project_status.append(
+                f"Cargo.toml license-file: {project_license_file} (not an SPDX "
+                "license identifier; it is additional to the declared license "
+                f"{project_license})."
+            )
     lines = [
         "INKLING THIRD-PARTY NOTICES",
         "===========================",
@@ -617,7 +810,7 @@ def render_notices(root: Path, exclude_values: list[str] | None = None) -> str:
     for package in packages:
         by_name.setdefault(package["name"], []).append(package)
     for label, names in (
-        ("Zorite editor", ("zorite-editor", "zorite-markdown")),
+        ("Zorite Markdown", ("zorite-markdown",)),
         ("Mermaid renderer", ("merman", "merman-unicode-linebreak")),
         ("RaTeX math renderer", ("ratex-parser", "ratex-layout", "ratex-svg")),
     ):
@@ -628,6 +821,12 @@ def render_notices(root: Path, exclude_values: list[str] | None = None) -> str:
                     f"license={package.get('license') or 'NOASSERTION'} "
                     f"repository={package.get('repository') or 'NOASSERTION'}"
                 )
+    lines.append(
+        f"Zorite editor derived portions: zorite-editor "
+        f"{ZORITE_DERIVED_VERSION} license=MIT "
+        f"source={ZORITE_DERIVED_SOURCE} "
+        "(portions copied into src/editor; the crate is no longer a dependency)"
+    )
     lines.extend(
         [
             "",

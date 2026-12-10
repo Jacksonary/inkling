@@ -149,6 +149,11 @@ impl SidebarState {
         self.selected_path.as_deref()
     }
 
+    #[cfg(test)]
+    pub(super) fn is_dir_expanded(&self, path: &Path) -> bool {
+        self.expanded_dirs.contains(path)
+    }
+
     pub(super) fn select(&mut self, path: Option<PathBuf>) {
         self.selected_path = path;
     }
@@ -330,6 +335,9 @@ impl super::Inkling {
             self.dismiss_workspace_picker(window, cx);
             return;
         }
+        if self.reject_uncommitted_deferred_overlay(window, cx) {
+            return;
+        }
         self.sidebar.open_workspace_picker(window.focused(cx));
         self.workspace_picker_items =
             workspace_picker_items(&self.recent_workspaces, self.folder.as_deref());
@@ -408,6 +416,22 @@ impl super::Inkling {
         if next < self.workspace_picker_items.len() {
             self.workspace_picker_scroll.scroll_to_item(next);
         }
+    }
+
+    /// Tab/Shift-Tab must cycle inside the modal workspace picker. The picker
+    /// occludes the window, so letting the root traversal reach the background
+    /// would focus controls hidden behind it and let Enter activate them.
+    pub(super) fn trap_workspace_picker_focus(
+        &mut self,
+        backwards: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.workspace_picker_focus_handles.is_empty() {
+            return false;
+        }
+        self.move_workspace_picker_focus(backwards, window, cx);
+        true
     }
 
     pub(super) fn dismiss_workspace_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -735,7 +759,7 @@ fn workspace_picker_check(checked: bool) -> impl IntoElement {
         |_, _, _| (),
         move |bounds, (), window, _| {
             if checked {
-                zorite_editor::icon::paint_check(window, bounds, 1.5, color.into());
+                crate::editor::icon::paint_check(window, bounds, 1.5, color.into());
             }
         },
     )
@@ -796,7 +820,7 @@ pub(super) fn sidebar_glyph(kind: SidebarRowKind) -> AnyElement {
         SidebarRowKind::Root | SidebarRowKind::Directory => canvas(
             |_, _, _| (),
             move |bounds, (), window, _| {
-                use zorite_editor::icon::{CORNER_14, STROKE_14, paint_round_polyline};
+                use crate::editor::icon::{CORNER_14, STROKE_14, paint_round_polyline};
                 let color = color.into();
                 paint_round_polyline(
                     window,
@@ -822,7 +846,7 @@ pub(super) fn sidebar_glyph(kind: SidebarRowKind) -> AnyElement {
         SidebarRowKind::File => canvas(
             |_, _, _| (),
             move |bounds, (), window, _| {
-                use zorite_editor::icon::{CORNER_14, STROKE_14, paint_round_polyline};
+                use crate::editor::icon::{CORNER_14, STROKE_14, paint_round_polyline};
                 let color = color.into();
                 paint_round_polyline(
                     window,
@@ -878,7 +902,7 @@ fn disclosure_triangle(expanded: bool) -> impl IntoElement {
     canvas(
         |_, _, _| (),
         move |bounds, (), window, _| {
-            zorite_editor::icon::paint_filled_disclosure(
+            crate::editor::icon::paint_filled_disclosure(
                 window,
                 bounds,
                 expanded,
@@ -895,7 +919,7 @@ fn search_glyph() -> AnyElement {
     canvas(
         |_, _, _| (),
         move |bounds, (), window, _| {
-            use zorite_editor::icon::{STROKE_14, paint_circle_stroke, paint_round_polyline};
+            use crate::editor::icon::{STROKE_14, paint_circle_stroke, paint_round_polyline};
             let color = color.into();
             paint_circle_stroke(window, bounds, (6.1, 6.1), 3.5, STROKE_14, color);
             paint_round_polyline(
@@ -919,7 +943,7 @@ fn settings_glyph() -> impl IntoElement {
     canvas(
         |_, _, _| (),
         move |bounds, (), window, _| {
-            use zorite_editor::icon::{STROKE_16, paint_circle_stroke, paint_round_polyline};
+            use crate::editor::icon::{STROKE_16, paint_circle_stroke, paint_round_polyline};
 
             let outline: [(f32, f32); 24] = std::array::from_fn(|index| {
                 let (offset, radius) =
@@ -975,11 +999,26 @@ impl super::Inkling {
     }
 
     pub(super) fn open_sidebar_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Window overlays occlude the sidebar, so their focused inputs would
+        // keep receiving keys while the search field stays invisible. Hand
+        // every occluding surface back before moving focus into the sidebar.
+        if !self.dismiss_deferred_overlays(window, cx) {
+            return;
+        }
+        if self.quick.visible {
+            self.close_quick_open(window, cx);
+        }
         if self.palette_visible {
-            self.toggle_command_palette(window, cx);
+            self.close_command_palette(window, cx);
+        }
+        if self.preferences_visible {
+            self.close_preferences(window, cx);
+        }
+        if self.find.open {
+            self.close_find(window, cx);
         }
         if self.focus_mode {
-            self.toggle_focus_mode(cx);
+            self.toggle_focus_mode(window, cx);
         }
         self.sidebar_visible = true;
         if !self.sidebar.search_open() {
@@ -992,16 +1031,37 @@ impl super::Inkling {
     }
 
     pub(super) fn close_sidebar_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Closing the view must not discard an in-flight Replace All report:
+        // files already written cannot be undone. Use the same cancel path as
+        // Esc and keep the view open until the summary is published.
+        if self.sidebar_search.replace().running() {
+            self.sidebar_search.replace_mut().request_cancel();
+            cx.notify();
+            return;
+        }
         self.sidebar.close_search();
         self.sidebar_search.invalidate();
+        self.sidebar_search.replace_mut().reset();
+        self.sidebar_search
+            .set_filters(String::new(), String::new());
         self.sidebar_search_input
+            .update(cx, |input, cx| input.clear(cx));
+        self.sidebar_include_input
+            .update(cx, |input, cx| input.clear(cx));
+        self.sidebar_exclude_input
+            .update(cx, |input, cx| input.clear(cx));
+        self.sidebar_replace_input
             .update(cx, |input, cx| input.clear(cx));
         // The result view has its own scroll handle. Restore the browse offset
         // explicitly as well as the model snapshot, then resume tree focus.
         if let Some(offset) = self.sidebar_browse_scroll.take() {
             self.sidebar_scroll_handle().set_offset(offset);
         }
-        window.focus(&self.sidebar_focus, cx);
+        if self.sidebar_visible && !self.focus_mode {
+            window.focus(&self.sidebar_focus, cx);
+        } else {
+            self.focus_active_editor(window, cx);
+        }
         cx.notify();
     }
 
@@ -1012,6 +1072,14 @@ impl super::Inkling {
     ) {
         let was_open = self.sidebar.search_open();
         self.sidebar_search.invalidate();
+        // A workspace switch cannot wait for the batch, but resetting its state
+        // would erase the only report of already-written files. Cancel it and
+        // let the completion callback publish the summary.
+        if self.sidebar_search.replace().running() {
+            self.sidebar_search.replace_mut().request_cancel();
+        } else {
+            self.sidebar_search.replace_mut().reset();
+        }
         if !was_open {
             return;
         }
@@ -1517,6 +1585,7 @@ impl super::Inkling {
 
         div()
             .id("sidebar")
+            .track_focus(&self.sidebar_container_focus)
             .flex()
             .flex_col()
             .flex_none()
@@ -1579,6 +1648,7 @@ impl super::Inkling {
                             .child(
                                 div()
                                     .id("workspace-picker-trigger")
+                                    .track_focus(&self.workspace_picker_trigger_focus)
                                     .role(Role::Button)
                                     .aria_label(tr!("切换工作区", "Switch Workspace"))
                                     .aria_expanded(self.sidebar.workspace_picker_open())
@@ -1622,7 +1692,7 @@ impl super::Inkling {
                                         canvas(
                                             |_, _, _| (),
                                             move |bounds, (), window, _| {
-                                                zorite_editor::icon::paint_filled_disclosure(
+                                                crate::editor::icon::paint_filled_disclosure(
                                                     window,
                                                     bounds,
                                                     true,
@@ -1638,6 +1708,7 @@ impl super::Inkling {
                             .child(
                                 div()
                                     .id("sidebar-search-toggle")
+                                    .track_focus(&self.sidebar_search_toggle_focus)
                                     .role(Role::Button)
                                     .aria_label(tr!(
                                         "搜索文件名与正文",
@@ -1920,7 +1991,7 @@ mod tests {
         use gpui::{Modifiers, TestAppContext, size};
 
         let mut app = TestAppContext::single();
-        let (view, cx) = app.add_window_view(|window, cx| Inkling::new(window, cx));
+        let (view, cx) = app.add_window_view(Inkling::new);
         cx.update_window_entity(&view, |app, _, cx| {
             app.sidebar_visible = true;
             app.focus_mode = false;
@@ -1994,7 +2065,7 @@ mod tests {
         std::fs::write(&target, "# Opened from the keyboard\n").unwrap();
 
         let mut app = TestAppContext::single();
-        let (view, mut cx) = app.add_window_view(|window, cx| Inkling::new(window, cx));
+        let (view, cx) = app.add_window_view(Inkling::new);
         cx.update_window_entity(&view, |app, window, cx| {
             app.sidebar_visible = true;
             app.focus_mode = false;
@@ -2019,9 +2090,9 @@ mod tests {
             });
             cx.run_until_parked();
         };
-        draw(&mut cx);
+        draw(cx);
         cx.simulate_keystrokes("down down right down");
-        draw(&mut cx);
+        draw(cx);
         view.read_with(&cx.cx, |app, _| {
             assert_eq!(app.sidebar_rows().len(), 4_502);
             assert_eq!(
@@ -2036,17 +2107,17 @@ mod tests {
         cx.update_window_entity(&view, |app, window, cx| {
             app.reveal_sidebar_path(&parent.join("note-4499.md"), window, cx);
         });
-        draw(&mut cx);
+        draw(cx);
         view.read_with(&cx.cx, |app, _| {
             assert!(app.sidebar_scroll_handle().offset().y < -px(4_000. * TREE_ROW_HEIGHT));
         });
         cx.simulate_keystrokes("up");
-        draw(&mut cx);
+        draw(cx);
         view.read_with(&cx.cx, |app, _| {
             assert_eq!(app.sidebar.selected_path(), Some(target.as_path()));
         });
         cx.simulate_keystrokes("enter");
-        draw(&mut cx);
+        draw(cx);
         cx.update_window_entity(&view, |app, window, cx| {
             assert_eq!(
                 app.active_tab().and_then(|tab| tab.path()),
@@ -2055,7 +2126,7 @@ mod tests {
             app.focus_sidebar_tree(window, cx);
         });
         cx.simulate_keystrokes("left left");
-        draw(&mut cx);
+        draw(cx);
         view.read_with(&cx.cx, |app, _| {
             assert_eq!(app.sidebar.selected_path(), Some(parent.as_path()));
             assert_eq!(app.sidebar_rows().len(), 2);

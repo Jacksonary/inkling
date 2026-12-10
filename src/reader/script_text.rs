@@ -17,11 +17,12 @@ use super::{RichText, mono_font};
 use crate::editor::{InlineMathLine, html_scripts::shape_script_runs, native_wrap::NativeWrap};
 
 type ActivateLink = Rc<dyn Fn(usize, &mut Window, &mut App)>;
+type MeasuredLayout = Rc<RefCell<Option<(Option<Pixels>, Rc<TextLayout>)>>>;
 
 pub(super) struct ScriptText {
     input: Rc<TextInput>,
     activate: ActivateLink,
-    measured: Rc<RefCell<Option<(Option<Pixels>, Rc<TextLayout>)>>>,
+    measured: MeasuredLayout,
     links: Vec<(usize, Bounds<Pixels>)>,
 }
 

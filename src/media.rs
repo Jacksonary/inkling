@@ -1,7 +1,7 @@
 //! Asynchronous native media for the rich editor.
 //!
 //! [`MediaProvider`](crate::editor::MediaProvider) is deliberately synchronous:
-//! Zorite asks for a bitmap while laying out a frame. This provider therefore
+//! Native Rich asks for a bitmap while laying out a frame. This provider
 //! only looks in a small decoded cache and, on a miss, queues bounded work. A
 //! background job reads and renders the asset, decodes it to RGBA, converts the
 //! pixels to GPUI's BGRA layout, and posts a completion back to the UI thread.
@@ -13,7 +13,6 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     fmt,
     future::Future,
-    io::Cursor,
     path::{Path, PathBuf},
     pin::Pin,
     rc::Rc,
@@ -23,7 +22,7 @@ use std::{
 };
 
 use gpui::{App, BackgroundExecutor, RenderImage, Rgba, SharedString, WeakEntity};
-use image::{DynamicImage, ImageDecoder as _, ImageFormat, imageops::FilterType};
+use image::ImageFormat;
 
 use crate::{
     editor::{DiagramPreview, Editor, MediaBitmap, MediaProvider, theme::DocumentPalette},
@@ -32,8 +31,6 @@ use crate::{
         render_asset_themed,
     },
 };
-
-const MATH_INK_BLACK_MAX: u8 = 16;
 
 /// A local image reference as interpreted by both interactive media caches.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -342,10 +339,11 @@ impl NativeMediaProvider {
         let geometry;
         {
             let mut state = lock(&self.inner.state);
-            let theme = kind
-                .is_themed()
-                .then_some(state.theme)
-                .unwrap_or(AssetTheme::Light);
+            let theme = if kind.is_themed() {
+                state.theme
+            } else {
+                AssetTheme::Light
+            };
             let key = MediaKey::new(kind, source, document_path, theme);
             geometry = match state.lookup(&key) {
                 Lookup::Hit(media) => return MediaStatus::Ready(media),
@@ -429,14 +427,6 @@ impl<T: MediaProvider + ?Sized> MediaProvider for Rc<T> {
         (**self).display_math(latex, document_path)
     }
 
-    fn display_math_with_placeholder(
-        &self,
-        latex: &str,
-        document_path: Option<&Path>,
-    ) -> Option<MediaBitmap> {
-        (**self).display_math_with_placeholder(latex, document_path)
-    }
-
     fn mermaid(&self, source: &str, document_path: Option<&Path>) -> Option<MediaBitmap> {
         (**self).mermaid(source, document_path)
     }
@@ -478,15 +468,6 @@ impl MediaProvider for NativeMediaProvider {
             MediaStatus::Ready(media) => Some(media.into_bitmap()),
             MediaStatus::Pending(_) | MediaStatus::Failed(_) => None,
         }
-    }
-
-    fn display_math_with_placeholder(
-        &self,
-        latex: &str,
-        document_path: Option<&Path>,
-    ) -> Option<MediaBitmap> {
-        self.request(MediaKind::Math, latex, document_path)
-            .map(CachedMedia::into_bitmap)
     }
 
     fn mermaid(&self, source: &str, document_path: Option<&Path>) -> Option<MediaBitmap> {
@@ -962,7 +943,7 @@ impl CacheState {
         // Diagram and math consumers receive logical dimensions separately, so
         // a one-pixel transparent raster is enough to reserve their geometry.
         // Images (which are theme-independent today) would need the real pixel
-        // size because Zorite derives their logical size from that raster.
+        // size because Native Rich derives their logical size from that raster.
         let image = Arc::new(transparent_render_image(
             if key.kind == MediaKind::Image {
                 footprint.width
@@ -1120,6 +1101,8 @@ fn decode_asset(
     max_pixels: u64,
     math_ink: Option<[u8; 3]>,
 ) -> Result<DecodedMedia, String> {
+    // Keep the localized format error at this layer, then share the decoder,
+    // EXIF orientation, pixel budget and math-ink recoloring with Reading.
     let format = image::guess_format(&asset.bytes).map_err(decode_image_error)?;
     if !matches!(format, ImageFormat::Png | ImageFormat::Jpeg) {
         return Err(trf!(
@@ -1129,21 +1112,12 @@ fn decode_asset(
         ));
     }
 
-    let mut decoder = image::ImageReader::with_format(Cursor::new(asset.bytes), format)
-        .into_decoder()
+    let decoded = crate::rendering::image_decode::decode_render_asset(&asset, max_pixels, math_ink)
         .map_err(decode_image_error)?;
-    let orientation = decoder.orientation().map_err(decode_image_error)?;
-    let mut decoded = DynamicImage::from_decoder(decoder).map_err(decode_image_error)?;
-    decoded.apply_orientation(orientation);
-    let source_width = decoded.width().max(1);
-    let source_height = decoded.height().max(1);
-    decoded = bound_image_pixels(decoded, max_pixels);
-
-    let mut rgba = decoded.into_rgba8();
-    if let Some(ink) = math_ink {
-        recolor_math_ink(&mut rgba, ink);
-    }
-    for pixel in rgba.chunks_exact_mut(4) {
+    let source_width = decoded.source_width;
+    let source_height = decoded.source_height;
+    let mut rgba = decoded.rgba;
+    for pixel in rgba.as_chunks_mut::<4>().0 {
         // GPUI's RenderImage contract is BGRA while image decodes as RGBA.
         pixel.swap(0, 2);
     }
@@ -1178,32 +1152,6 @@ fn default_math_ink(theme: AssetTheme) -> Option<[u8; 3]> {
             (color.b * 255.).round() as u8,
         ]
     })
-}
-
-fn recolor_math_ink(rgba: &mut image::RgbaImage, ink: [u8; 3]) {
-    for pixel in rgba.pixels_mut() {
-        let [red, green, blue, alpha] = pixel.0;
-        if alpha > 0
-            && red <= MATH_INK_BLACK_MAX
-            && green <= MATH_INK_BLACK_MAX
-            && blue <= MATH_INK_BLACK_MAX
-        {
-            pixel.0 = [ink[0], ink[1], ink[2], alpha];
-        }
-    }
-}
-
-fn bound_image_pixels(image: DynamicImage, max_pixels: u64) -> DynamicImage {
-    let (width, height) = (image.width(), image.height());
-    let pixels = u64::from(width) * u64::from(height);
-    if pixels <= max_pixels || width == 0 || height == 0 {
-        return image;
-    }
-
-    let scale = (max_pixels as f64 / pixels as f64).sqrt();
-    let target_width = ((f64::from(width) * scale).floor() as u32).max(1);
-    let target_height = ((f64::from(height) * scale).floor() as u32).max(1);
-    image.resize_exact(target_width, target_height, FilterType::Triangle)
 }
 
 fn transparent_render_image(width: u32, height: u32) -> RenderImage {
@@ -1345,6 +1293,10 @@ impl fmt::Debug for NativeMediaProvider {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Cursor;
+
+    use image::DynamicImage;
+
     use super::*;
 
     fn png_asset(width: u32, height: u32, pixel_scale: f32) -> RenderAsset {
@@ -1361,6 +1313,39 @@ mod tests {
             bytes: png.into_inner(),
             mime: "image/png",
             pixel_scale,
+            width,
+            height,
+        }
+    }
+
+    fn jpeg_with_orientation(width: u32, height: u32, orientation: u16) -> RenderAsset {
+        let source = DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            width,
+            height,
+            image::Rgba([10, 20, 30, 255]),
+        ));
+        let mut jpeg = Cursor::new(Vec::new());
+        source
+            .write_to(&mut jpeg, ImageFormat::Jpeg)
+            .expect("encode JPEG");
+        let jpeg = jpeg.into_inner();
+
+        // Minimal little-endian EXIF APP1 segment carrying only IFD0 tag 0x0112.
+        let mut exif = vec![0xFF, 0xE1, 0x00, 0x22];
+        exif.extend_from_slice(b"Exif\0\0");
+        exif.extend_from_slice(&[b'I', b'I', 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00]);
+        exif.extend_from_slice(&[0x01, 0x00]);
+        exif.extend_from_slice(&[0x12, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00]);
+        exif.extend_from_slice(&orientation.to_le_bytes());
+        exif.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        let mut bytes = Vec::with_capacity(jpeg.len() + exif.len());
+        bytes.extend_from_slice(&jpeg[..2]);
+        bytes.extend_from_slice(&exif);
+        bytes.extend_from_slice(&jpeg[2..]);
+        RenderAsset {
+            bytes,
+            mime: "image/jpeg",
+            pixel_scale: 1.0,
             width,
             height,
         }
@@ -1406,6 +1391,35 @@ mod tests {
     }
 
     #[test]
+    fn decode_matches_the_shared_reader_pipeline_and_pixel_budget() {
+        let png = png_asset(8, 4, 2.0);
+        let shared =
+            crate::rendering::image_decode::decode_render_asset(&png, 8, None).expect("shared PNG");
+        assert_eq!((shared.source_width, shared.source_height), (8, 4));
+        let media = decode_asset(png, 8, None).expect("media PNG");
+        assert_eq!(
+            image_dimensions(&media.image),
+            (shared.rgba.width(), shared.rgba.height())
+        );
+        assert!(u64::from(shared.rgba.width()) * u64::from(shared.rgba.height()) <= 8);
+
+        // EXIF Rotate90: both paths must measure the oriented 4x8 source.
+        let rotated = jpeg_with_orientation(8, 4, 6);
+        let shared = crate::rendering::image_decode::decode_render_asset(&rotated, 8, None)
+            .expect("shared oriented JPEG");
+        assert_eq!((shared.source_width, shared.source_height), (4, 8));
+        let media = decode_asset(rotated, 8, None).expect("media oriented JPEG");
+        assert_eq!(
+            image_dimensions(&media.image),
+            (shared.rgba.width(), shared.rgba.height())
+        );
+        assert_eq!(
+            (media.logical_width, media.logical_height),
+            (shared.source_width as f32, shared.source_height as f32)
+        );
+    }
+
+    #[test]
     fn dark_math_ink_matches_the_document_body_palette() {
         assert_eq!(default_math_ink(AssetTheme::Light), None);
         let body = Rgba::from(DocumentPalette::for_dark(true).body);
@@ -1430,7 +1444,7 @@ mod tests {
         )
         .expect("RGBA fixture");
         let ink = default_math_ink(AssetTheme::Dark).expect("dark ink");
-        recolor_math_ink(&mut rgba, ink);
+        crate::rendering::image_decode::recolor_math_ink(&mut rgba, ink);
         assert_eq!(rgba.get_pixel(0, 0).0, [ink[0], ink[1], ink[2], 96]);
         assert_eq!(rgba.get_pixel(1, 0).0, [255, 0, 0, 128]);
         assert_eq!(rgba.get_pixel(2, 0).0, [17, 17, 17, 255]);
@@ -1454,7 +1468,9 @@ mod tests {
         .expect("decode themed math");
         let bytes = decoded.image.as_bytes(0).expect("math pixels");
         let has_explicit_red = bytes
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .any(|pixel| pixel[0] < 40 && pixel[1] < 40 && pixel[2] > 150 && pixel[3] > 0);
         assert!(has_explicit_red, "explicit red math ink must be preserved");
     }

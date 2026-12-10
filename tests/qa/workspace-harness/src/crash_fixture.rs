@@ -51,6 +51,10 @@ pub fn read_dirty_draft(data_dir: &Path) -> io::Result<Option<RestoredDraft>> {
     let mut recovery = match workspace::StateStore::at(data_dir).read_recovery_for_startup()? {
         workspace::StartupState::Loaded(None) => return Ok(None),
         workspace::StartupState::Loaded(Some(recovery)) => recovery,
+        // A retired layout is backed up and deliberately not restored. Recovery
+        // snapshots are never retired today, but the startup view is generic;
+        // treat the variant like the app does and report no restored draft.
+        workspace::StartupState::Retired { .. } => return Ok(None),
         workspace::StartupState::Preserved { path, error } => {
             return Err(io::Error::new(
                 error.kind(),

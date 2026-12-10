@@ -21,12 +21,12 @@ use std::{
 use gpui::{
     A11ySubtreeBuilder, App, Bounds, ClipboardEntry, ClipboardItem, ContentMask, Context, Corners,
     CursorStyle, DispatchPhase, Element, ElementId, ElementInputHandler, Entity,
-    EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId, HighlightStyle,
-    Hitbox, HitboxBehavior, InspectorElementId, IntoElement, KeyDownEvent, LayoutId, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, Render, RenderImage,
-    Role, ScrollEvent, ScrollHandle, ShapedLine, SharedString, Style, Subscription, Task,
-    TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine, actions, div, fill,
-    font, point, prelude::*, px, relative, rgb, rgba, size,
+    EntityInputHandler, EventEmitter, FocusHandle, Focusable, Font, GlobalElementId, Hitbox,
+    HitboxBehavior, IndentAdjustment, InspectorElementId, IntoElement, KeyDownEvent, LayoutId,
+    LineFragment, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels,
+    Point, Render, RenderImage, Role, ScrollEvent, ScrollHandle, ShapedLine, SharedString, Style,
+    Subscription, Task, TextAlign, TextRun, TextSystem, UTF16Selection, UnderlineStyle, Window,
+    WrappedLine, actions, div, fill, font, point, prelude::*, px, relative, rgb, rgba, size,
 };
 mod accessibility;
 mod blocks;
@@ -36,6 +36,23 @@ pub(crate) use blocks::{BlockIndex, BlockKind};
 mod callout;
 mod code_card;
 mod fence_entry;
+mod folds;
+use folds::*;
+mod rows;
+use rows::*;
+pub(crate) mod host_types;
+pub(crate) mod icon;
+pub(crate) mod image_drag;
+mod ime;
+mod menus;
+mod prepaint;
+use menus::*;
+use prepaint::*;
+pub(crate) mod inline_script;
+pub(crate) mod list_marker;
+pub(crate) mod list_syntax;
+pub mod prose;
+pub(crate) use host_types::{LINE_HEIGHT_RATIO, Labels, TEXT_COLORS};
 pub(crate) mod html_scripts;
 mod image_resize;
 #[cfg(test)]
@@ -49,6 +66,7 @@ mod native_links;
 mod native_markup;
 pub(crate) mod native_wrap;
 mod rich_policy;
+pub(crate) use rich_policy::SourceForceReason;
 pub(crate) mod scrollbar;
 mod styled_inline;
 pub(crate) mod table_chrome;
@@ -59,33 +77,75 @@ use crate::{
     document::DocumentKind,
     rendering::{AssetKind, AssetTheme, CodeSpan, TokenKind, highlight_code, link_target},
 };
-use theme::{DocumentPalette, effective_is_dark, effective_is_high_contrast};
-use unicode_segmentation::GraphemeCursor;
-use zorite_editor::prose;
+#[cfg(test)]
+use gpui::HighlightStyle;
+use theme::{DocumentPalette, effective_is_high_contrast};
+use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
-use zorite_editor::{
-    Backspace, Bold, Code, Copy, Cut, Delete, DeleteWordLeft, DeleteWordRight, DiagramKind,
-    Dismiss, DocEnd, DocStart, Down, Duplicate, DuplicateLines, EditorEvent as ZoriteEvent,
-    EditorState, End, Home, Indent, Italic, Left, MoveLinesDown, MoveLinesUp, Newline, Outdent,
-    Paste, Redo, Right, SelectAll, SelectDocEnd, SelectDocStart, SelectDown, SelectEnd, SelectHome,
-    SelectLeft, SelectRight, SelectUp, SelectWordLeft, SelectWordRight, ShowCharacterPalette,
-    Strike, SyntaxStyle, Undo, Up, WordLeft, WordRight,
-};
-
-use zorite_editor::list_marker::{UnorderedMarkerGeometry, UnorderedMarkerShape};
+use list_marker::{UnorderedMarkerGeometry, UnorderedMarkerShape};
 
 actions!(editor, [InsertTable, InsertImage, EditTable]);
 
-/// Above this size Rich uses the native surface so no full Zorite copy is held.
-pub const RICH_LIMIT: usize = rich_policy::RICH_BYTE_LIMIT;
+// Editing actions and their `"Editor"` key context now live with the Native
+// editor itself. The names match the action vocabulary hosts and tests use.
+actions!(
+    inkling_editor,
+    [
+        Backspace,
+        Bold,
+        Code,
+        Copy,
+        Cut,
+        Delete,
+        DeleteWordLeft,
+        DeleteWordRight,
+        Dismiss,
+        DocEnd,
+        DocStart,
+        Down,
+        Duplicate,
+        DuplicateLines,
+        End,
+        Home,
+        Indent,
+        Italic,
+        Left,
+        MoveLinesDown,
+        MoveLinesUp,
+        Newline,
+        Outdent,
+        Paste,
+        Redo,
+        Right,
+        SelectAll,
+        SelectDocEnd,
+        SelectDocStart,
+        SelectDown,
+        SelectEnd,
+        SelectHome,
+        SelectLeft,
+        SelectRight,
+        SelectUp,
+        SelectWordLeft,
+        SelectWordRight,
+        ShowCharacterPalette,
+        Strike,
+        Undo,
+        Up,
+        WordLeft,
+        WordRight,
+    ]
+);
+
 const LOCAL_PROSE_MAX_LINES: usize = 64;
 const LOCAL_PROSE_MAX_BYTES: usize = 64 * 1024;
-/// Zorite lays out the whole logical line range on every rich interaction.
-/// Documents above this row cap use the virtualized native rich surface instead.
-#[cfg(test)]
-pub const RICH_LINE_LIMIT: usize = rich_policy::RICH_LINE_LIMIT;
-/// Cap for shaping a single absurdly long source line. Editing is still exact.
-const SHAPE_LINE_LIMIT: usize = 16 * 1024;
+/// Above this size, a clean list/heading Enter defers the full block parse to
+/// the committed worker. Small notes keep the exact synchronous fallback so
+/// harnesses and ordinary editing retain an immediately exact index.
+const DEFER_STRUCTURAL_ENTER_MIN_BYTES: usize = 256 * 1024;
+/// Cap for shaping a single absurdly long source line. Editing is still exact;
+/// documents with such a line are forced to Source so no tail stays hidden.
+const SHAPE_LINE_LIMIT: usize = rich_policy::SHAPE_LINE_LIMIT;
 const PAD_X: f32 = 24.;
 pub(crate) const DOCUMENT_TOP_INSET: f32 = 14.;
 pub(crate) const FOLD_INDICATOR_SIZE: f32 = 16.;
@@ -223,9 +283,9 @@ fn table_submenu_height(view: TableMenuView, has_copy_markdown: bool, with_style
     }
 }
 
-fn format_submenu_height(view: FormatMenuView, with_colors: bool) -> f32 {
+fn format_submenu_height(view: FormatMenuView, with_colors: bool, turn_into_rows: usize) -> f32 {
     match view {
-        FormatMenuView::TurnInto => context_menu_panel_height(turn_into::Kind::MENU.len(), 0, 0),
+        FormatMenuView::TurnInto => context_menu_panel_height(turn_into_rows, 0, 0),
         FormatMenuView::InlineFormat => {
             context_menu_panel_height(5, 0, usize::from(with_colors))
                 + if with_colors {
@@ -451,6 +511,15 @@ enum ThemeAnchorAction {
     Cancel,
 }
 
+/// A viewport position to re-project after estimates are replaced by exact
+/// measurements. `expected_top` lets a real user scroll cancel the correction.
+#[derive(Clone, Copy, Debug)]
+struct PendingViewportAnchor {
+    anchor: ViewportAnchor,
+    expected_top: f32,
+    frames_left: u8,
+}
+
 fn theme_anchor_action(current: f32, expected: f32, target: f32) -> ThemeAnchorAction {
     if (current - expected).abs() > 1. {
         ThemeAnchorAction::Cancel
@@ -461,11 +530,11 @@ fn theme_anchor_action(current: f32, expected: f32, target: f32) -> ThemeAnchorA
     }
 }
 
-/// Which native implementation currently backs [`Mode::Rich`]. This is an
-/// implementation detail, but keeping it explicit prevents silent fallbacks.
+/// The implementation backing [`Mode::Rich`]. Only the virtualized Native
+/// surface remains; the value stays public for diagnostics and integration
+/// probes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RichSurface {
-    Zorite,
     Native,
 }
 
@@ -523,16 +592,6 @@ pub trait MediaProvider: 'static {
     /// caches this result and keeps pending layout geometry separately.
     fn display_math(&self, _latex: &str, _document_path: Option<&Path>) -> Option<MediaBitmap> {
         None
-    }
-
-    /// Zorite reserves layout space from the bitmap dimensions on each frame.
-    /// It can use a transparent stand-in while the new theme's bitmap renders.
-    fn display_math_with_placeholder(
-        &self,
-        latex: &str,
-        document_path: Option<&Path>,
-    ) -> Option<MediaBitmap> {
-        self.display_math(latex, document_path)
     }
 
     fn mermaid(&self, _source: &str, _document_path: Option<&Path>) -> Option<MediaBitmap> {
@@ -707,11 +766,86 @@ fn clamped_typography(size: f32, width: f32) -> Option<Typography> {
     })
 }
 
-/// Bind editing keys. The Source view intentionally reuses Zorite's action
-/// vocabulary and its `"Editor"` key context, so this is the same binding set.
-#[cfg(test)]
+/// Bind editing keys for the Native editor's `"Editor"` key context.
 pub fn bind_keys(cx: &mut App) {
-    zorite_editor::bind_keys(cx);
+    let ctx = Some("Editor");
+    cx.bind_keys([
+        gpui::KeyBinding::new("backspace", Backspace, ctx),
+        gpui::KeyBinding::new("delete", Delete, ctx),
+        gpui::KeyBinding::new("left", Left, ctx),
+        gpui::KeyBinding::new("right", Right, ctx),
+        gpui::KeyBinding::new("up", Up, ctx),
+        gpui::KeyBinding::new("down", Down, ctx),
+        gpui::KeyBinding::new("home", Home, ctx),
+        gpui::KeyBinding::new("end", End, ctx),
+        gpui::KeyBinding::new("shift-left", SelectLeft, ctx),
+        gpui::KeyBinding::new("shift-right", SelectRight, ctx),
+        gpui::KeyBinding::new("shift-up", SelectUp, ctx),
+        gpui::KeyBinding::new("shift-down", SelectDown, ctx),
+        gpui::KeyBinding::new("enter", Newline, ctx),
+        gpui::KeyBinding::new("tab", Indent, ctx),
+        gpui::KeyBinding::new("shift-tab", Outdent, ctx),
+        gpui::KeyBinding::new("cmd-a", SelectAll, ctx),
+        gpui::KeyBinding::new("ctrl-a", SelectAll, ctx),
+        gpui::KeyBinding::new("cmd-c", Copy, ctx),
+        gpui::KeyBinding::new("ctrl-c", Copy, ctx),
+        gpui::KeyBinding::new("cmd-v", Paste, ctx),
+        gpui::KeyBinding::new("ctrl-v", Paste, ctx),
+        gpui::KeyBinding::new("cmd-x", Cut, ctx),
+        gpui::KeyBinding::new("ctrl-x", Cut, ctx),
+        gpui::KeyBinding::new("ctrl-cmd-space", ShowCharacterPalette, ctx),
+        gpui::KeyBinding::new("cmd-z", Undo, ctx),
+        gpui::KeyBinding::new("ctrl-z", Undo, ctx),
+        gpui::KeyBinding::new("cmd-shift-z", Redo, ctx),
+        gpui::KeyBinding::new("ctrl-shift-z", Redo, ctx),
+        gpui::KeyBinding::new("ctrl-y", Redo, ctx),
+        gpui::KeyBinding::new("alt-left", WordLeft, ctx),
+        gpui::KeyBinding::new("alt-right", WordRight, ctx),
+        gpui::KeyBinding::new("alt-shift-left", SelectWordLeft, ctx),
+        gpui::KeyBinding::new("alt-shift-right", SelectWordRight, ctx),
+        // Windows / Linux word motion and editing (Ctrl, where macOS uses Alt).
+        gpui::KeyBinding::new("ctrl-left", WordLeft, ctx),
+        gpui::KeyBinding::new("ctrl-right", WordRight, ctx),
+        gpui::KeyBinding::new("ctrl-shift-left", SelectWordLeft, ctx),
+        gpui::KeyBinding::new("ctrl-shift-right", SelectWordRight, ctx),
+        gpui::KeyBinding::new("alt-backspace", DeleteWordLeft, ctx),
+        gpui::KeyBinding::new("ctrl-backspace", DeleteWordLeft, ctx),
+        gpui::KeyBinding::new("alt-delete", DeleteWordRight, ctx),
+        gpui::KeyBinding::new("ctrl-delete", DeleteWordRight, ctx),
+        gpui::KeyBinding::new("shift-home", SelectHome, ctx),
+        gpui::KeyBinding::new("shift-end", SelectEnd, ctx),
+        gpui::KeyBinding::new("ctrl-home", DocStart, ctx),
+        gpui::KeyBinding::new("ctrl-end", DocEnd, ctx),
+        gpui::KeyBinding::new("ctrl-shift-home", SelectDocStart, ctx),
+        gpui::KeyBinding::new("ctrl-shift-end", SelectDocEnd, ctx),
+        gpui::KeyBinding::new("cmd-b", Bold, ctx),
+        gpui::KeyBinding::new("ctrl-b", Bold, ctx),
+        gpui::KeyBinding::new("cmd-i", Italic, ctx),
+        gpui::KeyBinding::new("ctrl-i", Italic, ctx),
+        gpui::KeyBinding::new("cmd-e", Code, ctx),
+        gpui::KeyBinding::new("ctrl-e", Code, ctx),
+        gpui::KeyBinding::new("cmd-shift-x", Strike, ctx),
+        gpui::KeyBinding::new("ctrl-shift-x", Strike, ctx),
+        gpui::KeyBinding::new("escape", Dismiss, ctx),
+        gpui::KeyBinding::new("cmd-d", Duplicate, ctx),
+        gpui::KeyBinding::new("ctrl-d", Duplicate, ctx),
+        gpui::KeyBinding::new("cmd-shift-d", DuplicateLines, ctx),
+        gpui::KeyBinding::new("ctrl-shift-d", DuplicateLines, ctx),
+        gpui::KeyBinding::new("alt-shift-up", MoveLinesUp, ctx),
+        gpui::KeyBinding::new("alt-shift-down", MoveLinesDown, ctx),
+        // Windows / Linux: Ctrl + Ins, Shift + Ins.
+        gpui::KeyBinding::new("ctrl-insert", Copy, ctx),
+        gpui::KeyBinding::new("shift-delete", Cut, ctx),
+        gpui::KeyBinding::new("shift-insert", Paste, ctx),
+    ]);
+}
+
+/// Menu-class document actions (`InsertTable`, `InsertImage`, `EditTable`) are
+/// bound at the `"Inkling"` root and dispatched to the application commands, so
+/// the menu and keyboard paths behave identically. The legacy `"Editor"`-scoped
+/// bindings are only registered by tests that exercise those actions directly.
+#[cfg(test)]
+pub fn bind_menu_action_keys(cx: &mut App) {
     let ctx = Some("Editor");
     cx.bind_keys([
         gpui::KeyBinding::new("cmd-alt-t", InsertTable, ctx),
@@ -723,6 +857,16 @@ pub fn bind_keys(cx: &mut App) {
     ]);
 }
 
+/// Keep the last `Some` produced by a sequence of optional per-block paint
+/// outputs. A block without an active resize/table surface must not clear one
+/// produced by an earlier block in the same viewport.
+fn keep_last_some<T>(slot: &mut Option<T>, value: Option<T>) {
+    if value.is_some() {
+        *slot = value;
+    }
+}
+
+#[cfg(test)]
 fn rich_line_byte_start(text: &str, line: usize) -> usize {
     if line == 0 {
         return 0;
@@ -735,29 +879,7 @@ fn rich_line_byte_start(text: &str, line: usize) -> usize {
         .unwrap_or(text.len())
 }
 
-#[cfg(test)]
-fn rich_within_limits(byte_len: usize, line_count: usize) -> bool {
-    byte_len <= RICH_LIMIT && line_count <= RICH_LINE_LIMIT
-}
-
-#[cfg(test)]
-fn rich_surface_for_profile(profile: rich_policy::RichProfile) -> RichSurface {
-    match rich_policy::decide(profile).surface {
-        rich_policy::SurfacePreference::Zorite => RichSurface::Zorite,
-        rich_policy::SurfacePreference::Native => RichSurface::Native,
-    }
-}
-
-#[cfg(test)]
-fn preferred_rich_surface(byte_len: usize, line_count: usize) -> RichSurface {
-    rich_surface_for_profile(rich_policy::RichProfile {
-        bytes: byte_len,
-        lines: line_count,
-        ..rich_policy::RichProfile::default()
-    })
-}
-
-/// The Reader and both Rich backends resolve token classes through this one
+/// The Reader and the Native Rich surface resolve token classes through this one
 /// palette. Light colors come from the syntax engine; the darker code card uses
 /// quieter variants that remain legible on the warm charcoal surface.
 pub(crate) fn syntax_token_color(kind: TokenKind, dark: bool) -> gpui::Hsla {
@@ -811,9 +933,10 @@ fn front_matter_prefix_for_lines<'a>(lines: impl IntoIterator<Item = &'a str>) -
 
 fn render_html_enabled_for_lines<'a>(lines: impl IntoIterator<Item = &'a str>) -> bool {
     front_matter_prefix_for_lines(lines)
-        .map_or(true, |prefix| crate::rendering::source_render_html(&prefix))
+        .is_none_or(|prefix| crate::rendering::source_render_html(&prefix))
 }
 
+#[cfg(test)]
 fn rich_code_highlighter(
     language: &str,
     source: &str,
@@ -822,11 +945,11 @@ fn rich_code_highlighter(
     highlight_code(Some(language), source)
         .into_iter()
         .map(|span| {
-            let mut style = HighlightStyle::default();
-            style.color = Some(syntax_token_color(span.kind, dark));
-            if span.kind == TokenKind::Comment {
-                style.font_style = Some(gpui::FontStyle::Italic);
-            }
+            let style = HighlightStyle {
+                color: Some(syntax_token_color(span.kind, dark)),
+                font_style: (span.kind == TokenKind::Comment).then_some(gpui::FontStyle::Italic),
+                ..Default::default()
+            };
             (span.range, style)
         })
         .collect()
@@ -842,39 +965,24 @@ pub(crate) fn mono_font() -> gpui::Font {
     })
 }
 
-fn markdown_style(palette: DocumentPalette) -> SyntaxStyle {
-    let (alert_note, alert_tip, alert_important, alert_warning) = if palette.dark {
-        (0x99e0fc, 0x54c59f, 0x9b79f7, 0xf7cc8f)
-    } else {
-        (0x245f9b, 0x1c5d33, 0x74558d, 0x845d26)
-    };
-    SyntaxStyle {
-        block_label: None,
-        block_label_gen: 0,
-        block_ref_count: None,
-        marker: palette.marker,
-        strikethrough: palette.strikethrough_style(),
-        code: palette.code_text,
-        code_bg: palette.code_inline_bg,
-        link: palette.link,
-        tag: palette.accent,
-        quote: palette.quote_text,
-        alert_note: rgb(alert_note).into(),
-        alert_tip: rgb(alert_tip).into(),
-        alert_important: rgb(alert_important).into(),
-        alert_warning: rgb(alert_warning).into(),
-        alert_caution: palette.error_text,
-        alert_icons: None,
-        rule: palette.rule,
-        mark_bg: palette.highlight_bg,
+/// Colors shared by the Native editor's context menus and popovers.
+struct MenuStyle {
+    popover_bg: gpui::Hsla,
+    popover_border: gpui::Hsla,
+    popover_fg: gpui::Hsla,
+    popover_hover: gpui::Hsla,
+    popover_divider: gpui::Hsla,
+    popover_danger: gpui::Hsla,
+}
+
+fn markdown_style(palette: DocumentPalette) -> MenuStyle {
+    MenuStyle {
         popover_bg: palette.code_block_bg,
         popover_border: palette.table_border,
         popover_fg: palette.body,
         popover_hover: palette.code_inline_bg,
         popover_divider: palette.table_border,
         popover_danger: palette.error_text,
-        mono: mono_font(),
-        property_icon: None,
     }
 }
 
@@ -965,6 +1073,32 @@ fn normalize_selection(a: Pos, b: Pos) -> Span {
     }
 }
 
+/// Source lines a selection covers. A selection ending at column zero of a
+/// later line does not cover that line, matching the usual editor semantics.
+fn selection_line_range(a: Pos, b: Pos) -> Range<usize> {
+    let start = a.min(b);
+    let end = a.max(b);
+    let end_line = if end.col == 0 && end.line > start.line {
+        end.line - 1
+    } else {
+        end.line
+    };
+    start.line..end_line + 1
+}
+
+/// Leading indentation one outdent removes: one tab, or at most two spaces.
+fn indentation_removal(text: &str) -> usize {
+    if text.starts_with('\t') {
+        1
+    } else {
+        text.bytes()
+            .take(2)
+            .take_while(|&byte| byte == b' ')
+            .count()
+    }
+}
+
+#[cfg(test)]
 fn selection_utf16(doc: &LineDoc, anchor: Pos, cursor: Pos) -> (Range<usize>, bool) {
     let selection = normalize_selection(anchor, cursor);
     (
@@ -973,6 +1107,7 @@ fn selection_utf16(doc: &LineDoc, anchor: Pos, cursor: Pos) -> (Range<usize>, bo
     )
 }
 
+#[cfg(test)]
 fn selection_positions_from_utf16(
     doc: &LineDoc,
     range: Range<usize>,
@@ -1031,6 +1166,20 @@ fn step_grapheme(text: &str, col: usize, forward: bool) -> Option<usize> {
     .expect("the complete text slice supplies grapheme context")
 }
 
+/// Byte offset of the caret after swapping the two lines `upper` and `lower`
+/// that begin at `start`. `col` is the caret's byte column in the line it was
+/// on before the move, so it is clamped to the new position of that same line
+/// and always lands on a char boundary.
+fn moved_caret_offset(start: usize, upper: &str, lower: &str, down: bool, col: usize) -> usize {
+    if down {
+        // `upper` moves below `lower`, so the caret follows it there.
+        start + lower.len() + 1 + clamp_col(upper, col)
+    } else {
+        // `lower` moves into `upper`'s old slot at `start`.
+        start + clamp_col(lower, col)
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct Fenwick {
     tree: Vec<usize>,
@@ -1049,7 +1198,7 @@ impl Fenwick {
         for (i, value) in values.enumerate() {
             let i = i + 1;
             self.tree[i] += value;
-            let parent = i + (i & i.wrapping_neg());
+            let parent = i + i.isolate_lowest_one();
             if parent < self.tree.len() {
                 self.tree[parent] += self.tree[i];
             }
@@ -1058,13 +1207,13 @@ impl Fenwick {
 
     fn reset_ones(&mut self, len: usize) {
         self.tree.clear();
-        self.tree.extend((0..=len).map(|i| i & i.wrapping_neg()));
+        self.tree.extend((0..=len).map(|i| i.isolate_lowest_one()));
     }
 
     fn values(&self) -> Vec<usize> {
         let mut values = self.tree[1..].to_vec();
         for i in (1..=values.len()).rev() {
-            let parent = i + (i & i.wrapping_neg());
+            let parent = i + i.isolate_lowest_one();
             if parent <= values.len() {
                 values[parent - 1] -= values[i - 1];
             }
@@ -1080,7 +1229,7 @@ impl Fenwick {
         let mut i = index + 1;
         while i < self.tree.len() {
             self.tree[i] = self.tree[i].wrapping_add_signed(delta);
-            i += i & i.wrapping_neg();
+            i += i.isolate_lowest_one();
         }
     }
 
@@ -1109,70 +1258,6 @@ impl Fenwick {
             step /= 2;
         }
         index.min(self.len().saturating_sub(1))
-    }
-}
-
-/// Source has one indexed entry per visible logical line. Wrap counts are
-/// measured only as lines enter the viewport and retained for vertical lookup.
-#[derive(Default)]
-struct SourceRows {
-    by_line: HashMap<usize, usize>,
-    heights: Fenwick,
-    fold_generation: u64,
-    width: f32,
-    font_size: f32,
-    dirty: bool,
-}
-
-impl SourceRows {
-    fn ensure(&mut self, folds: &FoldLayout, doc: &LineDoc) {
-        let len = folds.visible_len(doc);
-        if self.dirty || self.heights.len() != len || self.fold_generation != folds.generation {
-            self.heights.reset_ones(len);
-            for (&line, &count) in &self.by_line {
-                let row = if folds.spans.is_empty() {
-                    Some(line)
-                } else {
-                    folds.row_of(line)
-                };
-                if let Some(row) = row.filter(|row| *row < len) {
-                    self.heights.add(row, count as isize - 1);
-                }
-            }
-            self.fold_generation = folds.generation;
-            self.dirty = false;
-        }
-    }
-
-    fn edit(&mut self, start: Pos, end: Pos, inserted: &str) {
-        if start.line == end.line && !inserted.contains('\n') {
-            return; // Replace the measured height on the next layout.
-        }
-        let added = inserted.bytes().filter(|byte| *byte == b'\n').count();
-        let removed = end.line - start.line;
-        self.by_line = self
-            .by_line
-            .drain()
-            .filter_map(|(line, count)| {
-                if line < start.line {
-                    Some((line, count))
-                } else if line > end.line {
-                    Some((line - removed + added, count))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        self.dirty = true;
-    }
-
-    fn set(&mut self, line: usize, row: usize, count: usize) -> bool {
-        let old = self.by_line.remove(&line).unwrap_or(1);
-        if count > 1 {
-            self.by_line.insert(line, count);
-        }
-        self.heights.add(row, count as isize - old as isize);
-        count != old
     }
 }
 
@@ -1215,6 +1300,9 @@ struct LineDoc {
     bytes: Fenwick,
     utf16: Fenwick,
     edit_serial: u64,
+    /// Longest stored line in bytes. Kept current on every edit so the Rich
+    /// shaping-cap check stays O(1) instead of walking all lines per keystroke.
+    max_line_len: usize,
 }
 
 impl Default for LineDoc {
@@ -1230,6 +1318,7 @@ impl LineDoc {
             bytes: Fenwick::default(),
             utf16: Fenwick::default(),
             edit_serial: 0,
+            max_line_len: 0,
         };
         doc.rebuild();
         doc
@@ -1249,6 +1338,16 @@ impl LineDoc {
                 .enumerate()
                 .map(|(i, line)| line.utf16 + usize::from(i + 1 < n)),
         );
+        self.recompute_max_line_len();
+    }
+
+    fn recompute_max_line_len(&mut self) {
+        self.max_line_len = self
+            .lines
+            .iter()
+            .map(|line| line.text.len())
+            .max()
+            .unwrap_or(0);
     }
 
     fn line_count(&self) -> usize {
@@ -1307,6 +1406,13 @@ impl LineDoc {
     /// CRLF line ending.
     fn is_commonmark_blank(&self, line: usize) -> bool {
         is_commonmark_blank_text(self.line(line), line + 1 < self.line_count())
+    }
+
+    /// Whether any stored line still carries a CR. Production documents are
+    /// decoded to LF, but raw CRLF fixtures can reach `LineDoc` in tests and
+    /// must keep their byte spelling.
+    fn contains_carriage_return(&self) -> bool {
+        self.lines.iter().any(|line| line.text.contains('\r'))
     }
 
     fn step_grapheme(&self, pos: Pos, forward: bool) -> Pos {
@@ -1418,6 +1524,12 @@ impl LineDoc {
             self.bytes
                 .add(start.line, new_bytes as isize - old_bytes as isize);
             self.utf16.add(start.line, utf16_delta);
+            if new_bytes > self.max_line_len {
+                self.max_line_len = new_bytes;
+            } else if old_bytes == self.max_line_len && new_bytes < old_bytes {
+                // The longest line shrank; the new maximum may now be smaller.
+                self.recompute_max_line_len();
+            }
             return;
         }
 
@@ -1478,455 +1590,6 @@ fn fence_marker(line: &str) -> Option<(u8, usize)> {
         .take_while(|byte| **byte == marker)
         .count();
     (count >= 3).then_some((marker, count))
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct HeadingEntry {
-    line: usize,
-    level: u8,
-    body_start: usize,
-    end: usize,
-}
-
-impl HeadingEntry {
-    fn has_body(self) -> bool {
-        self.body_start < self.end
-    }
-}
-
-/// Use the parser's whole source rows, including a Setext underline, and
-/// resolve section ends independently for each immediate container.
-fn fold_headings(index: &blocks::BlockIndex, disclosures: &[Disclosure]) -> Vec<HeadingEntry> {
-    let mut headings: Vec<HeadingEntry> = Vec::new();
-    let mut open = HashMap::<(Option<blocks::BlockId>, Option<usize>), Vec<usize>>::new();
-    let mut next_disclosure = disclosures.iter().peekable();
-    let mut active_disclosures: Vec<&Disclosure> = Vec::new();
-    for block in index.blocks() {
-        let blocks::BlockKind::Heading(level) = block.kind else {
-            continue;
-        };
-        let line = block.lines.start;
-        while next_disclosure
-            .peek()
-            .is_some_and(|details| details.summary < line)
-        {
-            let details = next_disclosure.next().expect("peeked disclosure");
-            while active_disclosures
-                .last()
-                .is_some_and(|outer| outer.closer <= details.summary)
-            {
-                active_disclosures.pop();
-            }
-            active_disclosures.push(details);
-        }
-        while active_disclosures
-            .last()
-            .is_some_and(|details| details.closer <= line)
-        {
-            active_disclosures.pop();
-        }
-        let disclosure = active_disclosures.last();
-        let end = block
-            .parent
-            .and_then(|id| index.block(id))
-            .map_or(index.line_count(), |parent| parent.lines.end)
-            .min(disclosure.map_or(usize::MAX, |details| details.closer));
-        let stack = open
-            .entry((block.parent, disclosure.map(|details| details.summary)))
-            .or_default();
-        while let Some(&previous) = stack.last() {
-            if headings[previous].level < level {
-                break;
-            }
-            headings[previous].end = headings[previous].end.min(line);
-            stack.pop();
-        }
-        stack.push(headings.len());
-        headings.push(HeadingEntry {
-            line,
-            level,
-            body_start: block.lines.end,
-            end,
-        });
-    }
-    headings
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FoldSpan {
-    heading: usize,
-    level: usize,
-    /// First hidden source line. The heading itself remains visible.
-    start: usize,
-    /// Exclusive end of the hidden section.
-    end: usize,
-}
-
-#[derive(Clone, Debug)]
-struct Disclosure {
-    opener: usize,
-    summary: usize,
-    closer: usize,
-    /// Bytes of the title in the summary line.
-    title: Range<usize>,
-    default_open: bool,
-    open: bool,
-}
-
-// Headings use their Markdown level, while HTML disclosures use zero.
-const CALLOUT_FOLD_LEVEL: usize = usize::MAX;
-
-/// View-only fold state plus a dense visible-row map. The plain document keeps
-/// every source line; painting and hit-testing consult this map instead of
-/// treating a logical source line as a viewport row.
-#[derive(Clone, Debug, Default)]
-struct FoldLayout {
-    folded_heads: BTreeSet<usize>,
-    headings: Vec<HeadingEntry>,
-    disclosures: Vec<Disclosure>,
-    show_disclosures: bool,
-    callouts: Vec<callout::Callout>,
-    show_callouts: bool,
-    callout_caret: Option<usize>,
-    spans: Vec<FoldSpan>,
-    /// Empty means identity (`visible row == source line`).
-    visible: Vec<usize>,
-    line_count: usize,
-    /// Changes whenever the visible source-line map is rebuilt. Native block
-    /// row geometry uses this as a cache key.
-    generation: u64,
-}
-
-impl FoldLayout {
-    fn heading(&self, line: usize) -> Option<HeadingEntry> {
-        let at = self
-            .headings
-            .binary_search_by_key(&line, |heading| heading.line)
-            .ok()?;
-        Some(self.headings[at])
-    }
-
-    fn index_headings(&mut self, doc: &LineDoc, blocks: &blocks::BlockIndex) {
-        self.headings = fold_headings(blocks, &self.disclosures);
-        self.callouts = blocks.callouts().to_vec();
-        self.line_count = doc.line_count();
-        // New candidates alone do not change the viewport mapping. Keep the
-        // geometry that a plain paragraph splice has already rebased.
-        if !self.folded_heads.is_empty()
-            || !self.spans.is_empty()
-            || (self.show_disclosures && !self.disclosures.is_empty())
-            || (self.show_callouts && !self.callouts.is_empty())
-        {
-            self.rebuild(doc);
-        }
-    }
-
-    fn show_callouts(&mut self, doc: &LineDoc, enabled: bool, caret: Option<usize>) -> bool {
-        if self.show_callouts == enabled && self.callout_caret == caret {
-            return false;
-        }
-        let old_caret = self.callout_caret;
-        let was_enabled = self.show_callouts;
-        self.show_callouts = enabled;
-        self.callout_caret = caret;
-        let changed = self.callouts.iter().any(|callout| {
-            let hides_body = |enabled, caret: Option<usize>| {
-                enabled
-                    && callout.folded
-                    && callout.header + 1 < callout.end
-                    && caret.is_none_or(|line| !(callout.header..callout.end).contains(&line))
-            };
-            hides_body(was_enabled, old_caret) != hides_body(enabled, caret)
-        });
-        if changed {
-            self.rebuild(doc);
-        }
-        changed
-    }
-
-    fn rebuild(&mut self, doc: &LineDoc) {
-        self.generation = self.generation.wrapping_add(1);
-        self.line_count = doc.line_count();
-        let headings = &self.headings;
-        self.folded_heads.retain(|line| {
-            headings
-                .binary_search_by_key(line, |heading| heading.line)
-                .is_ok_and(|index| headings[index].has_body())
-        });
-        let mut spans: Vec<_> = self
-            .headings
-            .iter()
-            .filter(|heading| self.folded_heads.contains(&heading.line))
-            .map(|heading| FoldSpan {
-                heading: heading.line,
-                level: usize::from(heading.level),
-                start: heading.body_start,
-                end: heading.end,
-            })
-            .collect();
-        if self.show_disclosures {
-            for details in &self.disclosures {
-                if details.opener < details.summary {
-                    spans.push(FoldSpan {
-                        heading: details.summary,
-                        level: 0,
-                        start: details.opener,
-                        end: details.summary,
-                    });
-                }
-                spans.push(FoldSpan {
-                    heading: details.summary,
-                    level: 0,
-                    start: if details.open {
-                        details.closer
-                    } else {
-                        details.summary + 1
-                    },
-                    end: details.closer + 1,
-                });
-            }
-        }
-        if self.show_callouts {
-            spans.extend(self.callouts.iter().filter_map(|callout| {
-                (callout.folded
-                    && callout.header + 1 < callout.end
-                    && self
-                        .callout_caret
-                        .is_none_or(|line| !(callout.header..callout.end).contains(&line)))
-                .then_some(FoldSpan {
-                    heading: callout.header,
-                    level: CALLOUT_FOLD_LEVEL,
-                    start: callout.header + 1,
-                    end: callout.end,
-                })
-            }));
-        }
-        if spans.is_empty() {
-            self.spans.clear();
-            self.visible.clear();
-            return;
-        }
-        spans.sort_unstable_by_key(|span| (span.start, span.end));
-        self.spans = spans;
-
-        let mut visible = Vec::with_capacity(doc.line_count());
-        let mut span = 0usize;
-        let mut line = 0usize;
-        while line < doc.line_count() {
-            while span < self.spans.len() && self.spans[span].end <= line {
-                span += 1;
-            }
-            if let Some(hidden) = self.spans.get(span)
-                && hidden.start <= line
-                && line < hidden.end
-            {
-                line = hidden.end;
-                continue;
-            }
-            visible.push(line);
-            line += 1;
-        }
-        self.visible = visible;
-    }
-
-    fn clear(&mut self) {
-        self.generation = self.generation.wrapping_add(1);
-        self.folded_heads.clear();
-        self.headings.clear();
-        self.disclosures.clear();
-        self.callouts.clear();
-        self.show_callouts = false;
-        self.callout_caret = None;
-        self.spans.clear();
-        self.visible.clear();
-        self.line_count = 0;
-    }
-
-    fn folded(&self, line: usize) -> bool {
-        self.folded_heads.contains(&line)
-    }
-
-    fn span_containing(&self, line: usize) -> Option<FoldSpan> {
-        self.spans
-            .iter()
-            .copied()
-            .find(|span| span.start <= line && line < span.end)
-    }
-
-    fn visible_len(&self, doc: &LineDoc) -> usize {
-        if self.spans.is_empty() {
-            doc.line_count()
-        } else {
-            self.visible.len()
-        }
-    }
-
-    fn line_at(&self, doc: &LineDoc, visible_row: usize) -> Option<usize> {
-        if self.spans.is_empty() {
-            (visible_row < doc.line_count()).then_some(visible_row)
-        } else {
-            self.visible.get(visible_row).copied()
-        }
-    }
-
-    fn row_of(&self, line: usize) -> Option<usize> {
-        if self.spans.is_empty() {
-            (line < self.line_count).then_some(line)
-        } else {
-            self.visible.binary_search(&line).ok()
-        }
-    }
-
-    fn nearest_visible_line(&self, doc: &LineDoc, line: usize) -> usize {
-        let visible_len = self.visible_len(doc);
-        if visible_len == 0 {
-            return 0;
-        }
-        if self.spans.is_empty() {
-            return line.min(visible_len - 1);
-        }
-        let mut row = self.row_of(line).unwrap_or_else(|| {
-            self.visible
-                .partition_point(|visible| *visible < line)
-                .min(visible_len - 1)
-        });
-        row = row.min(visible_len - 1);
-        self.line_at(doc, row).unwrap_or(0)
-    }
-
-    fn unfold_line(&mut self, doc: &LineDoc, line: usize) -> bool {
-        let mut changed = false;
-        for span in self.spans.iter().filter(|span| {
-            span.level != 0
-                && span.level != CALLOUT_FOLD_LEVEL
-                && span.start <= line
-                && line < span.end
-        }) {
-            changed |= self.folded_heads.remove(&span.heading);
-        }
-        if self.show_disclosures {
-            for details in &mut self.disclosures {
-                if !details.open && (details.summary + 1..details.closer).contains(&line) {
-                    details.open = true;
-                    changed = true;
-                }
-            }
-        }
-        if changed {
-            self.rebuild(doc);
-        }
-        changed
-    }
-
-    /// Expand every heading or disclosure whose hidden lines overlap the
-    /// inclusive source-line range. A keyboard edit of a selection must not
-    /// replace bytes the viewport is hiding, including when only the middle of
-    /// the selection is folded.
-    fn unfold_overlapping(&mut self, doc: &LineDoc, start: usize, end: usize) -> bool {
-        let mut headings = BTreeSet::new();
-        let mut disclosures = BTreeSet::new();
-        for span in self.spans.iter().filter(|span| {
-            span.level != CALLOUT_FOLD_LEVEL && span.start <= end && span.end > start
-        }) {
-            if span.level == 0 {
-                disclosures.insert(span.heading);
-            } else {
-                headings.insert(span.heading);
-            }
-        }
-        let mut changed = false;
-        for heading in headings {
-            changed |= self.folded_heads.remove(&heading);
-        }
-        for details in &mut self.disclosures {
-            if disclosures.contains(&details.summary) && !details.open {
-                details.open = true;
-                changed = true;
-            }
-        }
-        if changed {
-            self.rebuild(doc);
-        }
-        changed
-    }
-
-    fn overlaps_hidden_lines(&self, start: usize, end: usize) -> bool {
-        self.spans
-            .iter()
-            .any(|span| span.level != CALLOUT_FOLD_LEVEL && span.start <= end && span.end > start)
-    }
-
-    fn disclosure_summary(&self, line: usize) -> Option<&Disclosure> {
-        self.disclosures
-            .binary_search_by_key(&line, |details| details.summary)
-            .ok()
-            .map(|index| &self.disclosures[index])
-    }
-
-    fn is_disclosure_boundary(&self, pos: Pos, doc: &LineDoc, backwards: bool) -> bool {
-        if !self.show_disclosures {
-            return false;
-        }
-        if let Some(details) = self.disclosure_summary(pos.line) {
-            return if backwards {
-                pos.col <= details.title.start
-            } else {
-                pos.col >= details.title.end
-            };
-        }
-        let neighbor = if backwards && pos.col == 0 {
-            pos.line.checked_sub(1)
-        } else if !backwards && pos.col == doc.line(pos.line).len() {
-            Some(pos.line + 1)
-        } else {
-            None
-        };
-        neighbor.is_some_and(|line| {
-            self.disclosure_summary(line).is_some()
-                || self
-                    .spans
-                    .iter()
-                    .any(|span| span.level == 0 && (span.start..span.end).contains(&line))
-        })
-    }
-}
-
-fn disclosures_for_source(
-    doc: &LineDoc,
-    source: &str,
-    disclosures: &[crate::rendering::SourceDisclosure],
-) -> Vec<Disclosure> {
-    disclosures
-        .iter()
-        .filter_map(|details| {
-            let opener = doc.pos_of_byte(details.opener.start).line;
-            let header = source.get(details.opener.clone())?;
-            let lower = header.to_ascii_lowercase();
-            let summary_tag = lower.find("<summary");
-            let (summary, title) = if let Some(start) = summary_tag {
-                let content = start + header[start..].find('>')? + 1;
-                let end = content + lower[content..].find("</summary")?;
-                let start_pos = doc.pos_of_byte(details.opener.start + content);
-                let end_pos = doc.pos_of_byte(details.opener.start + end);
-                if start_pos.line != end_pos.line {
-                    return None;
-                }
-                (start_pos.line, start_pos.col..end_pos.col)
-            } else {
-                let end = doc.line(opener).len();
-                (opener, end..end)
-            };
-            let closer = doc.pos_of_byte(details.closer.start).line;
-            (closer > summary).then_some(Disclosure {
-                opener,
-                summary,
-                closer,
-                title,
-                default_open: details.open,
-                open: details.open,
-            })
-        })
-        .collect()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2068,7 +1731,8 @@ fn native_list_prefix_at(
     blocks: &blocks::BlockIndex,
     line: usize,
 ) -> Option<NativeListPrefix> {
-    if line >= doc.line_count()
+    if blocks.source_len() != doc.total_bytes()
+        || line >= doc.line_count()
         || blocks
             .kind_at_line(line, blocks::BlockKind::is_code)
             .is_some()
@@ -2104,8 +1768,11 @@ fn native_list_prefix_at(
             item_line: item.lines.start,
         });
     }
-    let indent = marker.checked_sub(line_start)?.min(text.len());
-    let suffix = &text[indent..];
+    let mut indent = marker.checked_sub(line_start)?.min(text.len());
+    while indent > 0 && !text.is_char_boundary(indent) {
+        indent -= 1;
+    }
+    let suffix = text.get(indent..)?;
     let marker_end = (suffix.bytes().take_while(u8::is_ascii_digit).count() + 1).min(suffix.len());
     let prefix_len = indent
         + marker_end
@@ -2156,6 +1823,9 @@ fn native_list_item_display_prefix(
     blocks: &blocks::BlockIndex,
     line: usize,
 ) -> String {
+    if blocks.source_len() != doc.total_bytes() {
+        return String::new();
+    }
     let text = doc.line(line);
     let quote_end = native_markup::quote_prefixes(text)
         .last()
@@ -2168,10 +1838,13 @@ fn native_list_item_display_prefix(
         if let Some(number) = prefix.number {
             format!(
                 "{}{number}. ",
-                &text[quote_end..prefix.indent.max(quote_end)]
+                text.get(quote_end..prefix.indent.max(quote_end))
+                    .unwrap_or_default()
             )
         } else {
-            text[quote_end..prefix.prefix_len.max(quote_end)].to_owned()
+            text.get(quote_end..prefix.prefix_len.max(quote_end))
+                .unwrap_or_default()
+                .to_owned()
         }
     } else {
         String::new()
@@ -2181,6 +1854,11 @@ fn native_list_item_display_prefix(
 /// Cheap marker heuristic for a same-line edit. Visual payloads are rebuilt
 /// when a line gains/loses the marker that can create or remove them; ordinary
 /// prose typing only rebases byte ranges.
+///
+/// Inline `$`, `[` and `|` edits are deliberately *not* structural here. The
+/// local block rebase can shift their existing spans, and a newly completed
+/// formula/link/table is picked up by the deferred committed parser instead of
+/// synchronously re-parsing the whole note on the UI thread.
 fn block_marker_changed(before: &str, after: &str, lf_terminated: bool) -> bool {
     if before == after {
         return false;
@@ -2198,37 +1876,58 @@ fn block_marker_changed(before: &str, after: &str, lf_terminated: bool) -> bool 
         || list_marker_signature(before) != list_marker_signature(after)
         || structural_indent(before) != structural_indent(after)
         || thematic_marker(before) != thematic_marker(after)
-        || before.contains('[')
-        || after.contains('[')
         || native_markup::quote_prefixes(before) != native_markup::quote_prefixes(after)
         || [before, after]
             .iter()
             .any(|line| line.trim_start().starts_with('>') && line.contains("[!"))
+        || fence_marker(before) != fence_marker(after)
+        || html_container_shape(before) != html_container_shape(after)
+        || reference_definition_shape(before) != reference_definition_shape(after)
     {
         return true;
     }
-    let shape = |line: &str| {
-        (
-            line.contains("```") || line.contains("~~~"),
-            line.contains('$'),
-            line.contains("![") || line.contains("![["),
-            line.matches('|').count(),
-            line.contains("<table")
-                || line.contains("<div")
-                || line.contains("<img")
-                || (line.contains('<') && {
-                    let lower = line.to_ascii_lowercase();
-                    lower.contains("details") || lower.contains("summary")
-                }),
-        )
-    };
-    // Once a marker is present, keep parsing that line while it is being
-    // completed. This intentionally gives exact block semantics to rare visual
-    // syntax at the cost of a small parse on those lines; ordinary prose does
-    // not enter this branch.
-    let before = shape(before);
-    let after = shape(after);
-    before != after || after.0 || after.1 || after.2 || after.3 > 0 || after.4
+    before.contains("![") != after.contains("![")
+}
+
+/// Inline delimiter edits that can add or remove math/link/table spans. The
+/// same-line rebase keeps existing spans aligned; the deferred committed
+/// parser adds or removes the payload off the UI thread.
+fn inline_marker_edit_may_change(
+    before: &str,
+    after: &str,
+    replaced: Range<usize>,
+    inserted: &str,
+) -> bool {
+    if before == after {
+        return false;
+    }
+    let removed = before.get(replaced).unwrap_or("");
+    inserted
+        .chars()
+        .chain(removed.chars())
+        .any(|ch| matches!(ch, '$' | '[' | ']' | '|'))
+}
+
+/// A line that starts a reference/footnote definition changes line ownership
+/// (and can remove a container), unlike an ordinary `[` typed into prose.
+fn reference_definition_shape(line: &str) -> Option<usize> {
+    let line = line.trim_start_matches([' ', '\t']);
+    let rest = line.strip_prefix('[')?;
+    let close = rest.find(']')?;
+    (rest.as_bytes().get(close + 1) == Some(&b':')).then_some(close)
+}
+
+/// Raw HTML containers tracked by the block parser. Compare presence rather
+/// than treating every keystroke on a line that already contains one as a
+/// structural change.
+fn html_container_shape(line: &str) -> bool {
+    line.contains("<table")
+        || line.contains("<div")
+        || line.contains("<img")
+        || (line.contains('<') && {
+            let lower = line.to_ascii_lowercase();
+            lower.contains("details") || lower.contains("summary")
+        })
 }
 
 /// An edit hint only. Exact heading recognition comes from the block parser.
@@ -2237,7 +1936,7 @@ fn heading_marker_shape(line: &str) -> (Option<usize>, Option<u8>) {
         .last()
         .map_or(0, |range| range.end);
     let line = &line[quoted..];
-    let body = zorite_editor::list_prefix(line)
+    let body = list_syntax::list_prefix(line)
         .map_or(line, |(prefix, ..)| &line[prefix..])
         .trim_start_matches('\u{feff}')
         .trim();
@@ -2303,13 +2002,84 @@ fn plain_prose_character(ch: char) -> bool {
         )
 }
 
+/// `LineDoc` stores LF; user-entered CRLF and lone CR must be normalized at
+/// every write entry. Pasting or committing IME text with `\r` would otherwise
+/// embed it in line content, skewing save bytes, columns, find results and
+/// undo. File line-ending style is restored by `Document` on save, so editor
+/// transactions always speak LF.
+fn normalized_editor_newlines(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains('\r') {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut normalized = String::with_capacity(text.len());
+    let mut characters = text.chars().peekable();
+    while let Some(character) = characters.next() {
+        if character == '\r' {
+            if characters.peek() == Some(&'\n') {
+                characters.next();
+            }
+            normalized.push('\n');
+        } else {
+            normalized.push(character);
+        }
+    }
+    std::borrow::Cow::Owned(normalized)
+}
+
+/// A row created by splitting an existing paragraph line may only continue the
+/// same paragraph. Reject every first byte that CommonMark (or this renderer's
+/// block extensions) can interpret as a new container, leaf or setext/table
+/// delimiter when it lands at a source row start.
+fn paragraph_continuation_row(text: &str) -> bool {
+    let text = text.strip_suffix('\r').unwrap_or(text);
+    let text = text.trim_start_matches([' ', '\t']);
+    let Some(first) = text.chars().next() else {
+        return false;
+    };
+    if matches!(
+        first,
+        '#' | '>'
+            | '-'
+            | '*'
+            | '+'
+            | '_'
+            | '='
+            | '~'
+            | '`'
+            | '|'
+            | '<'
+            | '['
+            | ':'
+            | '$'
+            | '!'
+            | '%'
+    ) {
+        return false;
+    }
+    if first.is_ascii_digit() {
+        let rest = text.trim_start_matches(|ch: char| ch.is_ascii_digit());
+        if rest.starts_with('.') || rest.starts_with(')') {
+            return false;
+        }
+    }
+    true
+}
+
+/// Inline constructs whose parsed representation can gain a cross-line record
+/// when a soft break is inserted (or lose one when it is removed). The block
+/// rebase cannot synthesize those records, so the edited row stays on the exact
+/// parser path when any such delimiter is present.
+fn paragraph_soft_break_row_is_inert(line: &str) -> bool {
+    !line.contains(['$', '~', '`', '<', '[', ']', '!'])
+}
+
 /// Recognize ordinary text after unchanged list/task or ATX heading syntax.
 /// The returned offset does not include any content.
 fn plain_body_start(line: &str) -> usize {
     if let Some(heading) = native_markup::heading_prefix(line, 0) {
         return heading.end;
     }
-    let Some((marker, ..)) = zorite_editor::list_prefix(line) else {
+    let Some((marker, ..)) = list_syntax::list_prefix(line) else {
         return 0;
     };
     let remainder = &line[marker..];
@@ -2421,7 +2191,7 @@ fn list_marker_signature(line: &str) -> Option<&str> {
     let quoted = native_markup::quote_prefixes(line)
         .last()
         .map_or(0, |range| range.end);
-    let (prefix_len, ..) = zorite_editor::list_prefix(&line[quoted..])?;
+    let (prefix_len, ..) = list_syntax::list_prefix(&line[quoted..])?;
     line.get(..quoted + prefix_len)
 }
 
@@ -2470,13 +2240,10 @@ impl NativeCodeHighlights {
     }
 
     fn spans_for_line(&self, line: usize) -> Option<&[CodeSpan]> {
-        let Some(block) = self
+        let block = self
             .entries
             .values()
-            .find(|block| block.lines.contains_key(&line))
-        else {
-            return None;
-        };
+            .find(|block| block.lines.contains_key(&line))?;
         block.lines.get(&line).map(Vec::as_slice)
     }
 
@@ -2616,33 +2383,36 @@ fn native_fence_closes(opener: &str, line: &str) -> bool {
 }
 
 /// One table row in the in-document Native Rich cell editor. Cell ranges are
-/// local to the table block; the source text remains in `LineDoc`.
+/// local to the table block; the source text remains in `LineDoc`. The table
+/// geometry itself stays canonical in `NativeBlocks`, so a typed cell edit
+/// never has to clone the complete table just to shift one row.
 #[derive(Clone, Debug)]
 struct InlineTable {
     block_id: blocks::BlockId,
     first_line: usize,
-    table: Arc<native_blocks::PreviewTable>,
     selected_row: usize,
     selected_column: usize,
 }
 
 impl InlineTable {
-    fn cell_range(&self, doc: &LineDoc, row: usize, column: usize) -> Option<Range<usize>> {
-        let source_row = self.table.rows.get(row)?;
-        if column >= self.table.columns {
+    fn cell_range(
+        &self,
+        doc: &LineDoc,
+        table: &native_blocks::PreviewTable,
+        row: usize,
+        column: usize,
+    ) -> Option<Range<usize>> {
+        let source_row = table.rows.get(row)?;
+        if column >= table.columns {
             return None;
         }
         let line = self.first_line + source_row.line_offset;
         let line_start = doc.line_byte_start(line);
-        let cell = self.table.cell(row, column).cloned().unwrap_or_else(|| {
+        let cell = table.cell(row, column).cloned().unwrap_or_else(|| {
             let at = doc.line(line).trim_ascii_end().len();
             at..at
         });
         Some((line_start + cell.start)..(line_start + cell.end))
-    }
-
-    fn rebase_edit(&mut self, row: usize, edit: Range<usize>, inserted_len: usize) {
-        Arc::make_mut(&mut self.table).rebase_row_edit(row, edit, inserted_len);
     }
 }
 
@@ -2727,7 +2497,6 @@ struct EditRecord {
     selection_before: (Pos, Pos),
     selection_after: (Pos, Pos),
     kind: EditKind,
-    zorite_draft: Option<(Option<usize>, Option<usize>)>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2742,11 +2511,11 @@ fn merge_edit(last: &mut EditRecord, edit: EditRecord, doc: &LineDoc) -> bool {
         || edit.inserted.contains('\n')
         || last.removed.contains('\n')
         || last.inserted.contains('\n')
-        || edit.zorite_draft.is_some() != last.zorite_draft.is_some()
     {
         return false;
     }
-    let merged = match (last.kind, edit.kind) {
+
+    match (last.kind, edit.kind) {
         (EditKind::Typing, EditKind::Typing)
             if last.removed.is_empty() && edit.removed.is_empty() =>
         {
@@ -2778,25 +2547,14 @@ fn merge_edit(last: &mut EditRecord, edit: EditRecord, doc: &LineDoc) -> bool {
             }
         }
         (EditKind::Delete, EditKind::Delete)
-            if last.inserted.is_empty() && edit.inserted.is_empty() =>
+            if last.inserted.is_empty() && edit.inserted.is_empty() && edit.pos == last.pos =>
         {
-            if edit.pos == last.pos {
-                last.removed.push_str(&edit.removed);
-                last.selection_after = edit.selection_after;
-                true
-            } else {
-                false
-            }
+            last.removed.push_str(&edit.removed);
+            last.selection_after = edit.selection_after;
+            true
         }
         _ => false,
-    };
-    if merged
-        && let (Some((_, after)), Some((_, next_after))) =
-            (&mut last.zorite_draft, edit.zorite_draft)
-    {
-        *after = next_after;
     }
-    merged
 }
 
 #[cfg(test)]
@@ -3035,6 +2793,10 @@ struct ViewRow {
     list_marker: Option<ListMarker>,
     /// This row paints a media/table surface instead of source text.
     collapsed_surface: bool,
+    /// Wiki links, tags and bare URLs the pointer surface exposes on this row.
+    /// Accessibility reuses the same projection so its tree cannot drift from
+    /// what a mouse can actually activate.
+    prose_links: Vec<MarkdownTarget>,
 }
 
 impl ViewRow {
@@ -3253,53 +3015,23 @@ pub struct Editor {
     /// cancels the previous timer, so input can restart the phase without
     /// accumulating render loops.
     caret_blink_visible: bool,
+    /// Whether the caret row was painted before the edit currently funneling
+    /// through `after_source_edit`; adopt/edit clamps must not unfold a
+    /// PreservePointer fold whose caret was already hidden.
+    edit_caret_was_visible: bool,
     caret_blink_active: bool,
     caret_blink_task: Option<Task<()>>,
     _focus_subscriptions: Vec<Subscription>,
     _window_activation_subscription: Option<Subscription>,
 
-    rich: Entity<EditorState>,
-    _rich_events: Subscription,
     rich_available: bool,
-    #[cfg(test)]
-    compare_zorite: bool,
     rich_surface: RichSurface,
-    /// Appearance used by the current Zorite syntax style. Kept separate from
-    /// the source canvas palette so a system/appearance change can refresh the
-    /// child editor once without rebuilding the document.
-    rich_dark: bool,
-    rich_high_contrast: bool,
-    /// Shared with Zorite's `'static` highlighter callback so an appearance
-    /// change re-colors code without replacing the callback.
-    rich_code_dark: Rc<Cell<bool>>,
-    /// Shared with Zorite's raw-HTML image callback. Updated from the current
-    /// exact source, including YAML `render_html: false`.
+    /// Shared with the raw-HTML image preview projection. Updated from the
+    /// current exact source, including YAML `render_html: false`.
     html_image_preview_enabled: Rc<Cell<bool>>,
-    /// One structural scan per loaded revision, shared by Rich entry and
-    /// diagnostics. Ordinary typing only invalidates this cache.
-    rich_profile: Option<rich_policy::RichProfile>,
-    /// A fold request from a small Zorite document switches to the native Rich
-    /// surface; keep that choice until the document is reloaded.
-    force_native_rich: bool,
-    /// Suppresses mirroring while a shared transaction is written to both
-    /// Zorite and `doc`.
-    applying_shared_edit: bool,
-    /// Exact source selection written by a programmatic Zorite operation.
-    /// Zorite 0.11.7 cannot install an arbitrary range, so this carries the
-    /// range and direction across a mode switch until a real user selection
-    /// event supersedes it.
-    rich_selection_fallback: Option<(Range<usize>, bool)>,
-    /// SelectionChanged effects queued by our own Zorite caret writes. GPUI
-    /// flushes them later, so consuming their count prevents them from
-    /// invalidating the exact selection installed by the same operation.
-    programmatic_rich_selection_events: usize,
-    initializing_rich_selection: bool,
-    rich_scroll: ScrollHandle,
-    viewport_restore_generation: u64,
-    /// Screen bounds of Zorite's measured content element from the last
-    /// prepaint. Clicks inside it stay with Zorite's own protected handlers;
-    /// only the surrounding scroll viewport is forwarded by the host.
-    last_zorite_text_bounds: Option<Bounds<Pixels>>,
+    /// One-shot reason a Rich request had to stay in Source. Cleared on every
+    /// load and consumed by [`Self::take_source_force_reason`].
+    source_force_reason: Option<SourceForceReason>,
 
     anchor: Pos,
     cursor: Pos,
@@ -3325,14 +3057,26 @@ pub struct Editor {
 
     scroll_y: f32,
     scroll_x: f32,
+    /// Shared text system used to estimate off-screen soft wraps without a
+    /// window argument. Estimating from the same system keeps Source and Rich
+    /// guesses aligned with the paint pass.
+    text_system: Arc<TextSystem>,
     source_rows: SourceRows,
     reveal_source_caret: bool,
     reveal_native_rich_caret: bool,
     row_height: f32,
     typography: Typography,
+    /// Font family/weight/style currently used by the Rich surface. Entering
+    /// the layout key makes an estimate cache built for a different family
+    /// invalid, even when the size and width are unchanged.
+    native_font: Font,
     folds: FoldLayout,
     typewriter: bool,
     last_viewport: Option<(f32, f32)>,
+    /// Re-apply a captured viewport position for a couple of frames after a
+    /// width/font change. The first layout only has estimates; paint feedback
+    /// may then replace them with exact measurements.
+    pending_viewport_anchor: Option<PendingViewportAnchor>,
     last_rows: Vec<ViewRow>,
     /// Source revision and the selection used to decide which markup to show.
     last_visual_input: Option<(u64, Pos, Pos)>,
@@ -3341,8 +3085,11 @@ pub struct Editor {
     external_drop_paint: Option<(u64, Mode, Option<RichSurface>)>,
 
     find_query: String,
+    find_options: FindOptions,
     find_matches: Vec<Range<usize>>,
     find_active: Option<usize>,
+    /// Document revision the cached `find_matches` byte ranges describe.
+    find_revision: u64,
     document_path: Option<PathBuf>,
     document_kind: DocumentKind,
     media_provider: Option<Rc<dyn MediaProvider>>,
@@ -3363,6 +3110,18 @@ pub struct Editor {
     callout_paint_scroll: f32,
     blocks: blocks::BlockIndex,
     blocks_dirty: bool,
+    /// A deferred edit changed block structure (fence/list/setext/table
+    /// markers or line topology). Adopt must drop line-keyed wrap estimates
+    /// even when the net line count happens to match.
+    deferred_structure: bool,
+    /// The deferred edit changed line topology (newline insertion/deletion or
+    /// equal-line multi-line replacement). Only then does painting fall back
+    /// to uniform source rows; same-line marker reclassification keeps visual
+    /// paint with byte-offset guards.
+    deferred_topology: bool,
+    /// Viewport captured at the defer key, before uniform pure-text geometry
+    /// can reinterpret scroll_y.
+    pending_defer_viewport: Option<ViewportAnchor>,
     /// Exact committed source from which the currently owned index was built.
     /// This does not keep an old revision or its parser input alive.
     block_index_origin: RefCell<Option<CommittedIndexOrigin>>,
@@ -3374,6 +3133,10 @@ pub struct Editor {
     /// Attached only for app-owned tabs. The slot is replaced on an exact
     /// source capture, never during an ordinary local index rebase.
     committed_markdown: Option<RefCell<Option<Arc<CommittedMarkdown>>>>,
+    /// Edit serial and byte length of the exact source captured into
+    /// `committed_markdown`. Adopt uses this O(1) identity instead of building
+    /// the whole document string on every frame.
+    committed_source_serial: Cell<Option<(u64, usize)>>,
     /// A fence opener typed in this Native Rich session but not yet committed.
     /// It affects display-only parsing until Return creates a closed pair.
     fence_draft: Option<fence_entry::FenceDraft>,
@@ -3423,62 +3186,8 @@ enum TableMenuView {
     Options,
 }
 
-#[derive(Clone, Copy)]
-struct TableContextMenu {
-    position: Point<Pixels>,
-    revision: u64,
-    offset: usize,
-    column_offset: usize,
-    can_delete_row: bool,
-    can_delete_column: bool,
-    native_target: Option<table_chrome::Target>,
-    native_style: Option<(table_chrome::Target, table_chrome::TableStyle)>,
-    view: TableMenuView,
-}
-
-#[derive(Clone)]
-enum TableMenuAction {
-    Operation(crate::tables::TableOp),
-    OpenCellEditor,
-    CopyMarkdown,
-    DeleteTable,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FormatMenuView {
-    Main,
-    TurnInto,
-    InlineFormat,
-}
-
-#[derive(Clone, Copy)]
-enum FormatMenuAction {
-    Inline(InlineFormat),
-    Link,
-}
-
-#[derive(Clone, Copy)]
-struct FormatContextMenu {
-    position: Point<Pixels>,
-    revision: u64,
-    selection: (Pos, Pos),
-    view: FormatMenuView,
-}
-
-struct ImageContextMenu {
-    position: Point<Pixels>,
-    range: Range<usize>,
-    source: SharedString,
-    revision: u64,
-}
-
-fn editor_labels() -> zorite_editor::Labels {
-    zorite_editor::Labels {
-        cut: tr!("剪切", "Cut").into(),
-        copy: tr!("复制", "Copy").into(),
-        paste: tr!("粘贴", "Paste").into(),
-        math_copy: tr!("复制", "Copy").into(),
-        turn_into: tr!("转换为", "Turn into").into(),
+fn editor_labels() -> Labels {
+    Labels {
         text: tr!("正文", "Text").into(),
         heading_1: tr!("一级标题", "Heading 1").into(),
         heading_2: tr!("二级标题", "Heading 2").into(),
@@ -3490,211 +3199,26 @@ fn editor_labels() -> zorite_editor::Labels {
         callout: tr!("标注", "Callout").into(),
         code_block: tr!("代码块", "Code Block").into(),
         math_block: tr!("公式块", "Math Block").into(),
-        edit_properties: tr!("编辑属性", "Edit Properties").into(),
-        delete_property: tr!("删除属性", "Delete Property").into(),
-        delete_image: tr!("删除图片", "Delete Image").into(),
-        code_copy: tr!("复制", "Copy").into(),
-        code_copied: tr!("已复制", "Copied").into(),
-        open_table_cell_editor: Some(tr!("打开表格编辑器…", "Open Table Editor…").into()),
-        insert_row_above: tr!("在上方插入行", "Insert Row Above").into(),
-        insert_row_below: tr!("在下方插入行", "Insert Row Below").into(),
-        duplicate_row: tr!("插入副本行", "Duplicate Row").into(),
-        insert_column_left: tr!("在左侧插入列", "Insert Column Left").into(),
-        insert_column_right: tr!("在右侧插入列", "Insert Column Right").into(),
-        align_left: tr!("左对齐", "Align Left").into(),
-        align_center: tr!("居中", "Align Center").into(),
-        align_right: tr!("右对齐", "Align Right").into(),
-        grid_style: tr!("网格样式", "Grid Style").into(),
-        striped_style: tr!("斑马纹样式", "Striped Style").into(),
-        header_style: tr!("表头样式", "Header Style").into(),
-        minimal_style: tr!("简洁样式", "Minimal Style").into(),
-        copy_as_markdown: tr!("复制为 Markdown", "Copy as Markdown").into(),
-        delete_row: tr!("删除行", "Delete Row").into(),
-        delete_column: tr!("删除列", "Delete Column").into(),
-        delete_table: tr!("删除表格", "Delete Table").into(),
-        ..Default::default()
     }
 }
 
 impl Editor {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let rich_dark = effective_is_dark(window);
-        let rich_high_contrast = effective_is_high_contrast();
-        let rich_code_dark = Rc::new(Cell::new(rich_dark));
         let html_image_preview_enabled = Rc::new(Cell::new(true));
-        let palette = DocumentPalette::for_preferences(rich_dark, rich_high_contrast);
-        let rich = cx.new(|cx| {
-            EditorState::new(window, cx).with_placeholder(tr!("写点什么…", "Start writing…"))
-        });
-        let highlighter_dark = rich_code_dark.clone();
-        let html_enabled = html_image_preview_enabled.clone();
-        rich.update(cx, |editor, cx| {
-            editor.delegate_history_to_host();
-            editor.set_markdown_style(markdown_style(palette), cx);
-            editor.set_trailing_click_area(false);
-            editor.set_table_hover_controls(false, cx);
-            editor.set_labels(editor_labels(), cx);
-            editor.set_math_normalization(false);
-            editor.set_code_languages(
-                CODE_MENU_LANGUAGES
-                    .iter()
-                    .map(|language| SharedString::from(*language))
-                    .collect(),
-            );
-            editor.set_code_highlighter(move |language, source| {
-                rich_code_highlighter(language, source, highlighter_dark.get())
-            });
-            editor.set_html_image_preview_parser(move |line| {
-                html_enabled
-                    .get()
-                    .then(|| crate::rendering::html_image_preview(line))
-                    .flatten()
-            });
-        });
-        let rich_events =
-            cx.subscribe_in(
-                &rich,
-                window,
-                |this, _rich, event, window, cx| match event {
-                    ZoriteEvent::Changed
-                        if this.zorite_comparison_enabled()
-                            && !this.applying_shared_edit
-                            && this.mode == Mode::Rich
-                            && this.rich_surface == RichSurface::Zorite =>
-                    {
-                        let previous_cursor = this.cursor;
-                        this.rich_selection_fallback = None;
-                        if this.sync_from_rich(cx) && this.live_rich_requires_native() {
-                            this.switch_rich_to_native(window, cx);
-                        }
-                        this.revision += 1;
-                        // Checkbox and other widgets can edit the source without
-                        // moving the caret. Leave their viewport where it was.
-                        if this.typewriter || this.cursor != previous_cursor {
-                            this.reveal_zorite_caret(window, cx);
-                        }
-                        cx.emit(Changed);
-                        cx.notify();
-                    }
-                    ZoriteEvent::SelectionChanged
-                        if !this.initializing_rich_selection
-                            && this.mode == Mode::Rich
-                            && this.rich_surface == RichSurface::Zorite =>
-                    {
-                        if this.programmatic_rich_selection_events > 0 {
-                            this.programmatic_rich_selection_events -= 1;
-                        } else {
-                            // This event came from the user (or Zorite's own editing
-                            // action), so the backend selection is authoritative.
-                            this.rich_selection_fallback = None;
-                            let selection = this.rich.update(cx, |editor, cx| {
-                                EntityInputHandler::selected_text_range(editor, false, window, cx)
-                            });
-                            if let Some(selection) = selection {
-                                (this.anchor, this.cursor) = selection_positions_from_utf16(
-                                    &this.doc,
-                                    selection.range,
-                                    selection.reversed,
-                                );
-                                this.desired_col = None;
-                                this.desired_visual_x = None;
-                            }
-                            if (this.typewriter || this.anchor == this.cursor)
-                                && !this.rich.read(cx).is_pointer_selecting()
-                            {
-                                this.reveal_zorite_caret(window, cx);
-                            }
-                        }
-                    }
-                    ZoriteEvent::CaretClicked => {
-                        this.reveal_zorite_caret(window, cx);
-                    }
-                    ZoriteEvent::OpenLink(target) => {
-                        let local = link_is_local(&target);
-                        cx.emit(EditorEvent::LinkActivated {
-                            target: target.clone(),
-                            kind: LinkKind::Link,
-                            local,
-                            line: this.cursor.line,
-                        });
-                    }
-                    ZoriteEvent::OpenWikiLink(target) => {
-                        cx.emit(EditorEvent::LinkActivated {
-                            target: target.clone(),
-                            kind: LinkKind::WikiLink,
-                            local: link_is_local(target),
-                            line: this.cursor.line,
-                        });
-                    }
-                    ZoriteEvent::PreviewImage {
-                        source,
-                        source_range,
-                    } => {
-                        // Zorite draws directly from the provider, without populating
-                        // the native surface's layout cache.
-                        let media = this
-                            .media_provider
-                            .as_ref()
-                            .and_then(|provider| {
-                                provider.image(source, this.document_path.as_deref())
-                            })
-                            .map(native_blocks::image_bitmap);
-                        cx.emit(EditorEvent::ImageActivated {
-                            source_revision: this.revision,
-                            document_path: this.document_path.clone(),
-                            source: source.clone(),
-                            source_range: Some(source_range.clone()),
-                            media,
-                        });
-                    }
-                    ZoriteEvent::ImageDeleted(source) => {
-                        cx.emit(EditorEvent::ImageDeleted(source.clone()));
-                    }
-                    ZoriteEvent::PasteImageBytes { bytes, extension } => {
-                        cx.emit(EditorEvent::PasteImages(vec![PastedImageSource::Bytes {
-                            bytes: bytes.clone(),
-                            extension: extension.clone(),
-                        }]));
-                    }
-                    ZoriteEvent::PasteImageFiles(paths) => {
-                        cx.emit(EditorEvent::PasteImages(
-                            paths.iter().cloned().map(PastedImageSource::File).collect(),
-                        ));
-                    }
-                    ZoriteEvent::OpenTableCellEditor => {
-                        cx.emit(EditorEvent::OpenTableCellEditor);
-                    }
-                    _ => {}
-                },
-            );
         let mut editor = Self {
             mode: Mode::Source,
             doc: LineDoc::default(),
             focus_handle: cx.focus_handle(),
             caret_blink_visible: true,
+            edit_caret_was_visible: true,
             caret_blink_active: false,
             caret_blink_task: None,
             _focus_subscriptions: Vec::new(),
             _window_activation_subscription: None,
-            rich,
-            _rich_events: rich_events,
             rich_available: true,
-            #[cfg(test)]
-            compare_zorite: false,
             rich_surface: RichSurface::Native,
-            rich_dark,
-            rich_high_contrast,
-            rich_code_dark,
             html_image_preview_enabled,
-            rich_profile: None,
-            force_native_rich: false,
-            applying_shared_edit: false,
-            rich_selection_fallback: None,
-            programmatic_rich_selection_events: 0,
-            initializing_rich_selection: false,
-            rich_scroll: ScrollHandle::new(),
-            viewport_restore_generation: 0,
-            last_zorite_text_bounds: None,
+            source_force_reason: None,
             anchor: Pos::default(),
             cursor: Pos::default(),
             in_trailing_paragraph: false,
@@ -3712,22 +3236,27 @@ impl Editor {
             last_edit_at: None,
             scroll_y: 0.,
             scroll_x: 0.,
+            text_system: cx.text_system().clone(),
             source_rows: SourceRows::default(),
             reveal_source_caret: false,
             reveal_native_rich_caret: false,
             row_height: SOURCE_FONT * ROW_RATIO,
             typography: Typography::default(),
+            native_font: window.text_style().font(),
             folds: FoldLayout::default(),
             typewriter: false,
             last_viewport: None,
+            pending_viewport_anchor: None,
             last_rows: Vec::new(),
             last_visual_input: None,
             last_hidden_backspace: None,
             last_text_bounds: None,
             external_drop_paint: None,
             find_query: String::new(),
+            find_options: FindOptions::default(),
             find_matches: Vec::new(),
             find_active: None,
+            find_revision: u64::MAX,
             document_path: None,
             document_kind: DocumentKind::Markdown,
             media_provider: None,
@@ -3745,12 +3274,16 @@ impl Editor {
             callout_paint_scroll: 0.,
             blocks: blocks::BlockIndex::default(),
             blocks_dirty: false,
+            deferred_structure: false,
+            deferred_topology: false,
+            pending_defer_viewport: None,
             block_index_origin: RefCell::new(None),
             block_index_edit: None,
             ime_index_restore: None,
             source_list_item: None,
             block_fold_projection_cleared: false,
             committed_markdown: None,
+            committed_source_serial: Cell::new(None),
             fence_draft: None,
             native_blocks: native_blocks::NativeBlocks::default(),
             active_table: None,
@@ -3771,25 +3304,18 @@ impl Editor {
             native_table_resize: None,
             revision: 0,
         };
-        let scroll_editor = cx.weak_entity();
-        let drag_editor = scroll_editor.clone();
-        editor.rich.update(cx, |rich, _| {
-            rich.set_scroll_compensator(move |delta, _window, cx| {
-                let _ = scroll_editor
-                    .update(cx, |editor, cx| editor.compensate_zorite_scroll(delta, cx));
-            });
-            rich.set_pointer_selection_move_handler(move |position, window, cx| {
-                let _ = drag_editor.update(cx, |editor, cx| {
-                    editor.on_zorite_selection_drag(position, window, cx);
-                });
-            });
-        });
         let focus_handle = editor.focus_handle.clone();
         editor._focus_subscriptions = vec![
             cx.on_focus(&focus_handle, window, |editor, window, cx| {
                 editor.refresh_caret_blink(window, cx);
             }),
             cx.on_blur(&focus_handle, window, |editor, window, cx| {
+                // Focus really moved away from this editing surface. A live
+                // preedit belongs to the lost focus and must be rolled back
+                // instead of staying in the document (and being excluded from
+                // saves forever). `set_mode` cancels before blurring, so this
+                // is a no-op on that path.
+                editor.cancel_active_composition(window, cx);
                 if editor.native_image_resize.take().is_some() {
                     cx.notify();
                 }
@@ -3810,9 +3336,6 @@ impl Editor {
                     if editor.code_language_menu.take().is_some() {
                         cx.notify();
                     }
-                    editor
-                        .rich
-                        .update(cx, |rich, _| rich.cancel_pointer_selection());
                 }
                 editor.refresh_caret_blink(window, cx)
             }));
@@ -3857,6 +3380,10 @@ impl Editor {
             *slot.get_mut() = None;
         }
         self.theme_scroll_anchor = None;
+        self.pending_viewport_anchor = None;
+        self.pending_defer_viewport = None;
+        self.deferred_structure = false;
+        self.deferred_topology = false;
         self.doc = LineDoc::new(&text);
         self.in_trailing_paragraph = false;
         self.html_image_preview_enabled
@@ -3876,7 +3403,7 @@ impl Editor {
         self.reveal_source_caret = false;
         self.reveal_native_rich_caret = false;
         self.folds.clear();
-        self.force_native_rich = false;
+        self.source_force_reason = None;
         self.last_inline_images.clear();
         self.last_block_images.clear();
         self.native_image_press = None;
@@ -3906,61 +3433,32 @@ impl Editor {
             self.block_index_edit = None;
             let _ = self.markdown_for_source(&text, true);
         } else {
-            self.install_block_index(&text);
+            self.install_block_index(&text, false);
         }
         self.last_rows.clear();
         self.last_visual_input = None;
         self.last_text_bounds = None;
         self.end_mouse_selection();
         self.clear_find(cx);
-        self.applying_shared_edit = false;
-        self.rich_selection_fallback = None;
-        self.programmatic_rich_selection_events = 0;
-        self.initializing_rich_selection = false;
         self.revision += 1;
 
         if self.document_kind.is_plain_text() {
             // Plain text never enters the Markdown rich/reader parsers. Keep the
             // exact source model and reuse only the editable Source surface.
             self.mode = Mode::Source;
-            self.rich_profile = None;
             self.rich_available = false;
             self.rich_surface = RichSurface::Native;
-            self.rich
-                .update(cx, |editor, cx| editor.set_text(String::new(), cx));
             self.blocks = blocks::BlockIndex::default();
             self.native_blocks.clear();
         } else {
-            if !self.zorite_comparison_enabled() {
-                self.rich_profile = None;
-                self.rich_surface = RichSurface::Native;
-                self.rich_available = true;
-            } else {
-                let profile = rich_policy::profile_source(&text);
-                self.rich_profile = Some(profile);
-                if self.rich_decision().surface == rich_policy::SurfacePreference::Zorite {
-                    self.rich
-                        .update(cx, |editor, cx| editor.set_text(text.clone(), cx));
-                    if self.rich.read(cx).text() == text {
-                        self.rich_available = true;
-                        self.rich_surface = RichSurface::Zorite;
-                    } else {
-                        // Zorite normalizes some Word-attached `$$` forms. Do not let
-                        // that normalized copy become the source of truth.
-                        self.rich_available = false;
-                        self.rich_surface = RichSurface::Native;
-                        self.rich
-                            .update(cx, |editor, cx| editor.set_text(String::new(), cx));
-                    }
-                } else {
-                    // The native surface remains available above the Zorite caps. This
-                    // flag also keeps a rejected Zorite copy from being retained.
-                    self.rich_available = text.len() <= RICH_LIMIT;
-                    self.rich_surface = RichSurface::Native;
-                    self.rich
-                        .update(cx, |editor, cx| editor.set_text(String::new(), cx));
-                }
-            }
+            // A single line above the Native shaping cap cannot be shown by
+            // Rich without hiding its tail. Pin Source and expose the reason for
+            // a one-time host notice. An explicit Source load needs no notice; a
+            // later Rich request records one in `set_mode`.
+            let source_force = self.rich_entry_source_force_reason();
+            self.source_force_reason = source_force.filter(|_| intended_mode != Some(Mode::Source));
+            self.rich_surface = RichSurface::Native;
+            self.rich_available = source_force.is_none();
             if self.mode == Mode::Rich && self.rich_surface == RichSurface::Native {
                 self.park_native_metadata_caret();
             }
@@ -3970,8 +3468,6 @@ impl Editor {
                 self.focus_handle.focus(window, cx);
             }
         }
-        self.rich_scroll.set_offset(point(px(0.), px(0.)));
-        self.last_zorite_text_bounds = None;
         self.refresh_caret_blink(window, cx);
         window.notify_text_input_changed(&self.focus_handle);
         cx.notify();
@@ -3989,40 +3485,36 @@ impl Editor {
         }
     }
 
-    /// Byte-exact snapshot of the document, including the in-progress rich edits.
-    pub fn text(&self, cx: &App) -> String {
-        match (self.mode, self.rich_surface) {
-            (Mode::Rich, RichSurface::Zorite) => self.rich.read(cx).text().to_owned(),
-            _ => self.doc.text(),
-        }
+    /// Byte-exact snapshot of the document.
+    pub fn text(&self, _cx: &App) -> String {
+        self.doc.text()
     }
 
-    /// Whether an IME composition is currently active on the surface that
-    /// actually owns keyboard focus. Both native Rich and Zorite keep preedit
-    /// text in their document for rendering and undo, so callers that persist
-    /// or export must use [`Self::persistable_text`] instead of [`Self::text`].
-    pub fn is_composing(&self, cx: &App) -> bool {
-        match (self.mode, self.rich_surface) {
-            (Mode::Rich, RichSurface::Zorite) => self.rich.read(cx).is_composing(),
-            _ => self.composition.is_some(),
-        }
+    /// Whether an IME composition is currently active on the editing surface.
+    /// Preedit text lives in the document for rendering and undo, so callers
+    /// that persist or export must use [`Self::persistable_text`] instead of
+    /// [`Self::text`].
+    pub fn is_composing(&self, _cx: &App) -> bool {
+        self.composition.is_some()
     }
 
-    fn cancel_active_composition(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
-        if self.mode == Mode::Rich && self.rich_surface == RichSurface::Zorite {
-            self.rich
-                .update(cx, |editor, cx| editor.cancel_composition(cx))
-        } else {
-            self.cancel_composition(window, cx)
-        }
+    /// Roll back a live IME preedit on the editing surface.
+    ///
+    /// The application calls this before it moves focus or the active tab.
+    /// `gpui-pre` 0.3.12 swaps the window input handler without blurring the
+    /// outgoing editor, so relying on `FocusLost` alone leaves a composition
+    /// live (and autosave/switch guards tripped) on the tab the user left.
+    pub(crate) fn cancel_active_composition(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.cancel_composition(window, cx)
     }
 
     /// Document text as it would be saved, excluding uncommitted IME preedit.
     /// A real commit clears the composition and therefore keeps its text.
     pub fn persistable_text(&self, cx: &App) -> String {
-        if self.mode == Mode::Rich && self.rich_surface == RichSurface::Zorite {
-            return self.rich.read(cx).persistable_text();
-        }
         if self.composition.is_none() {
             return self.text(cx);
         }
@@ -4073,11 +3565,22 @@ impl Editor {
 
     pub(crate) fn snapshot_committed_markdown(&self, cx: &App) -> Arc<CommittedMarkdown> {
         let source = self.persistable_text(cx);
-        let needs_native = self.blocks_dirty || self.is_composing(cx) || self.fence_draft.is_some();
+        self.committed_source_serial
+            .set(Some((self.doc.edit_serial, source.len())));
+        let index_stale = self.blocks_dirty || self.is_composing(cx);
+        // The worker captured the unmasked source; a Native projection built
+        // for it cannot describe the draft fence and would never be adopted.
+        // A clean Native Rich document otherwise asks for a reusable Native
+        // projection before the worker releases its positioned input.
+        let needs_native =
+            self.fence_draft.is_none() && (index_stale || self.native_previews_enabled());
         let root = self
             .markdown_for_source(&source, needs_native)
             .unwrap_or_else(|| Arc::new(CommittedMarkdown::new(source.into(), needs_native)));
-        if !needs_native
+        if needs_native {
+            root.request_native_projection();
+        }
+        if !index_stale
             && (self.mode != Mode::Rich || self.rich_surface == RichSurface::Native)
             && self.block_index_edit == Some((self.doc.edit_serial, true))
             && self.block_index_origin.borrow().is_none()
@@ -4105,6 +3608,7 @@ impl Editor {
     pub(crate) fn needs_index_for_rich_entry(&self, cx: &App) -> bool {
         self.mode != Mode::Rich
             && self.markdown_features_enabled()
+            && self.rich_entry_source_force_reason().is_none()
             && self.blocks_dirty
             && self.fence_draft.is_none()
             && self.active_table.is_none()
@@ -4133,6 +3637,15 @@ impl Editor {
     }
 
     fn prepare_committed_structure(&mut self, root: &Arc<CommittedMarkdown>) -> RichPreparation {
+        self.prepare_committed_structure_preserving(root, false, false)
+    }
+
+    fn prepare_committed_structure_preserving(
+        &mut self,
+        root: &Arc<CommittedMarkdown>,
+        preserve_table_state: bool,
+        source_verified: bool,
+    ) -> RichPreparation {
         if !self.committed_markdown.as_ref().is_some_and(|slot| {
             slot.borrow()
                 .as_ref()
@@ -4146,16 +3659,44 @@ impl Editor {
         match root.request_rich_index() {
             markdown_revision::RichIndex::Ready(index) => {
                 self.refresh_html_image_preview_enabled();
-                self.apply_block_index(&root.source, index, Some(Arc::downgrade(root)));
+                let preserve_wrap_estimates = if source_verified {
+                    // Cached wrap heights are keyed by line number and block
+                    // kind. A deferred structural edit can change either before
+                    // adopt; preserving them would attach old estimates to
+                    // shifted/reclassified lines.
+                    self.doc.line_count() == self.blocks.line_count() && !self.deferred_structure
+                } else {
+                    self.source_matches_document(&root.source)
+                        && self.doc.line_count() == self.blocks.line_count()
+                        && !self.deferred_structure
+                };
+                self.apply_block_index(
+                    &root.source,
+                    *index,
+                    Some(Arc::downgrade(root)),
+                    preserve_wrap_estimates,
+                    preserve_table_state,
+                );
                 RichPreparation::Ready
             }
             markdown_revision::RichIndex::Pending => RichPreparation::Pending,
             markdown_revision::RichIndex::Released => {
-                // Raw events are gone and the editor cannot prove ownership.
-                // Keep the old compatibility rebuild for this terminal case.
-                // In-flight work takes the Pending branch and is never repeated.
+                // Raw events are gone and no reusable Native projection was
+                // requested before release. Do not silently parse the whole
+                // document on the UI thread; report unavailable and let the
+                // next committed revision carry a requested projection.
+                let Some(index) = root.native() else {
+                    return RichPreparation::Unavailable;
+                };
                 self.refresh_html_image_preview_enabled();
-                self.apply_block_index(&root.source, root.native(), Some(Arc::downgrade(root)));
+                let preserve_wrap_estimates = self.source_matches_document(&root.source);
+                self.apply_block_index(
+                    &root.source,
+                    index,
+                    Some(Arc::downgrade(root)),
+                    preserve_wrap_estimates,
+                    false,
+                );
                 RichPreparation::Ready
             }
         }
@@ -4170,13 +3711,6 @@ impl Editor {
     ) -> RichPreparation {
         if !self.markdown_features_enabled() || self.is_composing(cx) {
             return RichPreparation::Unavailable;
-        }
-        if self.mode == Mode::Rich && self.rich_surface == RichSurface::Zorite {
-            // The host's committed source came from this same backend. A
-            // pending edit will change the revision before intent replay.
-            if self.sync_from_rich(cx) && self.doc.text() != root.source.as_ref() {
-                return RichPreparation::Unavailable;
-            }
         }
         if self.fence_draft_source_line().is_some() {
             self.ensure_block_index();
@@ -4207,61 +3741,92 @@ impl Editor {
             .map(|checkbox| checkbox.bounds)
     }
 
-    fn native_reason_for_markup(&self) -> Option<rich_policy::NativeReason> {
-        use rich_policy::NativeReason;
-        if self.blocks.requires_native_math() {
-            Some(NativeReason::MathInContainer)
-        } else if self.blocks.requires_native_inline_images() {
-            Some(NativeReason::InlineImages)
-        } else if self.blocks.requires_native_inline_markup() {
-            Some(NativeReason::CrosslineInlineMarkup)
-        } else if self.blocks.requires_native_metadata() || !self.folds.disclosures.is_empty() {
-            Some(NativeReason::DocumentMarkup)
+    /// True when any exact source line exceeds the Native shaping cap.
+    fn has_overlong_line(&self) -> bool {
+        self.doc.max_line_len > SHAPE_LINE_LIMIT
+    }
+
+    /// The reason a Rich request must stay in Source, if the document has one.
+    fn rich_entry_source_force_reason(&self) -> Option<SourceForceReason> {
+        self.has_overlong_line()
+            .then_some(SourceForceReason::OverlongLine)
+    }
+
+    /// Re-check the Native shaping cap after a Rich edit.
+    ///
+    /// Loading and mode entry already pin overlong documents to Source, but an
+    /// edit made while Rich is active (paste, IME commit, a table cell or a
+    /// programmatic replace) can create the first overlong line. Native Rich
+    /// would then paint only its prefix while the exact caret could still enter
+    /// the hidden tail. Switch the same document back to Source immediately.
+    /// Source keeps the exact text, selection, viewport and shared undo history;
+    /// `source_force_reason` stays one-shot for the host's next Rich request.
+    fn pin_source_if_overlong(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mode != Mode::Rich || self.composition.is_some() || !self.has_overlong_line() {
+            return;
+        }
+        self.rich_available = false;
+        self.source_force_reason = Some(SourceForceReason::OverlongLine);
+        self.set_mode(Mode::Source, window, cx);
+    }
+
+    /// Bytes of one logical line painted by the active editing surface. Source
+    /// is exact; only Native Rich applies the bounded shaping cap.
+    fn shown_line_len(&self, text: &str) -> usize {
+        if self.mode == Mode::Source {
+            text.len()
         } else {
-            None
+            shape_prefix_len(text)
         }
     }
 
-    fn zorite_comparison_enabled(&self) -> bool {
-        #[cfg(test)]
-        return self.compare_zorite;
-        #[cfg(not(test))]
-        false
-    }
-
-    #[cfg(test)]
-    pub(crate) fn enable_zorite_comparison(&mut self) {
-        self.compare_zorite = true;
-    }
-
-    fn live_rich_requires_native(&self) -> bool {
-        rich_policy::live_capacity_reason(self.doc.total_bytes(), self.doc.line_count()).is_some()
-            || self.native_reason_for_markup().is_some()
-            || self.rich_profile.is_some_and(|profile| {
-                rich_policy::decide(profile).surface == rich_policy::SurfacePreference::Native
-            })
-    }
-
-    fn rich_decision(&self) -> rich_policy::RichDecision {
-        if let Some(reason) = self.native_reason_for_markup() {
-            return rich_policy::RichDecision {
-                surface: rich_policy::SurfacePreference::Native,
-                native_reason: Some(reason),
-            };
-        }
-        let profile = self
-            .rich_profile
-            .unwrap_or_else(|| rich_policy::profile_source(&self.doc.text()));
-        rich_policy::decide(profile)
+    /// Consume the one-shot reason the last Rich request stayed in Source, or
+    /// the reason an automatic edit pin recorded. The application consumes it
+    /// after loading, a mode switch, **and after every edit-driven pin**
+    /// (`src/app.rs::consume_source_force_notice`), so a reason recorded by
+    /// ordinary Rich typing cannot sit unseen until the next Rich request.
+    /// The editor keeps the reason until this call; `set_mode` never clears a
+    /// pending notice.
+    pub(crate) fn take_source_force_reason(&mut self) -> Option<SourceForceReason> {
+        self.source_force_reason.take()
     }
 
     /// Switch surfaces while preserving the committed source and view anchor.
-    pub fn set_mode(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
-        let mode = if self.document_kind.is_plain_text() {
-            Mode::Source
-        } else {
-            mode
-        };
+    pub fn set_mode(&mut self, mut mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
+        if self.document_kind.is_plain_text() {
+            mode = Mode::Source;
+        }
+        if mode == Mode::Rich {
+            match self.rich_entry_source_force_reason() {
+                Some(reason) => {
+                    // Never let a Rich entry hide an overlong line's tail.
+                    // Source keeps the exact text, selection and undo history.
+                    self.source_force_reason = Some(reason);
+                    mode = Mode::Source;
+                }
+                None => {
+                    // Keep a pending reason until the host consumes it. A
+                    // successful Rich entry after an automatic Source pin must
+                    // not swallow the one-shot notice before the app has shown
+                    // it. Load and explicit source-force entries still reset the
+                    // reason through their own paths.
+                }
+            }
+        }
+        if mode != Mode::Rich
+            && self.folds.deferred_projection
+            && (self.deferred_topology || self.doc.line_count() != self.blocks.line_count())
+        {
+            // Source/Reading cannot resolve a heading projection that was
+            // deferred against stale line numbers, and Source has no fold
+            // triangle to recover it. Drop the unverifiable folds so no body
+            // line stays hidden.
+            self.folds.folded_heads.clear();
+            self.folds.spans.clear();
+            self.folds.visible.clear();
+            self.folds.deferred_projection = false;
+            self.folds.generation = self.folds.generation.wrapping_add(1);
+        }
         if mode == self.mode {
             self.focus_active(window, cx);
             return;
@@ -4283,165 +3848,53 @@ impl Editor {
         self.reveal_source_caret = false;
         self.reveal_native_rich_caret = false;
         self.theme_scroll_anchor = None;
+        self.pending_viewport_anchor = None;
         self.finish_active_table();
 
         let viewport_anchor = self.viewport_anchor(cx);
-        let rich_selection = if self.mode == Mode::Rich
-            && self.rich_surface == RichSurface::Zorite
-            && mode != Mode::Rich
-        {
-            self.rich.update(cx, |editor, cx| {
-                EntityInputHandler::selected_text_range(editor, false, window, cx)
-            })
-        } else {
-            None
-        };
-        let mut rich_changed = false;
-        if self.mode == Mode::Rich && self.rich_surface == RichSurface::Zorite {
-            // The source model is updated from every Zorite Changed event, but
-            // synchronize once more here so no queued edit can cross backends.
-            rich_changed = self.sync_from_rich(cx);
-        }
+        // The deferred anchor belongs to the outgoing surface; a mode switch
+        // has its own explicit viewport anchor and must not restore the old
+        // one.
+        self.pending_defer_viewport = None;
         // Keep the shared history, but end the outgoing surface's typing group.
         self.last_edit_at = None;
-        let fallback_selection = self.rich_selection_fallback.take();
-        if !rich_changed && let Some((range, reversed)) = fallback_selection {
-            // A programmatic replacement can leave Zorite's caret collapsed at
-            // the replacement end even though the exact model still owns the
-            // full formatted range. Carry that range and direction across the
-            // switch; user selection events clear the handoff before we get
-            // here.
-            (self.anchor, self.cursor) = selection_positions_from_utf16(&self.doc, range, reversed);
-            self.desired_col = None;
-            self.desired_visual_x = None;
-        } else if let Some(selection) = rich_selection {
-            // Transfer the last complete selection from the outgoing surface.
-            (self.anchor, self.cursor) =
-                selection_positions_from_utf16(&self.doc, selection.range, selection.reversed);
-            self.desired_col = None;
-            self.desired_visual_x = None;
-        }
 
         match mode {
             Mode::Rich => {
-                self.ensure_block_index();
-                if self.zorite_comparison_enabled() && self.rich_profile.is_none() {
-                    self.rich_profile = Some(rich_policy::profile_source(&self.doc.text()));
-                }
-                // The legacy policy is used only by explicit backend comparisons.
-                if !self.zorite_comparison_enabled()
-                    || self.force_native_rich
-                    || self.fence_draft.is_some()
-                    || !self.folds.folded_heads.is_empty()
-                    || self.rich_decision().surface == rich_policy::SurfacePreference::Native
-                {
-                    self.rich_available = true;
-                    self.rich_surface = RichSurface::Native;
-                    self.rich_selection_fallback = None;
-                    self.mode = Mode::Rich;
-                    self.update_disclosure_visibility();
-                    self.row_height = self.body_row_height();
-                    if self.last_text_bounds.is_none()
-                        && self.cursor == Pos::default()
-                        && self.anchor == self.cursor
-                    {
-                        self.park_native_metadata_caret();
-                    }
-                    self.rich
-                        .update(cx, |editor, cx| editor.set_text(String::new(), cx));
-                    if self.fence_draft.is_some() {
-                        self.rebuild_block_index();
-                    }
-                    self.focus_active(window, cx);
-                    self.restore_viewport_anchor(viewport_anchor, cx);
-                    self.anchor_typewriter_scroll(cx);
-                    window.notify_text_input_changed(&self.focus_handle);
-                    window.notify_text_selection_changed(&self.focus_handle);
-                    cx.notify();
-                    return;
-                }
-
-                let exact = self.doc.text();
-                let caret = self.doc.byte_of(self.cursor);
-                let (selection_utf16, selection_reversed) =
-                    selection_utf16(&self.doc, self.anchor, self.cursor);
-                let mut applied_selection = None;
-                self.initializing_rich_selection = true;
-                self.rich.update(cx, |editor, cx| {
-                    editor.set_text(exact.clone(), cx);
-                    editor.set_cursor(caret.min(editor.text().len()), cx);
-                    // Zorite 0.11.7 leaves this trait method at its no-op
-                    // default, so the caret above is the compatibility path.
-                    // Call the setter when upstream supports it so a full
-                    // Source selection can cross into the rich surface.
-                    EntityInputHandler::set_selected_text_range(
-                        editor,
-                        selection_utf16.clone(),
-                        window,
-                        cx,
-                    );
-                    applied_selection =
-                        EntityInputHandler::selected_text_range(editor, false, window, cx);
-                });
-                self.initializing_rich_selection = false;
-                if self.rich.read(cx).text() != exact {
-                    // Zorite normalized the source on load; keep the exact model
-                    // and release the rejected rich copy. This is the one
-                    // deliberate refusal, required to protect raw source.
-                    self.rich
-                        .update(cx, |editor, cx| editor.set_text(String::new(), cx));
-                    self.fallback_to_source(window, cx);
-                    return;
-                }
-                let selection_transferred = applied_selection.is_some_and(|selection| {
-                    selection.range == selection_utf16
-                        && (!selection_reversed || selection.reversed)
-                });
-                if selection_utf16.start != selection_utf16.end && !selection_transferred {
-                    // Zorite 0.11.7 has no working arbitrary-selection setter.
-                    // Keep WYSIWYG for a bare caret, but use the native canvas
-                    // when a real shared range and its direction must stay both
-                    // exact and visible. This is a per-switch choice; a later
-                    // caret-only Rich entry can select Zorite again.
-                    self.rich
-                        .update(cx, |editor, cx| editor.set_text(String::new(), cx));
-                    self.rich_selection_fallback = None;
-                    self.rich_available = true;
-                    self.rich_surface = RichSurface::Native;
-                    self.mode = Mode::Rich;
-                    self.row_height = self.body_row_height();
-                    self.focus_handle.focus(window, cx);
-                    self.restore_viewport_anchor(viewport_anchor, cx);
-                    self.anchor_typewriter_scroll(cx);
-                    window.notify_text_input_changed(&self.focus_handle);
-                    window.notify_text_selection_changed(&self.focus_handle);
-                    cx.notify();
-                    return;
-                }
-                self.rich_selection_fallback = None;
                 self.rich_available = true;
-                self.rich_surface = RichSurface::Zorite;
+                self.rich_surface = RichSurface::Native;
                 self.mode = Mode::Rich;
-                self.rich.update(cx, |editor, cx| editor.focus(window, cx));
+                self.update_disclosure_visibility();
+                self.row_height = self.body_row_height();
+                // Install after the mode switch so any deferred seed uses Rich
+                // geometry, not the outgoing Source visual rows.
+                self.ensure_block_index();
+                if self.last_text_bounds.is_none()
+                    && self.cursor == Pos::default()
+                    && self.anchor == self.cursor
+                {
+                    self.park_native_metadata_caret();
+                }
+                if self.fence_draft.is_some() {
+                    self.rebuild_block_index();
+                }
+                self.focus_active(window, cx);
                 self.restore_viewport_anchor(viewport_anchor, cx);
-                // `set_text` keeps the prior paint's `row_layout()` until the
-                // next frame. Re-apply the source-line anchor after that real
-                // layout so wrapped rows, tables and code pads land exactly.
-                let revision = self.revision;
-                let generation = self.viewport_restore_generation;
-                let selection = (self.anchor, self.cursor);
-                cx.on_next_frame(window, move |editor, _, cx| {
-                    if editor.mode == Mode::Rich
-                        && editor.rich_surface == RichSurface::Zorite
-                        && editor.revision == revision
-                        && editor.viewport_restore_generation == generation
-                        && (editor.anchor, editor.cursor) == selection
-                    {
-                        editor.restore_viewport_anchor(viewport_anchor, cx);
-                        editor.anchor_typewriter_scroll(cx);
-                    }
-                });
+                if self.blocks_dirty {
+                    // Re-anchor from the restored Rich viewport; a defer inside
+                    // ensure_block_index may still hold a Source-coordinate
+                    // seed for same-line reclassification.
+                    self.pending_defer_viewport = Some(if self.deferred_structural_layout() {
+                        self.uniform_viewport_anchor()
+                    } else {
+                        self.layout_viewport_anchor()
+                    });
+                }
                 self.anchor_typewriter_scroll(cx);
+                window.notify_text_input_changed(&self.focus_handle);
+                window.notify_text_selection_changed(&self.focus_handle);
+                cx.notify();
+                return;
             }
             Mode::Source | Mode::Reading => {
                 self.mode = mode;
@@ -4459,18 +3912,6 @@ impl Editor {
         self.refresh_caret_blink(window, cx);
         window.notify_text_input_changed(&self.focus_handle);
         window.notify_text_selection_changed(&self.focus_handle);
-        cx.notify();
-    }
-
-    fn fallback_to_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.rich_available = false;
-        self.mode = Mode::Source;
-        self.update_disclosure_visibility();
-        self.scroll_x = 0.;
-        self.row_height = self.body_row_height();
-        self.focus_handle.focus(window, cx);
-        self.refresh_caret_blink(window, cx);
-        window.notify_text_input_changed(&self.focus_handle);
         cx.notify();
     }
 
@@ -4504,20 +3945,15 @@ impl Editor {
     /// high-contrast token set. Used by the rendered settings regression.
     #[allow(dead_code)]
     pub(crate) fn uses_high_contrast_palette(&self) -> bool {
-        self.rich_high_contrast
+        effective_is_high_contrast()
     }
 
     fn focus_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match (self.mode, self.rich_surface) {
-            (Mode::Rich, RichSurface::Zorite) => {
-                self.rich.update(cx, |editor, cx| editor.focus(window, cx));
-            }
-            (Mode::Rich, RichSurface::Native) | (Mode::Source, _) => {
-                self.focus_handle.focus(window, cx)
-            }
+        match self.mode {
+            Mode::Rich | Mode::Source => self.focus_handle.focus(window, cx),
             // Reading exposes no editing semantics or input handler. Drop any
             // stale focus so hidden Rich/Source surfaces cannot receive keys.
-            (Mode::Reading, _) => window.blur(cx),
+            Mode::Reading => window.blur(cx),
         }
         self.refresh_caret_blink(window, cx);
     }
@@ -4539,7 +3975,7 @@ impl Editor {
     /// Folding is a view operation. Its exact source endpoints can therefore
     /// live inside hidden rows, where no caret or selection is painted.
     fn selection_hidden_by_fold(&self) -> bool {
-        if !self.native_previews_enabled() {
+        if self.mode == Mode::Reading {
             return false;
         }
         let (start, end) = self.selection_line_interval();
@@ -4551,7 +3987,7 @@ impl Editor {
     /// and explicit transaction targets, so unrelated collapsed sections stay
     /// closed.
     fn reveal_hidden_lines(&mut self, start: usize, end: usize, cx: &mut Context<Self>) -> bool {
-        if !self.native_previews_enabled() || start > end {
+        if self.mode == Mode::Reading || start > end {
             return false;
         }
         let changed = self.folds.unfold_overlapping(&self.doc, start, end);
@@ -4593,8 +4029,37 @@ impl Editor {
     /// Synchronize the caret phase with focus, window activation and selection.
     /// Calling this for a collapsed selection also restarts the visible phase,
     /// which is the common path after a click, caret move, or text input.
+    /// Reclaim temporary disclosure boundary reveals once the caret leaves the
+    /// disclosure, mirroring callout reveal reclamation.
+    fn reclaim_revealed_disclosures(&mut self) -> bool {
+        if self.folds.revealed_disclosures.is_empty() {
+            return false;
+        }
+        if !self.folds.show_disclosures {
+            self.folds.revealed_disclosures.clear();
+            return true;
+        }
+        let caret = self.cursor.line;
+        let before = self.folds.revealed_disclosures.len();
+        self.folds.revealed_disclosures.retain(|summary| {
+            self.folds
+                .disclosures
+                .iter()
+                .find(|details| details.summary == *summary)
+                .is_some_and(|details| (details.opener..=details.closer).contains(&caret))
+        });
+        let changed = self.folds.revealed_disclosures.len() != before;
+        if changed {
+            self.folds.rebuild(&self.doc);
+        }
+        changed
+    }
+
     fn refresh_caret_blink(&mut self, window: &Window, cx: &mut Context<Self>) {
         if self.refresh_callout_visibility(window) {
+            cx.notify();
+        }
+        if self.reclaim_revealed_disclosures() {
             cx.notify();
         }
         let active = self.editing_source_surface()
@@ -4649,37 +4114,7 @@ impl Editor {
 
     /// Scroll to a 1-based source line and place the caret at its start.
     pub fn jump_to_line(&mut self, line: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.cancel_deferred_viewport_restore();
         self.theme_scroll_anchor = None;
-        if self.mode == Mode::Rich && self.rich_surface == RichSurface::Zorite {
-            let text = self.rich.read(cx).text().to_owned();
-            let count = text.split('\n').count();
-            let line = line.max(1).min(count) - 1;
-            let byte = rich_line_byte_start(&text, line);
-            self.rich
-                .update(cx, |editor, cx| editor.set_cursor(byte, cx));
-            self.restore_scroll_anchor(line, cx);
-
-            // Moving the caret can reveal a folded section or Markdown source
-            // that changes wrapping. Zorite commits row positions during paint;
-            // the first frame callback runs before that paint, so correct the
-            // jump at the start of the following frame using the new positions.
-            let revision = self.revision;
-            let generation = self.viewport_restore_generation;
-            cx.on_next_frame(window, move |editor, window, cx| {
-                if editor.zorite_jump_is_current(revision, generation) {
-                    cx.on_next_frame(window, move |editor, _, cx| {
-                        if editor.zorite_jump_is_current(revision, generation) {
-                            editor.restore_scroll_anchor(line, cx);
-                            cx.notify();
-                        }
-                    });
-                }
-            });
-            cx.notify();
-            return;
-        }
-
         let line = line.max(1).min(self.doc.line_count()) - 1;
         self.in_trailing_paragraph = false;
         self.finish_active_table();
@@ -4700,17 +4135,15 @@ impl Editor {
             })
             .unwrap_or(0.);
         self.scroll_y = top.min(self.max_scroll_y());
+        self.refresh_pending_defer_anchor_after_scroll();
         self.refresh_caret_blink(window, cx);
         window.notify_text_selection_changed(&self.focus_handle);
         cx.notify();
     }
 
     #[allow(dead_code)] // Public editor diagnostics API used by integration tools.
-    pub fn line_count(&self, cx: &App) -> usize {
-        match (self.mode, self.rich_surface) {
-            (Mode::Rich, RichSurface::Zorite) => self.rich.read(cx).text().split('\n').count(),
-            _ => self.doc.line_count(),
-        }
+    pub fn line_count(&self, _cx: &App) -> usize {
+        self.doc.line_count()
     }
 
     /// Set the editor's text size and content-column width. Invalid or
@@ -4720,17 +4153,25 @@ impl Editor {
         let Some(typography) = clamped_typography(size, width) else {
             return;
         };
-        let anchor = self.scroll_anchor_line(cx);
-        if self.typography.size != typography.size
-            || self.typography.content_width != typography.content_width
-        {
+        // Capture the complete intra-row position before invalidating any
+        // measured heights. Restoring only the source line would jump to the
+        // top of a tall wrapped row.
+        let anchor = self.viewport_anchor(cx);
+        let size_changed = (self.typography.size - typography.size).abs() > 0.01;
+        if size_changed || (self.typography.content_width - typography.content_width).abs() > 0.01 {
             self.native_blocks.clear_wrap_heights();
+        }
+        if size_changed {
+            // Source estimates are keyed by font size. Rebuild them now so
+            // queries between this setter and the next paint already see the
+            // new wrapping.
+            self.source_rows
+                .reset_key(self.source_rows.width, typography.size);
         }
         self.typography = typography;
         self.row_height = self.body_row_height();
         self.native_blocks.invalidate_layout();
-        self.scroll_y = self.scroll_y.min(self.max_scroll_y());
-        self.restore_scroll_anchor(anchor, cx);
+        self.apply_viewport_anchor(anchor);
         self.anchor_typewriter_scroll(cx);
         cx.notify();
     }
@@ -4764,6 +4205,67 @@ impl Editor {
 
     pub fn folded_heading_lines(&self) -> Vec<usize> {
         self.folds.folded_heads.iter().copied().collect()
+    }
+
+    /// Replace the explicit fold set in one layout pass.
+    ///
+    /// Session restore uses this instead of toggling headings one by one: the
+    /// selection is applied afterwards and must not be parked at each heading
+    /// end while the batch is built.
+    pub fn set_folded_heading_lines(
+        &mut self,
+        lines: Vec<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.markdown_features_enabled() || self.is_composing(cx) {
+            return false;
+        }
+        self.ensure_block_index();
+        let desired = lines
+            .into_iter()
+            .filter(|&line| self.folds.heading(line).is_some_and(HeadingEntry::has_body))
+            .collect::<BTreeSet<_>>();
+        if desired == self.folds.folded_heads {
+            return false;
+        }
+        self.ensure_native_layout();
+        let anchor = self.viewport_anchor(cx);
+        let hidden_before = self.selection_hidden_by_fold();
+        self.folds.folded_heads = desired;
+        self.folds.rebuild(&self.doc);
+        if hidden_before != self.selection_hidden_by_fold() {
+            self.refresh_caret_blink(window, cx);
+        }
+        self.restore_viewport_anchor(anchor, cx);
+        cx.notify();
+        true
+    }
+
+    /// Restore a persisted source selection without revealing or scrolling to
+    /// it. Out-of-range byte offsets are clamped to the current document, and
+    /// anchor/cursor order is preserved so a reversed selection stays
+    /// reversed.
+    pub fn restore_session_selection(
+        &mut self,
+        anchor_byte: u64,
+        cursor_byte: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let total = self.doc.total_bytes();
+        let clamp = |byte: u64| usize::try_from(byte).unwrap_or(usize::MAX).min(total);
+        self.anchor = self.doc.pos_of_byte(clamp(anchor_byte));
+        self.cursor = self.doc.pos_of_byte(clamp(cursor_byte));
+        self.in_trailing_paragraph = false;
+        self.desired_col = None;
+        self.desired_visual_x = None;
+        self.marked = None;
+        self.composition = None;
+        // Deliberately no `ensure_cursor_visible`: the session viewport is
+        // restored separately and owns the scroll position.
+        window.notify_text_selection_changed(&self.focus_handle);
+        cx.notify();
     }
 
     pub(crate) fn explicit_fold_heading_at(&self, line: usize) -> Option<usize> {
@@ -4812,33 +4314,15 @@ impl Editor {
         cx.notify();
     }
 
-    pub(crate) fn source_selection_start_line(&self, cx: &App) -> usize {
-        if self.mode == Mode::Rich && self.rich_surface == RichSurface::Zorite {
-            self.doc
-                .pos_of_byte(self.rich.read(cx).byte_selection().0.start)
-                .line
-        } else {
-            self.selection().start.line
-        }
+    pub(crate) fn source_selection_start_line(&self, _cx: &App) -> usize {
+        self.selection().start.line
     }
 
-    pub(crate) fn explicit_fold_selection(&self, cx: &App) -> (usize, usize) {
-        if self.mode == Mode::Rich && self.rich_surface == RichSurface::Zorite {
-            let (range, reversed) = self.rich.read(cx).byte_selection();
-            if reversed {
-                (range.end, range.start)
-            } else {
-                (range.start, range.end)
-            }
-        } else {
-            self.mode_entry_selection()
-        }
+    pub(crate) fn explicit_fold_selection(&self, _cx: &App) -> (usize, usize) {
+        self.mode_entry_selection()
     }
 
-    /// Fold or expand a heading section in the fixed-row native surface. A
-    /// small document currently on Zorite switches to Native so the fold has a
-    /// real visible-row effect while preserving the shared source, selection
-    /// and scroll anchor.
+    /// Fold or expand a heading section in the fixed-row native surface.
     pub fn toggle_heading_fold(
         &mut self,
         line: usize,
@@ -4847,9 +4331,6 @@ impl Editor {
     ) -> bool {
         if !self.markdown_features_enabled() || self.is_composing(cx) {
             return false;
-        }
-        if self.mode == Mode::Rich && self.rich_surface == RichSurface::Zorite {
-            self.sync_from_rich(cx);
         }
         self.ensure_block_index();
         self.set_prepared_heading_fold(line, !self.heading_folded(line), window, cx)
@@ -4906,18 +4387,6 @@ impl Editor {
         if !self.folds.heading(line).is_some_and(HeadingEntry::has_body) || self.is_composing(cx) {
             return false;
         }
-        if self.mode == Mode::Rich && self.rich_surface == RichSurface::Zorite {
-            let scroll_anchor = self.scroll_anchor_line(cx);
-            self.force_native_rich = true;
-            self.rich_surface = RichSurface::Native;
-            self.rich_available = true;
-            self.rich_selection_fallback = None;
-            self.rich
-                .update(cx, |editor, cx| editor.set_text(String::new(), cx));
-            self.focus_handle.focus(window, cx);
-            self.restore_scroll_anchor(scroll_anchor, cx);
-        }
-
         self.ensure_native_layout();
         let old_top = self.native_top_of_line(line).or_else(|| {
             self.folds
@@ -4996,7 +4465,7 @@ impl Editor {
 
     fn body_row_height(&self) -> f32 {
         let ratio = if self.native_previews_enabled() {
-            zorite_editor::prose::BODY_LINE_RATIO
+            prose::BODY_LINE_RATIO
         } else {
             ROW_RATIO
         };
@@ -5014,7 +4483,7 @@ impl Editor {
         render_html_enabled_for_lines(self.doc.lines.iter().map(|line| line.text.as_str()))
     }
 
-    /// Keep Zorite's host callback and Native's block classification on the
+    /// Keep the host callbacks and Native block classification on the
     /// same document setting. Returns true when the setting changed.
     fn refresh_html_image_preview_enabled(&mut self) -> bool {
         let enabled = self.render_html_enabled_for_source();
@@ -5057,7 +4526,20 @@ impl Editor {
     /// Use the variable row index for media and prose spacing. Notes made of
     /// uniform rows still use the fold map's constant time viewport lookup.
     fn native_block_layout_enabled(&self) -> bool {
-        self.native_previews_enabled() && self.native_blocks.has_variable_rows()
+        self.native_previews_enabled()
+            && !self.deferred_structural_layout()
+            && self.native_blocks.has_variable_rows()
+    }
+
+    /// A deferred structural edit owns the exact block index; the old native
+    /// row map is keyed to the old line count. Until adopt applies the new
+    /// index, paint through the rebased fold-visible map instead of mixing old
+    /// layout rows with new document lines.
+    fn deferred_structural_layout(&self) -> bool {
+        self.mode == Mode::Rich
+            && self.native_previews_enabled()
+            && self.blocks_dirty
+            && (self.deferred_topology || self.doc.line_count() != self.blocks.line_count())
     }
 
     fn active_visual_blocks(&self) -> [Option<blocks::BlockId>; 2] {
@@ -5108,12 +4590,8 @@ impl Editor {
             .map_or(std::borrow::Cow::Borrowed(text), std::borrow::Cow::Owned)
     }
 
-    pub(crate) fn outline_draft_line(&self, cx: &App) -> Option<usize> {
-        if self.mode == Mode::Rich && self.rich_surface == RichSurface::Zorite {
-            self.rich.read(cx).fence_draft_row()
-        } else {
-            self.fence_draft_line()
-        }
+    pub(crate) fn outline_draft_line(&self, _cx: &App) -> Option<usize> {
+        self.fence_draft_line()
     }
 
     /// Keep the display-only fence draft aligned with the authoritative source.
@@ -5174,10 +4652,47 @@ impl Editor {
         if self.document_kind.is_plain_text() {
             return;
         }
-        self.install_block_index(&self.doc.text());
+        self.install_block_index(&self.doc.text(), false);
     }
 
-    fn install_block_index(&mut self, source: &str) {
+    /// Rebuild after a proven local newline insert. The caller has already
+    /// remapped the memoized soft-wrap estimates; the fresh index must not
+    /// discard them and force a whole-document re-estimate.
+    fn rebuild_block_index_preserving_wrap_estimates(&mut self) {
+        if self.document_kind.is_plain_text() {
+            return;
+        }
+        self.install_block_index(&self.doc.text(), true);
+    }
+
+    /// Rebuild after a same-line structural edit (fence, heading/list marker,
+    /// table or definition shape). Besides the edited line, clear estimates
+    /// for every line whose owning block changed: opening a fence turns all
+    /// following prose into code rows with a different font and inset, so
+    /// reusing their old paragraph estimates would leave stale heights.
+    fn rebuild_block_index_after_inline_edit(&mut self, line: usize) {
+        if self.document_kind.is_plain_text() {
+            return;
+        }
+        let old_lines = self
+            .blocks
+            .block_at_line(line)
+            .map(|block| block.lines.clone());
+        self.install_block_index(&self.doc.text(), true);
+        let new_lines = self
+            .blocks
+            .block_at_line(line)
+            .map(|block| block.lines.clone());
+        let mut start = line;
+        let mut end = line.saturating_add(1);
+        for lines in [old_lines, new_lines].into_iter().flatten() {
+            start = start.min(lines.start);
+            end = end.max(lines.end);
+        }
+        self.native_blocks.clear_line_wrap_height_range(start..end);
+    }
+
+    fn install_block_index(&mut self, source: &str, preserve_wrap_estimates: bool) {
         if self.document_kind.is_plain_text() {
             self.blocks_dirty = false;
             return;
@@ -5193,12 +4708,30 @@ impl Editor {
             if self.reuse_committed_index(&committed) {
                 return;
             }
-            self.apply_block_index(source, committed.native(), Some(Arc::downgrade(&committed)));
+            let Some(index) = committed.native() else {
+                // The worker released without a reusable Native projection
+                // (for example a transient draft capture). Keep the old index
+                // and defer instead of parsing synchronously on the UI thread.
+                self.blocks_dirty = true;
+                self.deferred_structure = true;
+                self.folds.deferred_projection = true;
+                if self.pending_defer_viewport.is_none() {
+                    self.pending_defer_viewport = Some(self.layout_viewport_anchor());
+                }
+                return;
+            };
+            self.apply_block_index(
+                source,
+                index,
+                Some(Arc::downgrade(&committed)),
+                preserve_wrap_estimates,
+                false,
+            );
         } else {
             let structure = markdown_revision::NativeStructure::local(source, draft_line);
             let exact_local = !view_only && draft_line.is_none();
             let no_disclosures = structure.disclosures.is_empty();
-            self.apply_block_index(source, structure, None);
+            self.apply_block_index(source, structure, None, preserve_wrap_estimates, false);
             if exact_local {
                 self.block_index_edit = Some((self.doc.edit_serial, no_disclosures));
             }
@@ -5215,6 +4748,10 @@ impl Editor {
             return false;
         }
         self.blocks_dirty = false;
+        self.deferred_structure = false;
+        self.deferred_topology = false;
+        self.folds.deferred_projection = false;
+        self.pending_defer_viewport = None;
         if self.block_fold_projection_cleared {
             let origin = self
                 .block_index_origin
@@ -5229,18 +4766,34 @@ impl Editor {
         true
     }
 
+    /// Whether a committed root describes exactly the bytes currently shown.
+    /// Only then may its index reuse memoized soft-wrap estimates, which are
+    /// keyed to the current line text.
+    fn source_matches_document(&self, source: &str) -> bool {
+        source.len() == self.doc.total_bytes() && self.doc.text() == source
+    }
+
     fn apply_block_index(
         &mut self,
         source: &str,
         structure: markdown_revision::NativeStructure,
         origin: Option<Weak<CommittedMarkdown>>,
+        preserve_wrap_estimates: bool,
+        preserve_table_state: bool,
     ) {
+        let saved_table = preserve_table_state
+            .then(|| self.active_table.clone())
+            .flatten();
         self.blocks_dirty = false;
-        self.active_table = None;
-        self.last_table_cells.clear();
+        self.deferred_structure = false;
+        self.deferred_topology = false;
+        if !preserve_table_state {
+            self.active_table = None;
+            self.last_table_cells.clear();
+            self.table_horizontal_scroll.clear();
+        }
         self.last_painted_tables.clear();
         self.native_table_resize = None;
-        self.table_horizontal_scroll.clear();
         self.native_code_highlights.clear();
         self.ime_index_restore = None;
         self.source_list_item = None;
@@ -5255,8 +4808,32 @@ impl Editor {
         });
         self.block_fold_projection_cleared = false;
         self.folds.index_headings(&self.doc, &self.blocks);
-        self.native_blocks.clear_wrap_heights();
+        if !preserve_wrap_estimates {
+            self.native_blocks.clear_wrap_heights();
+        }
         self.native_blocks.sync_index(&self.blocks, source);
+        if let Some(saved) = saved_table.as_ref() {
+            let rebound = self.blocks.blocks().iter().find(|block| {
+                block.kind == blocks::BlockKind::Table && block.lines.start == saved.first_line
+            });
+            if let Some(block) = rebound {
+                let (rows, columns) = self
+                    .native_blocks
+                    .table_for_block(block.id)
+                    .map_or((usize::MAX, usize::MAX), |table| {
+                        (table.rows.len(), table.columns)
+                    });
+                self.active_table = Some(InlineTable {
+                    block_id: block.id,
+                    first_line: saved.first_line,
+                    selected_row: saved.selected_row.min(rows.saturating_sub(1)),
+                    selected_column: saved.selected_column.min(columns.saturating_sub(1)),
+                });
+            } else {
+                self.table_horizontal_scroll.set(saved.first_line, 0.);
+                self.finish_active_table();
+            }
+        }
     }
 
     fn ensure_block_index(&mut self) {
@@ -5285,6 +4862,9 @@ impl Editor {
         let visible = self.mode == Mode::Rich;
         if self.folds.show_disclosures != visible && !self.folds.disclosures.is_empty() {
             self.folds.show_disclosures = visible;
+            if !visible {
+                self.folds.revealed_disclosures.clear();
+            }
             self.folds.rebuild(&self.doc);
         }
     }
@@ -5302,6 +4882,7 @@ impl Editor {
         };
         let screen_top = self.native_top_of_line(line).map(|top| top - self.scroll_y);
         let selection_hidden_before = self.selection_hidden_by_fold();
+        self.folds.revealed_disclosures.remove(&line);
         self.folds.disclosures[index].open = !self.folds.disclosures[index].open;
         // Like a heading triangle, a disclosure triangle changes only the
         // viewport. Keep a caret or selection in the hidden source rows exact;
@@ -5319,24 +4900,87 @@ impl Editor {
         cx.notify();
     }
 
+    /// Snapshot the heading boundaries a splice can move or remove before the
+    /// document changes. Returns `None` when no fold can be affected, so
+    /// ordinary typing and fold-free documents do no extra work.
+    fn capture_fold_edit(&self, start: Pos, end: Pos, inserted: &str) -> Option<FoldEdit> {
+        if self.folds.folded_heads.is_empty()
+            && self.folds.disclosures.is_empty()
+            && self.folds.callouts.is_empty()
+            && self.folds.spans.is_empty()
+        {
+            return None;
+        }
+        let structural = start.line != end.line || inserted.contains('\n');
+        if !structural
+            && !self.folds.folded_heads.contains(&start.line)
+            && self.folds.disclosure_summary(start.line).is_none()
+            && !self
+                .folds
+                .callouts
+                .iter()
+                .any(|callout| callout.header == start.line)
+        {
+            // Same-line edits elsewhere only matter for an edited folded
+            // heading or disclosure summary.
+            return None;
+        }
+        Some(FoldEdit {
+            start_line: start.line,
+            end_line: end.line,
+            start_col: start.col,
+            end_col: end.col,
+            inserted: inserted.to_owned(),
+            inserted_lines: inserted.bytes().filter(|byte| *byte == b'\n').count(),
+            start_text: (self.folds.folded_heads.contains(&start.line)
+                || self.folds.disclosure_summary(start.line).is_some()
+                || self
+                    .folds
+                    .callouts
+                    .iter()
+                    .any(|callout| callout.header == start.line))
+            .then(|| self.doc.line(start.line).to_owned()),
+            end_text: (end.line != start.line
+                && (self.folds.folded_heads.contains(&end.line)
+                    || self.folds.disclosure_summary(end.line).is_some()
+                    || self
+                        .folds
+                        .callouts
+                        .iter()
+                        .any(|callout| callout.header == end.line)))
+            .then(|| self.doc.line(end.line).to_owned()),
+        })
+    }
+
     fn replace_document_text(&mut self, start: Pos, end: Pos, inserted: &str, typed: bool) {
         self.in_trailing_paragraph = false;
         self.native_image_resize = None;
-        self.rich_profile = None;
         let preserve_list_item =
             self.mode == Mode::Source && self.can_preserve_source_list_item(start, end, inserted);
         self.source_list_item = None;
+        let fold_edit = self.capture_fold_edit(start, end, inserted);
         if self.mode == Mode::Rich && self.markdown_features_enabled() {
             let old_range = self.doc.byte_of(start)..self.doc.byte_of(end);
             let old_line = self.doc.line(start.line).to_owned();
-            let paragraph = ((start.line != end.line || inserted.contains('\n'))
-                && inserted.len() <= LOCAL_PROSE_MAX_BYTES)
-                .then(|| self.plain_paragraph_for_edit(start.line, end.line))
+            let structural = start.line != end.line || inserted.contains('\n');
+            // A single inserted/removed LF inside one paragraph row is a soft
+            // break. Markup-bearing rows may use the same local block rebase:
+            // the proof only permits rows whose edited line cannot gain a
+            // cross-line parser record or start a new block on the next row.
+            let soft_break =
+                structural && self.paragraph_soft_break_candidate(start, end, inserted);
+            let paragraph = (structural && inserted.len() <= LOCAL_PROSE_MAX_BYTES)
+                .then(|| self.plain_paragraph_for_edit(start.line, end.line, soft_break))
                 .flatten();
             self.doc.replace(start, end, inserted);
-            if !paragraph
-                .is_some_and(|id| self.rebase_plain_paragraph(id, start.line..end.line + 1))
-            {
+            if let Some(fold_edit) = &fold_edit {
+                self.folds.rebase_folded_heads(fold_edit, &self.doc);
+                self.folds
+                    .rebase_projection_for_line_edit(fold_edit, &self.doc);
+            }
+            if !paragraph.is_some_and(|id| {
+                self.rebase_plain_paragraph(id, start.line..end.line + 1, soft_break)
+            }) {
                 self.refresh_blocks_after_edit(old_range, inserted, &old_line, typed);
             }
         } else {
@@ -5345,6 +4989,11 @@ impl Editor {
                 && !inserted.contains('\n');
             let previous = check_folds.then(|| self.doc.line(start.line).to_owned());
             self.doc.replace(start, end, inserted);
+            if let Some(fold_edit) = &fold_edit {
+                self.folds.rebase_folded_heads(fold_edit, &self.doc);
+                self.folds
+                    .rebase_projection_for_line_edit(fold_edit, &self.doc);
+            }
             // Source edits need only their text and fold geometry. Reparse on
             // entering Rich or when a structural command requests the index.
             self.blocks_dirty = self.markdown_features_enabled();
@@ -5364,7 +5013,7 @@ impl Editor {
                 self.ensure_block_index();
             }
         }
-        self.refresh_folds_after_edit(start, end, inserted);
+        self.refresh_folds_after_edit(start, end, inserted, fold_edit.is_some());
         if preserve_list_item {
             self.source_list_item = Some(SourceListItem {
                 line: start.line,
@@ -5418,7 +5067,7 @@ impl Editor {
             .last()
             .map_or(0, |quote| quote.end);
         let after_quote = &line[quote_end..];
-        if zorite_editor::list_prefix(after_quote).is_none() {
+        if list_syntax::list_prefix(after_quote).is_none() {
             return false;
         }
         let body_start = quote_end + plain_body_start(after_quote);
@@ -5454,9 +5103,47 @@ impl Editor {
                 && self.index_list_item_starts_at(start.line))
     }
 
-    fn plain_paragraph_for_edit(&self, start: usize, end: usize) -> Option<blocks::BlockId> {
+    /// One LF between two non-empty fragments of the same source row is a
+    /// CommonMark soft break. Removing that LF is its exact inverse. Neither
+    /// can change the enclosing block as long as the new row start is inert, so
+    /// the index can rebase a single paragraph instead of reparsing the file.
+    fn paragraph_soft_break_candidate(&self, start: Pos, end: Pos, inserted: &str) -> bool {
+        if start.line == end.line {
+            if !matches!(inserted, "\n" | "\r\n")
+                || start.col != end.col
+                || start.line >= self.doc.line_count()
+            {
+                return false;
+            }
+            let line = self.doc.line(start.line);
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            if start.col == 0 || start.col >= line.len() || !line.is_char_boundary(start.col) {
+                return false;
+            }
+            paragraph_soft_break_row_is_inert(line)
+                && paragraph_continuation_row(&line[start.col..])
+        } else if start.line + 1 == end.line && inserted.is_empty() {
+            if end.line >= self.doc.line_count() {
+                return false;
+            }
+            let removed = self.doc.text_between(start, end);
+            (removed == "\n" || removed == "\r\n")
+                && paragraph_soft_break_row_is_inert(self.doc.line(start.line))
+                && paragraph_soft_break_row_is_inert(self.doc.line(end.line))
+        } else {
+            false
+        }
+    }
+
+    fn plain_paragraph_for_edit(
+        &self,
+        start: usize,
+        end: usize,
+        allow_markup: bool,
+    ) -> Option<blocks::BlockId> {
         if !self.native_previews_enabled()
             || self.blocks_dirty
+            || self.blocks.line_count() != self.doc.line_count()
             || self.blocks.source_len() != self.doc.total_bytes()
             || self.active_table.is_some()
             || self.fence_draft.is_some()
@@ -5477,13 +5164,19 @@ impl Editor {
             && block.source_range.end == self.doc.line_byte_start(lines.end)
             && (lines.start == 0 || self.doc.is_commonmark_blank(lines.start - 1))
             && (lines.end == self.doc.line_count() || self.doc.is_commonmark_blank(lines.end))
-            && lines
-                .clone()
-                .all(|line| plain_prose_line(self.doc.line(line))))
+            && (allow_markup
+                || lines
+                    .clone()
+                    .all(|line| plain_prose_line(self.doc.line(line)))))
         .then_some(block.id)
     }
 
-    fn rebase_plain_paragraph(&mut self, id: blocks::BlockId, edited_rows: Range<usize>) -> bool {
+    fn rebase_plain_paragraph(
+        &mut self,
+        id: blocks::BlockId,
+        edited_rows: Range<usize>,
+        allow_markup: bool,
+    ) -> bool {
         let Some(old) = self.blocks.block(id) else {
             return false;
         };
@@ -5508,7 +5201,7 @@ impl Editor {
             if self.doc.is_commonmark_blank(line) {
                 break;
             }
-            if !plain_prose_line(text) {
+            if !allow_markup && !plain_prose_line(text) {
                 return false;
             }
             content_end = line + 1;
@@ -5566,15 +5259,58 @@ impl Editor {
         if self.rebase_leading_blank_line_around_paragraph(old_range.clone(), inserted, old_line) {
             return;
         }
-        if self.refresh_html_image_preview_enabled()
-            || self.doc.line_count() != self.blocks.line_count()
-            || inserted.contains('\n')
-        {
+        if self.refresh_html_image_preview_enabled() {
+            if self.blocks_dirty {
+                let line = self.doc.pos_of_byte(old_range.start).line;
+                let topology =
+                    inserted.contains('\n') || self.doc.line_count() != self.blocks.line_count();
+                self.defer_structural_index_refresh(topology);
+                self.native_blocks.clear_line_wrap_height(line);
+                return;
+            }
             self.rebuild_block_index();
             return;
         }
+        if self.doc.line_count() != self.blocks.line_count() || inserted.contains('\n') {
+            // A single typed newline only inserts a line inside (or at the edge
+            // of) the block that contains the caret. Estimates below that block
+            // keep their content and move down by one; re-wrapping the whole
+            // document here is what made Enter cost O(document).
+            let single_newline = matches!(inserted, "\n" | "\r\n")
+                && self.doc.line_count() == self.blocks.line_count().saturating_add(1);
+            let edited_line = self.doc.pos_of_byte(old_range.start).line;
+            let large = self.doc.total_bytes() >= DEFER_STRUCTURAL_ENTER_MIN_BYTES;
+            if large && self.committed_markdown.is_some() {
+                // Any large structural splice (single/multi insertion or
+                // deletion) defers when a committed worker can deliver the new
+                // index. Without a worker, fall through to the exact fallback
+                // instead of freezing a pure-text deferred view.
+                self.defer_structural_index_refresh(true);
+                return;
+            }
+            if self.blocks_dirty && (self.committed_markdown.is_some() || !large) {
+                // The committed worker still owns the exact index. Do not
+                // rescan or rebuild the wrap map on the Enter key; the old
+                // drawing index and its estimates stay until the unified adopt
+                // applies the new revision.
+                self.defer_structural_index_refresh(true);
+                return;
+            }
+            if single_newline {
+                let block = self
+                    .blocks
+                    .block_at_line(edited_line)
+                    .map(|block| block.lines.clone())
+                    .unwrap_or_else(|| edited_line..edited_line.saturating_add(1));
+                self.native_blocks
+                    .rebase_wrap_estimates_for_newline(block, 1);
+                self.rebuild_block_index_preserving_wrap_estimates();
+            } else {
+                self.rebuild_block_index();
+            }
+            return;
+        }
         let edited_line = self.doc.pos_of_byte(old_range.start).line;
-        self.native_blocks.set_wrap_height(edited_line, 0.);
         if let Some(block) = self
             .blocks
             .kind_at_line(edited_line, |kind| kind == blocks::BlockKind::FencedCode)
@@ -5582,6 +5318,11 @@ impl Editor {
             if block.lines.start == edited_line {
                 // The language info changes even when the marker run and the
                 // block's lines are unchanged (including inside a container).
+                if self.blocks_dirty {
+                    self.defer_structural_index_refresh(false);
+                    self.native_blocks.clear_line_wrap_height(edited_line);
+                    return;
+                }
                 self.rebuild_block_index();
                 return;
             }
@@ -5589,15 +5330,23 @@ impl Editor {
         }
         if !inserted.contains(['$', '<', '!', '['])
             && let Some(table) = self.active_table.as_ref()
-            && table
-                .table
+            && let Some(preview) = self.native_blocks.table_for_block(table.block_id)
+            && preview
                 .cell(table.selected_row, table.selected_column)
                 .is_some()
             && table
-                .cell_range(&self.doc, table.selected_row, table.selected_column)
+                .cell_range(
+                    &self.doc,
+                    &preview,
+                    table.selected_row,
+                    table.selected_column,
+                )
                 .is_some_and(|cell| old_range.start >= cell.start && old_range.end <= cell.end)
             && !inserted.contains('\n')
         {
+            // The canonical table must be the only strong reference before
+            // `rebase_table_row_edit` can update it in place.
+            drop(preview);
             if self
                 .blocks
                 .rebase_table_cell_edit(old_range.clone(), inserted)
@@ -5606,13 +5355,19 @@ impl Editor {
                 self.block_index_edit = None;
                 self.native_blocks
                     .rebase_after_edit(old_range.clone(), inserted.len());
-                if let Some(table) = self.active_table.as_mut() {
+                if let Some(table) = self.active_table.as_ref() {
                     let line = self.doc.pos_of_byte(old_range.start).line;
                     let line_start = self.doc.line_byte_start(line);
                     let columns = old_range.start.saturating_sub(line_start)
                         ..old_range.end.saturating_sub(line_start);
+                    let block_id = table.block_id;
                     let row = table.selected_row;
-                    table.rebase_edit(row, columns, inserted.len());
+                    self.native_blocks.rebase_table_row_edit(
+                        block_id,
+                        row,
+                        columns,
+                        inserted.len(),
+                    );
                 }
                 return;
             }
@@ -5642,7 +5397,7 @@ impl Editor {
                         || span.source_range.start >= old_range.end
                 })
             })
-            && plain_prose_body_edit(old_line, &new_line, old_column, inserted);
+            && plain_prose_body_edit(old_line, &new_line, old_column.clone(), inserted);
         if self.rebase_isolated_heading_prefix(
             edited_line,
             old_range.clone(),
@@ -5653,7 +5408,12 @@ impl Editor {
         ) {
             return;
         }
+        let visual_block = self
+            .blocks
+            .block_at_line(edited_line)
+            .is_some_and(|block| block.kind.is_visual());
         let marker_change = front_matter_edit
+            || visual_block
             || (!ordinary_body
                 && (block_marker_changed(
                     old_line,
@@ -5662,13 +5422,32 @@ impl Editor {
                 ) || native_links::literal_boundary_may_change(old_line, &new_line)));
         let quote_inline_change = (native_markup::quote_depth(&self.blocks, edited_line) > 0
             || native_markup::quote_depth(&self.blocks, edited_line.saturating_sub(1)) > 0)
-            && (old_line.contains(['*', '_', '~', '[', ']', '\\', '`'])
-                || new_line.contains(['*', '_', '~', '[', ']', '\\', '`']));
+            && (old_line.contains(['*', '_', '~', '\\', '`'])
+                || new_line.contains(['*', '_', '~', '\\', '`']));
+        let inline_marker_edit = !marker_change
+            && !quote_inline_change
+            && inline_marker_edit_may_change(old_line, &new_line, old_column.clone(), inserted);
+        // A paragraph/heading/item line that already carries inline markup is
+        // the only place where a failed local proof may defer: visual payloads
+        // (images, tables, formulas) must still update their exact geometry.
+        let inline_text_context = !marker_change
+            && self.blocks.block_at_line(edited_line).is_some_and(|block| {
+                matches!(
+                    block.kind,
+                    blocks::BlockKind::Paragraph
+                        | blocks::BlockKind::Heading(_)
+                        | blocks::BlockKind::Item
+                ) && (old_line.contains(['$', '[', ']', '|'])
+                    || new_line.contains(['$', '[', ']', '|']))
+            });
         if !marker_change && !quote_inline_change {
             // No later preview needs shifted byte ranges. Keep ordinary prose
             // typing cheap, but rebase inline math even after the last block
             // preview. Edits to the formula delimiters or contents reparse.
-            if !self.native_blocks.has_preview_after_line(edited_line)
+            // Inline marker edits still take the rebase so their trailing byte
+            // cannot stay outside the block's source range.
+            if !inline_marker_edit
+                && !self.native_blocks.has_preview_after_line(edited_line)
                 && !self.blocks.has_document_markup_after(old_range.start)
                 && !self.blocks.has_inline_markup_after(old_range.start)
                 && self
@@ -5678,6 +5457,7 @@ impl Editor {
                     .is_none_or(|callout| callout.end <= edited_line)
                 && (!ordinary_body || self.blocks.blocks().len() > 128)
             {
+                self.refresh_native_line_wrap_estimate(edited_line);
                 return;
             }
             if self.blocks.source_len() == self.doc.total_bytes().saturating_add_signed(-delta)
@@ -5710,10 +5490,214 @@ impl Editor {
                     self.ime_index_restore = None;
                 }
                 self.native_blocks.rebase_after_line(edited_line, delta);
+                self.refresh_native_line_wrap_estimate(edited_line);
+                if inline_marker_edit {
+                    self.defer_inline_index_refresh();
+                }
+                return;
+            }
+            // The local proof cannot describe this edit (for example it landed
+            // inside an existing formula), or a deferred revision still owns
+            // the exact index. Keep the previous index for the frame and let
+            // the committed worker replace it; visual payloads are applied by
+            // the unified adopt when it is ready.
+            if self.blocks_dirty || inline_marker_edit || inline_text_context {
+                let was_dirty = self.blocks_dirty;
+                self.defer_block_index_after_edit(edited_line);
+                if !was_dirty {
+                    // A failed same-line local proof still changed the parsed
+                    // projection even though line topology did not move.
+                    self.deferred_structure = true;
+                }
                 return;
             }
         }
-        self.rebuild_block_index();
+        if self.blocks_dirty
+            || (self.doc.total_bytes() >= DEFER_STRUCTURAL_ENTER_MIN_BYTES
+                && self.committed_markdown.is_some())
+        {
+            // Large notes defer same-line structural reclassification to the
+            // committed worker as well; small notes keep the exact synchronous
+            // fallback used by existing harnesses. Adopt drops the wrap map, so
+            // invalidating the row map on this key would only add a full layout
+            // rebuild.
+            self.defer_structural_index_refresh(false);
+            return;
+        }
+        self.rebuild_block_index_after_inline_edit(edited_line);
+    }
+
+    /// Mark the parsed projection stale without parsing it here. The host's
+    /// existing debounced committed-revision worker adopts the new index on a
+    /// later frame; until then the old index is only used for display.
+    fn defer_inline_index_refresh(&mut self) {
+        if self.document_kind.is_plain_text() {
+            return;
+        }
+        self.blocks_dirty = true;
+        self.block_index_edit = None;
+        self.block_index_origin.get_mut().take();
+    }
+
+    fn defer_block_index_after_edit(&mut self, line: usize) {
+        self.defer_inline_index_refresh();
+        self.native_blocks.clear_line_wrap_height(line);
+    }
+
+    fn defer_structural_index_refresh(&mut self, line_topology: bool) {
+        self.deferred_structure = true;
+        self.deferred_topology |= line_topology;
+        self.folds.deferred_projection = true;
+        if self.pending_defer_viewport.is_none() {
+            self.pending_defer_viewport = Some(self.layout_viewport_anchor());
+        }
+        self.defer_inline_index_refresh();
+    }
+
+    /// Keep the defer-time anchor aligned with user scrolling. A same-line
+    /// structural defer keeps variable-row geometry; topology defers use the
+    /// uniform fallback geometry.
+    fn refresh_pending_defer_anchor_after_scroll(&mut self) {
+        if !self.blocks_dirty || self.mode != Mode::Rich || !self.native_previews_enabled() {
+            return;
+        }
+        self.pending_defer_viewport = Some(if self.deferred_structural_layout() {
+            self.uniform_viewport_anchor()
+        } else {
+            self.layout_viewport_anchor()
+        });
+    }
+
+    fn layout_viewport_anchor(&self) -> ViewportAnchor {
+        let layout = self.native_blocks.layout();
+        let row_height = self.row_height.max(1.);
+        let top = layout.top_of_line(
+            layout
+                .row_at_y(self.scroll_y.max(0.))
+                .and_then(|row| layout.line_at(row))
+                .unwrap_or(0),
+        );
+        let source_line = layout
+            .row_at_y(self.scroll_y.max(0.))
+            .and_then(|row| layout.line_at(row))
+            .unwrap_or(0)
+            .min(self.doc.line_count().saturating_sub(1));
+        ViewportAnchor {
+            source_line,
+            intra_row: top.map_or(0., |top| {
+                ((self.scroll_y.max(0.) - top) / row_height).clamp(0., 0.999)
+            }),
+        }
+    }
+
+    fn uniform_viewport_anchor(&self) -> ViewportAnchor {
+        let row_height = self.row_height.max(1.);
+        let row = (self.scroll_y.max(0.) / row_height) as usize;
+        let line = self
+            .folds
+            .line_at(&self.doc, row)
+            .or_else(|| (row < self.doc.line_count()).then_some(row))
+            .unwrap_or(0)
+            .min(self.doc.line_count().saturating_sub(1));
+        ViewportAnchor {
+            source_line: line,
+            intra_row: ((self.scroll_y.max(0.) / row_height) - row as f32).clamp(0., 0.999),
+        }
+    }
+
+    /// Pull the background committed native index into the drawing model when
+    /// it is ready and still describes the exact current source. Never waits
+    /// and never parses: a pending worker just keeps the old index visible
+    /// until a later frame.
+    /// A command-driven exact apply consumes the deferred index without going
+    /// through adopt. Restore its captured viewport on the next frame.
+    fn restore_pending_deferred_viewport(&mut self, cx: &mut Context<Self>) {
+        if self.mode != Mode::Rich || !self.native_previews_enabled() {
+            // Deferred anchors carry Rich source-line geometry; restoring one
+            // on the Source/Reading canvas would jump to a fallback row.
+            return;
+        }
+        if self.blocks_dirty || self.deferred_structural_layout() {
+            return;
+        }
+        if let Some(anchor) = self.pending_defer_viewport.take() {
+            self.restore_viewport_anchor(anchor, cx);
+        }
+    }
+
+    fn adopt_ready_committed_index(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.blocks_dirty
+            || self.mode != Mode::Rich
+            || self.rich_surface != RichSurface::Native
+            // The worker captured the unmasked source. Applying that index
+            // while a draft fence is active would let an unterminated ``` swallow
+            // all following paragraphs. Keep the masked draft projection until
+            // the draft is committed or cancelled.
+            || self.fence_draft_source_line().is_some()
+        {
+            return;
+        }
+        if self.committed_source_serial.get()
+            != Some((self.doc.edit_serial, self.doc.total_bytes()))
+        {
+            return;
+        }
+        let Some(root) = self
+            .committed_markdown
+            .as_ref()
+            .and_then(|slot| slot.borrow().clone())
+        else {
+            return;
+        };
+        let anchor = self
+            .pending_defer_viewport
+            .or_else(|| self.deferred_viewport_anchor());
+        let caret_was_visible = self.folds.row_of(self.cursor.line).is_some();
+        let _ = self.prepare_committed_structure_preserving(&root, true, true);
+        if !self.blocks_dirty {
+            // Only a successful apply consumes the defer-time anchor. A
+            // Pending worker frame keeps it for the later ready frame.
+            self.pending_defer_viewport = None;
+            if caret_was_visible {
+                let clamped = self.folds.row_of(self.cursor.line).is_none()
+                    && self.clamp_caret_out_of_hidden_fold();
+                if clamped {
+                    self.refresh_caret_blink(window, cx);
+                    self.ensure_cursor_visible();
+                }
+            }
+            if let Some(anchor) = anchor {
+                self.restore_viewport_anchor(anchor, cx);
+            }
+        }
+    }
+
+    /// Viewport identity of the deferred pure-text row map. It is captured
+    /// before adopting the new index so the same source line stays at the top.
+    fn deferred_viewport_anchor(&self) -> Option<ViewportAnchor> {
+        if !self.deferred_structural_layout() {
+            return None;
+        }
+        if let Some(anchor) = self.pending_defer_viewport {
+            return Some(anchor);
+        }
+        let row_height = self.row_height.max(1.);
+        let row = (self.scroll_y.max(0.) / row_height) as usize;
+        // The deferred paint falls back to uniform rows, but scroll_y still
+        // came from the last Native layout. Recover its source line first so
+        // visual-block row compaction cannot shift the anchor by hundreds of
+        // lines; edit-below cases keep that line valid in the new document.
+        let layout = self.native_blocks.layout();
+        let line = layout
+            .row_at_y(self.scroll_y.max(0.))
+            .and_then(|row| layout.line_at(row))
+            .or_else(|| self.folds.line_at(&self.doc, row))
+            .or_else(|| (row < self.doc.line_count()).then_some(row))?
+            .min(self.doc.line_count().saturating_sub(1));
+        Some(ViewportAnchor {
+            source_line: line,
+            intra_row: ((self.scroll_y.max(0.) / row_height) - row as f32).clamp(0., 0.999),
+        })
     }
 
     /// A blank line inserted or removed immediately before an isolated
@@ -5816,8 +5800,12 @@ impl Editor {
             ) {
                 return false;
             }
+            // The deleted blank row itself must be dropped: without it the
+            // later paragraph's cached measure shifts from line+1 onto line
+            // and collides with the blank row's stale key. HashMap iteration
+            // order would then decide which entry survives.
             self.native_blocks.rebase_after_plain_paragraph(
-                line + 1..line + 1,
+                line..line + 1,
                 -1,
                 -(removed_len as isize),
             );
@@ -5899,7 +5887,9 @@ impl Editor {
         // The edited line's cached row still has its old H2 height. Invalidate
         // the same way a proven paragraph rebase does so the next layout reads
         // the demoted block, recomputes painted rows and scroll extent, and
-        // keeps every later visual range on the exact rebase path.
+        // keeps every later visual range on the exact rebase path. The line's
+        // own estimate must be dropped too: it was keyed by the heading size.
+        self.native_blocks.clear_line_wrap_height(line);
         self.native_blocks.invalidate_layout();
         self.folds.index_headings(&self.doc, &self.blocks);
         true
@@ -5915,18 +5905,134 @@ impl Editor {
         self.doc.line(0).trim_start_matches('\u{feff}').trim() == "---"
     }
 
+    /// Re-estimate the single edited Rich line and patch its row in place.
+    /// Same-line text edits cannot change paragraph flow, so invalidating the
+    /// complete row map would only repeat the same O(rows) classification for
+    /// every keystroke. Lines whose geometry is owned by a visual surface keep
+    /// the rebuild path.
+    fn refresh_native_line_wrap_estimate(&mut self, line: usize) {
+        if line >= self.doc.line_count() {
+            return;
+        }
+        if self.doc.is_commonmark_blank(line) {
+            self.native_blocks.set_estimated_wrap_height(line, 0.);
+            return;
+        }
+        let Some(block) = self.blocks.block_at_line(line) else {
+            self.native_blocks.clear_line_wrap_height(line);
+            return;
+        };
+        if self.native_blocks.is_collapsed_visual(block.id)
+            || self.native_blocks.line_has_display_math(line)
+        {
+            self.native_blocks.clear_line_wrap_height(line);
+            return;
+        }
+        let width = self
+            .last_viewport
+            .map_or(self.typography.content_width, |(width, _)| width);
+        let content_width = prose::content_width(width, self.typography.content_width);
+        let font_size = self.typography.size;
+        let media_resolved = self.native_blocks.inline_media_resolved(&self.blocks, line);
+        let rows = SourceRows::estimate_rich_line_with_media(
+            SourceRows::rich_line_context(
+                &self.text_system,
+                &self.native_font,
+                &self.doc,
+                &self.blocks,
+            ),
+            line,
+            content_width,
+            font_size,
+            media_resolved,
+        );
+        let text_height = native_blocks::heading_at_line(&self.blocks, line)
+            .map_or(self.row_height, |level| {
+                font_size * prose::heading_scale(level) * prose::HEADING_LINE_RATIO
+            });
+        let extra = text_height * (rows.max(1) - 1) as f32;
+        self.native_blocks.set_estimated_wrap_height(line, extra);
+    }
+
+    /// Viewport rows plus three screens above/below, and a separate bounded
+    /// window around the caret. Keeping them disjoint bounds the shaped work
+    /// even when select-all or session restore leaves the caret far away.
+    fn precise_estimate_rows(&self, visible_len: usize) -> PreciseRows {
+        if visible_len == 0 {
+            return PreciseRows::default();
+        }
+        let row_height = self.row_height.max(1.);
+        let screen_rows = self.last_viewport.map_or(24, |(_, height)| {
+            ((height / row_height).ceil() as usize).max(1)
+        });
+        let margin = screen_rows.saturating_mul(3).max(8);
+        let top_row = if self.mode == Mode::Source {
+            self.source_rows
+                .heights
+                .index_at((self.scroll_y.max(0.) / row_height) as usize)
+        } else {
+            // The Native layout collapses visual continuation lines, so its
+            // row numbers are not fold-visible line rows. Convert through the
+            // source line before building the row-indexed estimate window.
+            self.native_blocks
+                .layout()
+                .row_at_y(self.scroll_y.max(0.))
+                .and_then(|row| self.native_blocks.layout().line_at(row))
+                .and_then(|line| self.folds.row_of(line))
+                .unwrap_or(0)
+        }
+        .min(visible_len - 1);
+        let viewport = top_row.saturating_sub(margin)
+            ..top_row
+                .saturating_add(screen_rows)
+                .saturating_add(margin)
+                .min(visible_len);
+        let cursor = self
+            .folds
+            .row_of(self.cursor.line)
+            .filter(|row| *row < visible_len)
+            .map(|row| {
+                row.saturating_sub(screen_rows)
+                    ..row
+                        .saturating_add(screen_rows)
+                        .saturating_add(1)
+                        .min(visible_len)
+            })
+            .unwrap_or(0..0);
+        PreciseRows::new(viewport, cursor)
+    }
+
     fn ensure_native_layout(&mut self) -> bool {
-        if self.mode == Mode::Source {
-            self.source_rows.ensure(&self.folds, &self.doc);
+        if self.deferred_structural_layout() {
+            // A deferred structural edit owns the exact index. Keep painting
+            // the previous row map until adopt applies the new line count
+            // instead of rebuilding O(visible_len) on the edit frame.
             return false;
         }
-        if !self.native_block_layout_enabled() {
+        if self.mode == Mode::Source {
+            let visible_len = self.folds.visible_len(&self.doc);
+            let precise_rows = self.precise_estimate_rows(visible_len);
+            let text_system = self.text_system.clone();
+            self.source_rows
+                .ensure(&self.folds, &self.doc, &text_system, precise_rows);
+            return false;
+        }
+        if !self.native_previews_enabled() {
+            return false;
+        }
+        // Build the variable-row layout at least once per key even when no
+        // measurement exists yet: off-screen wrapped lines are exactly what
+        // makes `has_variable_rows` true. Afterwards a truly uniform document
+        // may fall back to the constant-time fold map until it is invalidated.
+        if !self.native_block_layout_enabled() && self.native_blocks.layout_is_current() {
             return false;
         }
         let line_count = self.doc.line_count();
         let visible_len = self.folds.visible_len(&self.doc);
+        let precise_rows = self.precise_estimate_rows(visible_len);
         let folds = &self.folds;
         let doc = &self.doc;
+        let blocks = &self.blocks;
         let row_height = self.row_height;
         let width = self
             .last_viewport
@@ -5934,7 +6040,38 @@ impl Editor {
         let content_width = prose::content_width(width, self.typography.content_width);
         let active_visuals = self.active_visual_blocks();
         let fold_generation = folds.generation;
-        self.native_blocks.ensure_layout(
+        let font_size = self.typography.size;
+        let text_system = self.text_system.clone();
+        let font = self.native_font.clone();
+        let mut resolved_lines = HashSet::new();
+        for row in precise_rows.rows() {
+            if let Some(line) = folds.line_at(doc, row)
+                && self.native_blocks.inline_media_resolved(blocks, line)
+            {
+                resolved_lines.insert(line);
+            }
+        }
+        let estimate = move |line: usize, precise: bool| {
+            let media_resolved = precise && resolved_lines.contains(&line);
+            if precise {
+                SourceRows::estimate_rich_line_with_media(
+                    SourceRows::rich_line_context(&text_system, &font, doc, blocks),
+                    line,
+                    content_width,
+                    font_size,
+                    media_resolved,
+                )
+            } else {
+                SourceRows::estimate_rich_line_preliminary(
+                    doc,
+                    blocks,
+                    line,
+                    content_width,
+                    font_size,
+                )
+            }
+        };
+        self.native_blocks.ensure_layout_with_bounded_estimates(
             &self.blocks,
             line_count,
             visible_len,
@@ -5943,10 +6080,13 @@ impl Editor {
             // NBSP/U+3000/form-feed lines are paragraph content, not gaps.
             |line| doc.is_commonmark_blank(line),
             row_height,
-            self.typography.size,
+            font_size,
             content_width,
             active_visuals,
             fold_generation,
+            Some(&self.native_font),
+            precise_rows,
+            estimate,
         )
     }
 
@@ -6006,7 +6146,11 @@ impl Editor {
     fn native_height_of_line(&mut self, line: usize) -> f32 {
         self.ensure_native_layout();
         if self.mode == Mode::Source {
-            self.source_rows.by_line.get(&line).copied().unwrap_or(1) as f32 * self.row_height
+            self.source_rows
+                .by_line
+                .get(&line)
+                .map_or(1, |measure| measure.rows) as f32
+                * self.row_height
         } else if self.native_block_layout_enabled() {
             self.native_blocks
                 .layout()
@@ -6097,53 +6241,7 @@ impl Editor {
         }
     }
 
-    /// `.py_8()` on the Zorite body wrapper is two rems (32 px at the
-    /// default 16 px rem). Zorite's `row_layout()` tops are relative to the
-    /// editor itself, so this body inset must be added before comparing them
-    /// with the host scroll offset.
-    const ZORITE_BODY_PAD_Y: f32 = 32.;
-
-    /// Painted Zorite row geometry, valid only when the last layout matches the
-    /// exact source line count. `set_text` leaves the previous `line_tops`
-    /// intact until the next paint, so the line-count check makes a mode entry
-    /// use the fixed-row fallback until the deferred restore runs.
-    fn zorite_row_layout(&self, cx: &App) -> Option<Vec<(Pixels, Pixels)>> {
-        let rows = self.rich.read(cx).row_layout();
-        (rows.len() == self.doc.line_count() && !rows.is_empty()).then_some(rows)
-    }
-
-    fn zorite_scroll_target(&self, rows: Option<&[(Pixels, Pixels)]>, line: usize) -> (f32, f32) {
-        let fallback_height = self.row_height.max(1.);
-        rows.and_then(|rows| {
-            let (top, first_row_height) = rows.get(line).copied()?;
-            // `row_layout()` reports only the first wrap row's height. The
-            // following top is the exact extent of the whole logical row and
-            // therefore covers soft wraps, table surfaces and code padding.
-            let height = rows
-                .get(line + 1)
-                .map(|(next_top, _)| f32::from(*next_top) - f32::from(top))
-                .unwrap_or_else(|| f32::from(first_row_height));
-            Some((Self::ZORITE_BODY_PAD_Y + f32::from(top), height.max(1.)))
-        })
-        .unwrap_or((
-            Self::ZORITE_BODY_PAD_Y + line as f32 * fallback_height,
-            fallback_height,
-        ))
-    }
-
-    fn scroll_anchor_line(&mut self, cx: &App) -> usize {
-        if self.mode == Mode::Rich && self.rich_surface == RichSurface::Zorite {
-            let offset = (-f32::from(self.rich_scroll.offset().y)).max(0.);
-            let content_y = (offset - Self::ZORITE_BODY_PAD_Y).max(0.);
-            if let Some(rows) = self.zorite_row_layout(cx) {
-                let row = rows
-                    .partition_point(|(top, _)| f32::from(*top) <= content_y)
-                    .saturating_sub(1);
-                return row.min(rows.len().saturating_sub(1));
-            }
-            let row = (content_y / self.row_height.max(1.)).floor() as usize;
-            return self.folds.nearest_visible_line(&self.doc, row);
-        }
+    fn scroll_anchor_line(&mut self, _cx: &App) -> usize {
         self.native_line_at_y(self.scroll_y)
             .unwrap_or_else(|| self.folds.nearest_visible_line(&self.doc, 0))
     }
@@ -6152,15 +6250,6 @@ impl Editor {
     pub fn viewport_anchor(&mut self, cx: &App) -> ViewportAnchor {
         self.ensure_native_layout();
         let source_line = self.scroll_anchor_line(cx);
-        if self.mode == Mode::Rich && self.rich_surface == RichSurface::Zorite {
-            let offset = (-f32::from(self.rich_scroll.offset().y)).max(0.);
-            let rows = self.zorite_row_layout(cx);
-            let (top, row_height) = self.zorite_scroll_target(rows.as_deref(), source_line);
-            return ViewportAnchor {
-                source_line,
-                intra_row: ((offset - top) / row_height.max(1.)).clamp(0., 0.999),
-            };
-        }
         let top = self.native_top_of_line(source_line).unwrap_or(0.);
         let height = self.native_height_of_line(source_line).max(1.);
         ViewportAnchor {
@@ -6169,11 +6258,17 @@ impl Editor {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn scroll_y_for_test(&self) -> f32 {
+        self.scroll_y
+    }
+
     /// Set only the viewport. An out-of-view caret stays in its source range.
     pub fn restore_viewport_anchor(&mut self, anchor: ViewportAnchor, cx: &mut Context<Self>) {
-        self.cancel_deferred_viewport_restore();
+        self.pending_viewport_anchor = None;
         self.theme_scroll_anchor = None;
         self.reveal_pointer_caret = false;
+        self.reveal_source_caret = false;
         self.reveal_native_rich_caret = false;
         let line = anchor
             .source_line
@@ -6183,64 +6278,95 @@ impl Editor {
         } else {
             0.
         };
-        if self.mode == Mode::Rich && self.rich_surface == RichSurface::Zorite {
-            let rows = self.zorite_row_layout(cx);
-            let (top, height) = self.zorite_scroll_target(rows.as_deref(), line);
-            // At the very top the viewport sits over the body inset, above the
-            // first row. Keep that position instead of hiding the inset by
-            // restoring to the first row's painted top.
-            let mut target = if line == 0 && fraction == 0. {
-                0.
-            } else {
-                top + fraction * height
-            };
-            let max_scroll = f32::from(self.rich_scroll.max_offset().y).max(0.);
-            if max_scroll > 0. {
-                target = target.min(max_scroll);
-            }
-            let mut offset = self.rich_scroll.offset();
-            offset.y = -px(target.max(0.));
-            self.rich_scroll.set_offset(offset);
+        self.ensure_native_layout();
+        let visible_line = if self.native_block_layout_enabled() {
+            self.native_blocks.layout().nearest_line(line)
         } else {
-            self.ensure_native_layout();
-            let visible_line = if self.native_block_layout_enabled() {
-                self.native_blocks.layout().nearest_line(line)
-            } else {
-                self.folds.nearest_visible_line(&self.doc, line)
-            };
-            let top = self.native_top_of_line(visible_line).unwrap_or(0.);
-            let height = self.native_height_of_line(visible_line).max(1.);
-            self.scroll_y = (top + fraction * height).clamp(0., self.max_scroll_y());
-        }
+            self.folds.nearest_visible_line(&self.doc, line)
+        };
+        let top = self.native_top_of_line(visible_line).unwrap_or(0.);
+        let height = self.native_height_of_line(visible_line).max(1.);
+        let target = (top + fraction * height).max(0.);
+        // Before the first paint the viewport height is unknown, so a clamp
+        // would collapse the restored position to zero. Store the target and
+        // let the first layout clamp it against the real scroll range.
+        self.scroll_y = if self.last_viewport.is_some() {
+            target.clamp(0., self.max_scroll_y())
+        } else {
+            target
+        };
         cx.notify();
     }
 
-    fn zorite_jump_is_current(&self, revision: u64, generation: u64) -> bool {
-        self.mode == Mode::Rich
-            && self.rich_surface == RichSurface::Zorite
-            && self.revision == revision
-            && self.viewport_restore_generation == generation
+    /// Vertical offset that reproduces `anchor` in the current layout. The
+    /// visible row is resolved after `ensure_native_layout`, so a folded or
+    /// block-owned line still maps to the row that actually carries it.
+    fn anchor_scroll_target(&mut self, anchor: ViewportAnchor) -> f32 {
+        let line = anchor
+            .source_line
+            .min(self.doc.line_count().saturating_sub(1));
+        let fraction = if anchor.intra_row.is_finite() {
+            anchor.intra_row.clamp(0., 0.999)
+        } else {
+            0.
+        };
+        self.ensure_native_layout();
+        let visible_line = if self.native_block_layout_enabled() {
+            self.native_blocks.layout().nearest_line(line)
+        } else {
+            self.folds.nearest_visible_line(&self.doc, line)
+        };
+        let top = self.native_top_of_line(visible_line).unwrap_or(0.);
+        let height = self.native_height_of_line(visible_line).max(1.);
+        (top + fraction * height).max(0.)
     }
 
-    fn restore_scroll_anchor(&mut self, line: usize, cx: &App) {
-        let line = self.folds.nearest_visible_line(&self.doc, line);
-        if self.mode == Mode::Rich && self.rich_surface == RichSurface::Zorite {
-            let rows = self.zorite_row_layout(cx);
-            let (top, _) = self.zorite_scroll_target(rows.as_deref(), line);
-            let max_scroll = f32::from(self.rich_scroll.max_offset().y).max(0.);
-            let target = if line == 0 {
-                0.
-            } else if max_scroll > 0. {
-                top.min(max_scroll)
-            } else {
-                top
-            };
-            self.rich_scroll
-                .set_offset(point(px(0.), -px(target.max(0.))));
+    /// Restore a full source line + intra-row anchor after a layout key change
+    /// and keep correcting it for a couple of frames while estimates are
+    /// replaced by exact measurements.
+    fn apply_viewport_anchor(&mut self, anchor: ViewportAnchor) {
+        let target = self.anchor_scroll_target(anchor);
+        // Before the first paint the viewport height is unknown, so a clamp
+        // would collapse the restored position to zero. Store the target and
+        // let the first layout clamp it against the real scroll range.
+        self.scroll_y = if self.last_viewport.is_some() {
+            target.clamp(0., self.max_scroll_y())
         } else {
-            let offset = self.native_top_of_line(line).unwrap_or(0.);
-            self.scroll_y = offset.clamp(0., self.max_scroll_y());
+            target
+        };
+        self.schedule_viewport_anchor(anchor);
+    }
+
+    /// Queue 1-2 frames of anchor correction without moving the viewport now.
+    fn schedule_viewport_anchor(&mut self, anchor: ViewportAnchor) {
+        self.pending_viewport_anchor = Some(PendingViewportAnchor {
+            anchor,
+            expected_top: self.scroll_y,
+            frames_left: 2,
+        });
+    }
+
+    fn reconcile_pending_viewport_anchor(&mut self) {
+        let Some(mut pending) = self.pending_viewport_anchor else {
+            return;
+        };
+        // A user scroll (or another owner) moved the viewport; stop fighting it.
+        if (self.scroll_y - pending.expected_top).abs() > 1. {
+            self.pending_viewport_anchor = None;
+            return;
         }
+        let target = self.anchor_scroll_target(pending.anchor);
+        let target = if self.last_viewport.is_some() {
+            target.clamp(0., self.max_scroll_y())
+        } else {
+            target
+        };
+        if (target - self.scroll_y).abs() > 0.5 {
+            self.scroll_y = target;
+        }
+        pending.expected_top = self.scroll_y;
+        pending.frames_left = pending.frames_left.saturating_sub(1);
+        self.pending_viewport_anchor = (pending.frames_left > 0).then_some(pending);
     }
 
     fn selection(&self) -> Span {
@@ -6264,6 +6390,49 @@ impl Editor {
         self.doc.text_between(selection.start, selection.end)
     }
 
+    /// If an edit or adopt leaves the caret inside a fold span that was not
+    /// hidden before, unfold that fold (or clamp the caret to the nearest
+    /// visible row). Unfolding is limited to surfaces that paint fold-filtered
+    /// rows, so an intentional pointer-fold caret outside the fold is untouched.
+    fn clamp_caret_out_of_hidden_fold(&mut self) -> bool {
+        if !self.editing_source_surface() {
+            return false;
+        }
+        if self.folds.row_of(self.cursor.line).is_some() || !self.selection_hidden_by_fold() {
+            return false;
+        }
+        if self.folds.unfold_line(&self.doc, self.cursor.line) {
+            return true;
+        }
+        let line = self.folds.nearest_visible_line(&self.doc, self.cursor.line);
+        if self.folds.row_of(line).is_none() {
+            return false;
+        }
+        let pos = Pos::new(line, 0);
+        self.anchor = pos;
+        self.cursor = pos;
+        self.desired_col = None;
+        self.desired_visual_x = None;
+        true
+    }
+
+    /// Nearest visible endpoint when a hidden fold covers the document edge.
+    fn fold_visible_endpoint(&self, backwards: bool) -> Option<Pos> {
+        let line = if backwards {
+            self.folds.visible.first().copied()
+        } else {
+            self.folds.visible.last().copied()
+        }?;
+        Some(Pos::new(
+            line,
+            if backwards {
+                0
+            } else {
+                self.doc.line(line).len()
+            },
+        ))
+    }
+
     fn set_caret(&mut self, pos: Pos, extend: bool, window: &Window, cx: &mut Context<Self>) {
         self.in_trailing_paragraph = false;
         let mut pos = self.doc.clamp(pos);
@@ -6272,6 +6441,7 @@ impl Editor {
             let old = self.folds.disclosure_summary(self.cursor.line);
             if pos.line == self.cursor.line
                 && let Some(details) = old
+                && !details.title.is_empty()
             {
                 if backwards
                     && self.cursor.col <= details.title.start
@@ -6311,13 +6481,43 @@ impl Editor {
                         },
                     );
                 } else {
-                    pos = self.cursor;
+                    pos = self.fold_visible_endpoint(backwards).unwrap_or(self.cursor);
                 }
             }
             pos = self.doc.clamp(pos);
-            if let Some(details) = self.folds.disclosure_summary(pos.line) {
+            if let Some(details) = self.folds.disclosure_summary(pos.line)
+                && !details.title.is_empty()
+            {
                 pos.col = pos.col.clamp(details.title.start, details.title.end);
             }
+        }
+        if pos.line < self.doc.line_count()
+            && self
+                .folds
+                .span_containing(pos.line)
+                .is_some_and(|span| span.level != 0 && span.level != CALLOUT_FOLD_LEVEL)
+        {
+            let backwards = pos < self.cursor;
+            let visible = self.folds.visible.partition_point(|line| *line < pos.line);
+            if let Some(line) = if backwards {
+                visible
+                    .checked_sub(1)
+                    .and_then(|row| self.folds.visible.get(row))
+            } else {
+                self.folds.visible.get(visible)
+            } {
+                pos = Pos::new(
+                    *line,
+                    if backwards {
+                        self.doc.line(*line).len()
+                    } else {
+                        0
+                    },
+                );
+            } else {
+                pos = self.fold_visible_endpoint(backwards).unwrap_or(self.cursor);
+            }
+            pos = self.doc.clamp(pos);
         }
         if let Some(cell) = self.active_table_cell_range() {
             let byte = self.doc.byte_of(pos);
@@ -6494,63 +6694,13 @@ impl Editor {
             self.code_language_menu = None;
             self.last_image_grips.clear();
             self.native_image_resize = None;
+            self.refresh_pending_defer_anchor_after_scroll();
             cx.notify();
         }
-    }
-
-    /// Zorite offsets are negative; the editor viewport scrolls vertically.
-    fn set_zorite_scroll_offset(&mut self, offset: f32, cx: &mut Context<Self>) {
-        self.cancel_deferred_viewport_restore();
-        self.theme_scroll_anchor = None;
-        let max = f32::from(self.rich_scroll.max_offset().y).max(0.);
-        let target = -px(offset.max(0.).min(max));
-        let current = self.rich_scroll.offset();
-        if f32::from(current.y - target).abs() > SCROLLBAR_EPSILON {
-            self.rich_scroll.set_offset(point(px(0.), target));
-            cx.notify();
-        }
-    }
-
-    fn on_zorite_scroll(
-        &mut self,
-        event: &ScrollEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        // The child editor handles horizontal gestures over wide tables before
-        // this viewport receives them. The page only uses the vertical delta.
-        let delta = event.delta.pixel_delta(window.line_height());
-        if !event.modifiers.shift && delta.y != px(0.) {
-            self.set_zorite_scroll_offset(-f32::from(self.rich_scroll.offset().y + delta.y), cx);
-        }
-        cx.stop_propagation();
-    }
-
-    /// Adjust the Zorite scroll container for an asynchronous height change
-    /// measured by the vendor before this frame's scroll layout runs. Zorite
-    /// reports positive growth above the viewport; moving its negative offset
-    /// by the same delta keeps the visible source rows still.
-    fn compensate_zorite_scroll(&mut self, delta: Pixels, cx: &mut Context<Self>) {
-        if delta == px(0.) || self.mode != Mode::Rich || self.rich_surface != RichSurface::Zorite {
-            return;
-        }
-        let mut offset = self.rich_scroll.offset();
-        offset.y -= delta;
-        self.rich_scroll.set_offset(offset);
-        if let Some(guard) = &mut self.theme_scroll_anchor
-            && guard.surface == RichSurface::Zorite
-        {
-            guard.expected_top = (-f32::from(offset.y)).max(0.);
-        }
-        cx.notify();
     }
 
     fn current_viewport_top(&self) -> f32 {
-        if self.mode == Mode::Rich && self.rich_surface == RichSurface::Zorite {
-            (-f32::from(self.rich_scroll.offset().y)).max(0.)
-        } else {
-            self.scroll_y.max(0.)
-        }
+        self.scroll_y.max(0.)
     }
 
     fn capture_theme_scroll_anchor(&mut self, cx: &App) {
@@ -6571,80 +6721,7 @@ impl Editor {
     /// Capture before changing the native appearance, which can cause a scroll
     /// layout pass before the editor observes its new theme.
     pub(crate) fn preserve_viewport_for_appearance_change(&mut self, cx: &App) {
-        self.cancel_deferred_viewport_restore();
         self.capture_theme_scroll_anchor(cx);
-    }
-
-    fn cancel_deferred_viewport_restore(&mut self) {
-        self.viewport_restore_generation = self.viewport_restore_generation.wrapping_add(1);
-    }
-
-    /// Re-assert the source anchor after Zorite's last paint changed row
-    /// geometry. The vendor's measure hook normally corrects this in the same
-    /// frame; this catches a later completion or a multi-asset theme switch
-    /// where total-height compensation alone is not the visible delta.
-    fn reconcile_zorite_theme_anchor(&mut self, cx: &App) {
-        if self.mode != Mode::Rich || self.rich_surface != RichSurface::Zorite {
-            // A guard captured for Native stays available to its prepaint.
-            return;
-        }
-        let Some(mut guard) = self.theme_scroll_anchor else {
-            return;
-        };
-        if guard.surface != RichSurface::Zorite {
-            self.theme_scroll_anchor = None;
-            return;
-        }
-        let current = self.current_viewport_top();
-        let Some(rows) = self.zorite_row_layout(cx) else {
-            if theme_anchor_action(current, guard.expected_top, current)
-                == ThemeAnchorAction::Cancel
-            {
-                self.theme_scroll_anchor = None;
-            }
-            return;
-        };
-        let line = guard.anchor.source_line.min(rows.len().saturating_sub(1));
-        let fraction = guard.anchor.intra_row.clamp(0., 0.999);
-        let (top, height) = self.zorite_scroll_target(Some(&rows), line);
-        let mut target = if line == 0 && fraction == 0. {
-            0.
-        } else {
-            top + fraction * height
-        };
-        let max_scroll = f32::from(self.rich_scroll.max_offset().y).max(0.);
-        if max_scroll > 0. {
-            target = target.min(max_scroll);
-        }
-        target = target.max(0.);
-        let clamped_to_max = max_scroll > 0.
-            && (current - max_scroll).abs() <= 1.
-            && guard.expected_top > max_scroll + 1.;
-        match theme_anchor_action(current, guard.expected_top, target) {
-            ThemeAnchorAction::Keep => {}
-            ThemeAnchorAction::Move(target) => {
-                let mut offset = self.rich_scroll.offset();
-                offset.y = -px(target);
-                self.rich_scroll.set_offset(offset);
-                guard.expected_top = target;
-            }
-            ThemeAnchorAction::Cancel if clamped_to_max => {
-                // The scroll container clamped a shorter themed document at
-                // its new bottom. Keep as much of the source anchor as the new
-                // maximum allows instead of mistaking this for a user scroll.
-                let mut offset = self.rich_scroll.offset();
-                offset.y = -px(target);
-                self.rich_scroll.set_offset(offset);
-                guard.expected_top = target;
-            }
-            ThemeAnchorAction::Cancel => {
-                // A wheel, track drag, keyboard reveal or host navigation moved
-                // the viewport after the theme change. Preserve that choice.
-                self.theme_scroll_anchor = None;
-                return;
-            }
-        }
-        self.theme_scroll_anchor = Some(guard);
     }
 
     fn reconcile_native_theme_anchor(&mut self) {
@@ -6697,7 +6774,6 @@ impl Editor {
     /// the pointer crosses back over the document.
     fn scrollbar_drag_changed(&mut self, dragging: bool) {
         if dragging {
-            self.cancel_deferred_viewport_restore();
             self.theme_scroll_anchor = None;
         }
         self.end_mouse_selection();
@@ -6707,9 +6783,6 @@ impl Editor {
         self.theme_scroll_anchor = None;
         if self.mode == Mode::Source {
             self.reveal_source_caret = true;
-            return;
-        }
-        if self.mode == Mode::Rich && self.rich_surface == RichSurface::Zorite {
             return;
         }
         if self.active_table.is_some() {
@@ -6743,19 +6816,17 @@ impl Editor {
         self.reveal_native_caret(top, row_height, height);
         if self.mode == Mode::Reading
             && let Some((width, _)) = self.last_viewport
-        {
-            if let Some(row) = self
+            && let Some(row) = self
                 .last_rows
                 .iter()
                 .find(|row| row.line == self.cursor.line && !row.wraps_prose)
-            {
-                let x = f32::from(row.x_for_source_index(self.cursor.col.min(row.shown_len)));
-                let visible = (self.typography.content_width.min(width) - PAD_X * 2. - 12.).max(1.);
-                if x < self.scroll_x {
-                    self.scroll_x = x;
-                } else if x + 12. > self.scroll_x + visible {
-                    self.scroll_x = x + 12. - visible;
-                }
+        {
+            let x = f32::from(row.x_for_source_index(self.cursor.col.min(row.shown_len)));
+            let visible = (self.typography.content_width.min(width) - PAD_X * 2. - 12.).max(1.);
+            if x < self.scroll_x {
+                self.scroll_x = x;
+            } else if x + 12. > self.scroll_x + visible {
+                self.scroll_x = x + 12. - visible;
             }
         }
     }
@@ -6769,18 +6840,15 @@ impl Editor {
             self.mode != Mode::Reading && !self.selecting && self.anchor == self.cursor,
         );
         self.scroll_y = (self.scroll_y + delta).clamp(0., self.max_scroll_y());
+        self.refresh_pending_defer_anchor_after_scroll();
     }
 
-    fn anchor_typewriter_scroll(&mut self, cx: &mut Context<Self>) {
+    fn anchor_typewriter_scroll(&mut self, _cx: &mut Context<Self>) {
         if !self.typewriter {
             return;
         }
         if self.mode == Mode::Source {
             self.reveal_source_caret = true;
-            return;
-        }
-        if self.mode == Mode::Rich && self.rich_surface == RichSurface::Zorite {
-            self.scroll_zorite_caret(false, cx);
             return;
         }
         let Some((_, height)) = self.last_viewport else {
@@ -6797,96 +6865,18 @@ impl Editor {
             .native_height_of_line(self.cursor.line)
             .max(self.row_height);
         self.scroll_y = (top - (height - row_height) * 0.5).clamp(0., self.max_scroll_y());
+        self.refresh_pending_defer_anchor_after_scroll();
     }
 
-    /// Use the painted caret, including its visual wrap row, in the host's
-    /// actual pane. When typewriter mode is first enabled, it may have to use
-    /// the logical row until the next paint.
-    fn scroll_zorite_caret(&mut self, fresh_layout: bool, cx: &mut Context<Self>) {
-        let viewport = self.rich_scroll.bounds();
-        let viewport_height = f32::from(viewport.size.height);
-        if viewport_height <= 0. {
-            return;
-        }
-
-        let current = self.current_viewport_top();
-        let rich = self.rich.read(cx);
-        let caret = if fresh_layout {
-            rich.painted_caret_bounds()
-                .or_else(|| rich.caret_screen_bounds())
+    /// Normalize pasted/IME text only for LF-only storage. Raw CRLF fixtures
+    /// keep their historical byte spelling; production `Document` decoding
+    /// already removed CRLF before the editor sees it.
+    fn normalized_input<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
+        if self.doc.contains_carriage_return() {
+            std::borrow::Cow::Borrowed(text)
         } else {
-            rich.caret_screen_bounds()
-        };
-        let target = caret
-            .map(|caret| {
-                current
-                    + caret_scroll_delta(
-                        viewport_height,
-                        f32::from(caret.top() - viewport.top()),
-                        f32::from(caret.size.height),
-                        self.typewriter,
-                        true,
-                    )
-            })
-            .or_else(|| {
-                let rows = self.zorite_row_layout(cx)?;
-                let line = self.cursor.line.min(rows.len() - 1);
-                let (top, row_height) = self.zorite_scroll_target(Some(&rows), line);
-                Some(
-                    current
-                        + caret_scroll_delta(
-                            viewport_height,
-                            top - current,
-                            row_height.min(self.row_height),
-                            self.typewriter,
-                            true,
-                        ),
-                )
-            });
-        let Some(target) = target else {
-            return;
-        };
-
-        let max_scroll = f32::from(self.rich_scroll.max_offset().y).max(0.);
-        let target = target.max(0.).min(max_scroll);
-        let mut offset = self.rich_scroll.offset();
-        let next = -px(target);
-        if f32::from(offset.y - next).abs() > SCROLLBAR_EPSILON {
-            self.theme_scroll_anchor = None;
-            offset.y = next;
-            self.rich_scroll.set_offset(offset);
-            cx.notify();
+            normalized_editor_newlines(text)
         }
-    }
-
-    /// Wait for fresh caret geometry after an edit reveals markup or rewraps
-    /// text. The callback is obsolete if the user scrolls, changes surfaces,
-    /// or seats a newer caret while layout is pending.
-    fn reveal_zorite_caret(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.mode != Mode::Rich || self.rich_surface != RichSurface::Zorite {
-            return;
-        }
-        if self.typewriter {
-            self.scroll_zorite_caret(false, cx);
-        }
-        let revision = self.revision;
-        let cursor = self.cursor;
-        let generation = self.viewport_restore_generation;
-        cx.notify();
-        cx.on_next_frame(window, move |editor, window, cx| {
-            if editor.zorite_jump_is_current(revision, generation) && editor.cursor == cursor {
-                cx.on_next_frame(window, move |editor, _, cx| {
-                    if editor.zorite_jump_is_current(revision, generation)
-                        && editor.cursor == cursor
-                        && (editor.typewriter
-                            || (editor.anchor == cursor
-                                && !editor.rich.read(cx).is_pointer_selecting()))
-                    {
-                        editor.scroll_zorite_caret(true, cx);
-                    }
-                });
-            }
-        });
     }
 
     fn replace_user_text(
@@ -6897,9 +6887,12 @@ impl Editor {
         merge: bool,
         mut kind: EditKind,
     ) {
-        if !self.editing_source_surface() {
+        if !self.editing_source_surface() || self.composition.is_some() {
             return;
         }
+        self.edit_caret_was_visible = self.folds.row_of(self.cursor.line).is_some();
+        let line_normalized = self.normalized_input(insert);
+        let insert = line_normalized.as_ref();
         let mut normalized = None;
         let mut caret_offset = None;
         if self.active_table.is_some() {
@@ -6932,7 +6925,6 @@ impl Editor {
             selection_before,
             selection_after: (start, start),
             kind,
-            zorite_draft: None,
         };
         self.replace_document_text(start, end, insert, false);
         let caret = self
@@ -6956,14 +6948,14 @@ impl Editor {
         let recent = self
             .last_edit_at
             .is_some_and(|then| now.duration_since(then) < MERGE_WINDOW);
-        if merge && recent {
-            if let Some(last) = self.undo.last_mut() {
-                if merge_edit(last, edit.clone(), &self.doc) {
-                    self.last_edit_at = Some(now);
-                    self.redo.clear();
-                    return;
-                }
-            }
+        if merge
+            && recent
+            && let Some(last) = self.undo.last_mut()
+            && merge_edit(last, edit.clone(), &self.doc)
+        {
+            self.last_edit_at = Some(now);
+            self.redo.clear();
+            return;
         }
         self.undo.push(edit);
         if self.undo.len() > UNDO_LIMIT {
@@ -6982,8 +6974,7 @@ impl Editor {
     }
 
     /// The single host undo command. It operates on the exact shared source
-    /// transaction stack for Source and both Rich backends. Zorite forwards
-    /// its focused history shortcuts here and receives the resulting source.
+    /// transaction stack for Source and Native Rich.
     pub fn undo_command(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.apply_shared_history(true, window, cx)
     }
@@ -7002,9 +6993,6 @@ impl Editor {
         if self.cancel_active_composition(window, cx) {
             return true;
         }
-        if self.mode == Mode::Rich && self.rich_surface == RichSurface::Zorite {
-            self.sync_from_rich(cx);
-        }
         if self.mode == Mode::Reading {
             return false;
         }
@@ -7020,22 +7008,25 @@ impl Editor {
         } else {
             (&edit.removed, &edit.inserted, edit.selection_after)
         };
+        self.edit_caret_was_visible = self.folds.row_of(self.cursor.line).is_some();
         let start = self.doc.clamp(edit.pos);
         let end = self.doc.advance(start, removed.len());
+        // Undo/redo must never write bytes hidden by a fold or callout.
+        self.reveal_hidden_lines(start.line, end.line, cx);
         let maintained_index = self.native_previews_enabled()
             && self.fence_draft.is_none()
-            && edit
-                .zorite_draft
-                .is_none_or(|(before, after)| before.is_none() && after.is_none())
             && edit.kind != EditKind::FenceCommit;
         if maintained_index {
             self.replace_document_text(start, end, inserted, false);
         } else {
+            let fold_edit = self.capture_fold_edit(start, end, inserted);
             self.doc.replace(start, end, inserted);
-            if let Some((before, after)) = edit.zorite_draft {
-                self.fence_draft = if undo { before } else { after }
-                    .map(|anchor| fence_entry::FenceDraft { anchor });
-            } else if edit.kind == EditKind::FenceCommit {
+            if let Some(fold_edit) = &fold_edit {
+                self.folds.rebase_folded_heads(fold_edit, &self.doc);
+                self.folds
+                    .rebase_projection_for_line_edit(fold_edit, &self.doc);
+            }
+            if edit.kind == EditKind::FenceCommit {
                 if undo {
                     self.restore_fence_draft_at(anchor);
                 } else {
@@ -7104,25 +7095,37 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.rich_profile = None;
         self.ignore_empty_input_after_cancel = false;
         if structural && !maintained_index {
-            // Source offsets shifted, so heading-section line identities are no
-            // longer reliable. Keep the document exact and drop stale folds.
-            self.folds.clear();
+            // The collapsed heading identities were rebased by their line
+            // delta before this point. Only the parsed projection is stale;
+            // preserve the folds themselves through the index refresh.
+            self.folds.clear_projection_preserving_heads();
+            self.folds.line_count = self.doc.line_count();
             self.block_fold_projection_cleared = true;
             self.source_rows = SourceRows::default();
         }
         if !maintained_index {
             if self.mode == Mode::Rich {
-                self.refresh_html_image_preview_enabled();
-                self.rebuild_block_index();
+                if self.doc.total_bytes() >= DEFER_STRUCTURAL_ENTER_MIN_BYTES
+                    && self.committed_markdown.is_some()
+                {
+                    self.defer_structural_index_refresh(structural);
+                } else {
+                    self.refresh_html_image_preview_enabled();
+                    self.rebuild_block_index();
+                }
             } else {
                 self.blocks_dirty = self.markdown_features_enabled();
                 if !self.folds.folded_heads.is_empty() {
                     self.ensure_block_index();
                 }
             }
+        }
+        if (!self.folds.folded_heads.is_empty() || !self.folds.spans.is_empty())
+            && !(structural && self.blocks_dirty && self.native_previews_enabled())
+        {
+            self.folds.rebuild(&self.doc);
         }
         self.anchor = self.doc.clamp(anchor);
         self.cursor = self.doc.clamp(cursor);
@@ -7131,15 +7134,6 @@ impl Editor {
         self.marked = None;
         self.composition = None;
         self.revision += 1;
-        self.refresh_live_rich_profile();
-        if self.mode == Mode::Rich
-            && self.rich_surface == RichSurface::Zorite
-            && self.live_rich_requires_native()
-        {
-            self.switch_rich_to_native_preserving_selection(window, cx);
-        } else {
-            self.sync_doc_to_active_surface(cx);
-        }
         self.after_source_edit(window, cx);
     }
 
@@ -7160,224 +7154,61 @@ impl Editor {
             || (self.mode == Mode::Rich && self.rich_surface == RichSurface::Native)
     }
 
-    fn refresh_folds_after_edit(&mut self, start: Pos, end: Pos, inserted: &str) {
-        self.source_rows.edit(start, end, inserted);
-        if !self.folds.folded_heads.is_empty()
-            && (start.line != end.line || inserted.contains('\n'))
-        {
-            self.folds.folded_heads.clear();
-            self.folds.rebuild(&self.doc);
-        }
-        self.folds.line_count = self.doc.line_count();
-    }
-
-    /// Mirror an edit that was made by Zorite into the exact source model. The
-    /// Zorite path is capped by the Rich policy, so this bounded diff is
-    /// not on the large-document keystroke path.
-    fn sync_from_rich(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.rich_surface != RichSurface::Zorite {
-            return false;
-        }
-        let before = self.doc.text();
-        // Never copy live preedit into the authoritative document; a mode
-        // switch or undo during composition must keep the committed text.
-        let after = self.rich.read(cx).persistable_text();
-        let history = self
-            .rich
-            .update(cx, |editor, _| editor.take_host_history_edit());
-        if before == after {
-            return false;
-        }
-        // Prefer the editor's exact range. A minimal text diff can place an
-        // insertion at the end of a run of identical bytes, away from the
-        // caret that typed it, and break coalescing or caret restoration.
-        let exact = history.as_ref().and_then(|edit| edit.range.as_ref());
-        let (prefix, suffix) = exact
-            .and_then(|range| {
-                let head = before.get(..range.start)?;
-                let tail = before.get(range.end..)?;
-                (after.len() >= head.len() + tail.len()
-                    && after.starts_with(head)
-                    && after.ends_with(tail))
-                .then_some((head.len(), tail.len()))
-            })
-            .unwrap_or_else(|| common_prefix_suffix(&before, &after));
-        let selection_before = history.as_ref().map_or((self.anchor, self.cursor), |edit| {
-            let start = self.doc.pos_of_byte(edit.selection.start);
-            let end = self.doc.pos_of_byte(edit.selection.end);
-            if edit.reversed {
-                (end, start)
-            } else {
-                (start, end)
-            }
-        });
-        let old_end = before.len().saturating_sub(suffix).max(prefix);
-        let new_end = after.len().saturating_sub(suffix).max(prefix);
-        let start = self.doc.pos_of_byte(prefix);
-        let end = self.doc.pos_of_byte(old_end);
-        let removed = before[prefix..old_end].to_owned();
-        let inserted = after[prefix..new_end].to_owned();
-        let kind = match history.as_ref().map(|edit| edit.kind) {
-            Some(zorite_editor::HostHistoryEditKind::Insert) if removed.is_empty() => {
-                EditKind::Typing
-            }
-            Some(zorite_editor::HostHistoryEditKind::Delete)
-                if inserted.is_empty() && selection_before.0 == selection_before.1 =>
-            {
-                if selection_before.1 == end {
-                    EditKind::Backspace
-                } else if selection_before.1 == start {
-                    EditKind::Delete
-                } else {
-                    EditKind::Other
-                }
-            }
-            _ => EditKind::Other,
-        };
-        let old_line = self.doc.line(start.line).to_owned();
-        let draft_before = self.fence_draft.map(|draft| draft.anchor);
-        self.doc.replace(start, end, &inserted);
-        let new_line = self.doc.line(start.line);
-        let unchanged_prose_syntax = start.line == end.line
-            && !self.edit_may_change_front_matter(start.line, &old_line, new_line)
-            && plain_prose_body_edit(&old_line, new_line, start.col..end.col, &inserted);
-        if rich_policy::live_capacity_reason(after.len(), self.doc.line_count()).is_none() {
-            self.rich_profile = match self.rich_profile {
-                Some(mut profile)
-                    if start.line == end.line
-                        && !inserted.contains('\n')
-                        && (unchanged_prose_syntax
-                            || !rich_policy::may_change_single_line_profile(
-                                &old_line,
-                                self.doc.line(start.line),
-                                start.line + 1 < self.doc.line_count(),
-                            )) =>
-                {
-                    profile.bytes = after.len();
-                    Some(profile)
-                }
-                _ => Some(rich_policy::profile_source(&after)),
-            };
-        } else {
-            self.rich_profile = None;
-        }
-        let rich = self.rich.read(cx);
-        let draft_after = rich.fence_draft_anchor();
-        let (selection, reversed) = rich.byte_selection();
-        let selected_start = self.doc.pos_of_byte(selection.start);
-        let selected_end = self.doc.pos_of_byte(selection.end);
-        self.fence_draft = draft_after.map(|anchor| fence_entry::FenceDraft { anchor });
-        let html_changed = self.refresh_html_image_preview_enabled();
-        if !html_changed
-            && draft_before.is_none()
-            && draft_after.is_none()
-            && unchanged_prose_syntax
-        {
-            // Zorite already owns the visible layout. A host block index is
-            // only needed for structure-aware commands or before a handoff.
-            self.blocks_dirty = true;
-        } else {
-            self.install_block_index(&after);
-        }
-        self.refresh_folds_after_edit(start, end, &inserted);
-        (self.anchor, self.cursor) = if reversed {
-            (selected_end, selected_start)
-        } else {
-            (selected_start, selected_end)
-        };
-        self.desired_col = None;
-        self.desired_visual_x = None;
-        self.marked = None;
-        self.composition = None;
-
-        let record = EditRecord {
-            pos: start,
-            removed,
-            inserted,
-            selection_before,
-            selection_after: (self.anchor, self.cursor),
-            kind,
-            zorite_draft: Some((history.and_then(|edit| edit.draft_anchor), draft_after)),
-        };
-        self.record_edit(record, kind != EditKind::Other);
-        self.clear_find(cx);
-        true
-    }
-
-    fn refresh_live_rich_profile(&mut self) {
-        if self.mode == Mode::Rich
-            && self.rich_surface == RichSurface::Zorite
-            && rich_policy::live_capacity_reason(self.doc.total_bytes(), self.doc.line_count())
-                .is_none()
-        {
-            self.rich_profile = Some(rich_policy::profile_source(&self.doc.text()));
-        }
-    }
-
-    fn switch_rich_to_native(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.mode != Mode::Rich
-            || self.rich_surface != RichSurface::Zorite
-            || self.rich.read(cx).is_composing()
-        {
-            return;
-        }
-        let selection = self.rich.update(cx, |editor, cx| {
-            EntityInputHandler::selected_text_range(editor, false, window, cx)
-        });
-        if let Some(selection) = selection {
-            (self.anchor, self.cursor) =
-                selection_positions_from_utf16(&self.doc, selection.range, selection.reversed);
-        }
-        self.switch_rich_to_native_preserving_selection(window, cx);
-    }
-
-    fn switch_rich_to_native_preserving_selection(
+    fn refresh_folds_after_edit(
         &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
+        start: Pos,
+        end: Pos,
+        inserted: &str,
+        fold_topology_edit: bool,
     ) {
-        let viewport = self.viewport_anchor(cx);
-        let was_focused = self.rich.read(cx).focus_handle(cx).is_focused(window);
-        self.end_mouse_selection();
-        self.rich_surface = RichSurface::Native;
-        self.ensure_block_index();
-        self.update_disclosure_visibility();
-        self.rich_available = true;
-        self.row_height = self.body_row_height();
-        self.last_rows.clear();
-        self.last_text_bounds = None;
-        self.rich
-            .update(cx, |editor, cx| editor.set_text(String::new(), cx));
-        self.restore_viewport_anchor(viewport, cx);
-        if was_focused {
-            self.focus_active(window, cx);
-            self.ensure_cursor_visible();
-            window.notify_text_input_changed(&self.focus_handle);
-            window.notify_text_selection_changed(&self.focus_handle);
-        }
-    }
-
-    fn sync_doc_to_active_surface(&mut self, cx: &mut Context<Self>) {
-        if self.mode != Mode::Rich || self.rich_surface != RichSurface::Zorite {
+        let text_system = self.text_system.clone();
+        self.source_rows
+            .edit(start, end, inserted, &self.folds, &self.doc, &text_system);
+        self.folds.line_count = self.doc.line_count();
+        self.folds.refresh_disclosure_title(&self.doc, start.line);
+        if self.folds.folded_heads.is_empty() && self.folds.spans.is_empty() {
             return;
         }
-        let exact = self.doc.text();
-        let selection = self.active_source_range();
-        let reversed = self.selection_is_reversed();
-        let draft = self.fence_draft.map(|draft| draft.anchor);
-        self.applying_shared_edit = true;
-        self.rich.update(cx, |editor, cx| {
-            editor.set_text(exact, cx);
-            editor.restore_fence_draft_anchor(draft);
-            editor.select_range(selection, reversed, cx);
-        });
-        self.applying_shared_edit = false;
-        self.remember_rich_selection();
+        let structural = start.line != end.line || inserted.contains('\n');
+        if !structural {
+            // A same-line edit cannot change source-line fold boundaries.
+            // Refresh a disclosure title when the edited row is its summary;
+            // only an edit captured as a fold-topology edit needs the visible
+            // map rebuilt.
+            self.folds.refresh_disclosure_title(&self.doc, start.line);
+            if fold_topology_edit {
+                self.folds.rebuild(&self.doc);
+            }
+            return;
+        }
+        // Structural splices rebase folded head lines before this point, but
+        // Source keeps its block index lazy. Reparse only when a fold survives
+        // and the index is actually stale; with no folds the view map is
+        // already cleared without parsing.
+        if (!self.folds.folded_heads.is_empty() || !self.folds.spans.is_empty())
+            && self.blocks_dirty
+        {
+            if self.native_previews_enabled() {
+                // Keep the rebased folded-head identities and spans. The
+                // unified adopt refreshes headings/disclosures and rebuilds the
+                // visible map; rebuilding now against stale heading line
+                // numbers would drop surviving folds and details.
+                return;
+            }
+            // Source has no background Native projection; its fold map still
+            // needs the exact heading/body boundaries.
+            self.ensure_block_index();
+        }
+        self.folds.rebuild(&self.doc);
     }
 
     /// Apply one exact source transaction. All structural operations converge
-    /// here, so undo, caret restoration, Zorite mirroring and dirty events stay
-    /// coherent regardless of which surface requested the edit.
+    /// here, so undo, caret restoration and dirty events stay coherent
+    /// regardless of which surface requested the edit.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "single edit transaction entry point; callers pass explicit selection/kind/merge semantics"
+    )]
     fn apply_source_transaction(
         &mut self,
         range: Range<usize>,
@@ -7388,9 +7219,15 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.mode == Mode::Rich && self.rich_surface == RichSurface::Zorite {
-            self.sync_from_rich(cx);
+        let line_normalized = self.normalized_input(replacement);
+        let replacement = line_normalized.as_ref();
+        // Structural commands must not commit a live IME preedit as ordinary
+        // document text. The normal IME commit path uses replace_document_text
+        // directly, so blocking this shared transaction entry leaves it intact.
+        if self.composition.is_some() {
+            return false;
         }
+        self.edit_caret_was_visible = self.folds.row_of(self.cursor.line).is_some();
         let total = self.doc.total_bytes();
         let start = self
             .doc
@@ -7460,7 +7297,6 @@ impl Editor {
             selection_before,
             selection_after: (anchor, cursor),
             kind,
-            zorite_draft: None,
         };
         self.record_edit(record, merge);
         self.anchor = anchor;
@@ -7471,26 +7307,9 @@ impl Editor {
         self.composition = None;
         self.revision += 1;
         self.clear_find(cx);
-
-        if self.mode == Mode::Rich && self.rich_surface == RichSurface::Zorite {
-            self.refresh_live_rich_profile();
-            if self.live_rich_requires_native() {
-                self.switch_rich_to_native_preserving_selection(window, cx);
-                return true;
-            }
-            self.applying_shared_edit = true;
-            self.rich.update(cx, |editor, cx| {
-                editor.replace_range(range, replacement, cx);
-                editor.take_host_history_edit();
-            });
-            if self.rich.read(cx).text() != self.doc.text() {
-                let exact = self.doc.text();
-                self.rich
-                    .update(cx, |editor, cx| editor.set_text(exact, cx));
-            }
-            self.applying_shared_edit = false;
-            self.remember_rich_selection();
-        }
+        // Programmatic structural edits (replace, table chrome, format) do not
+        // all funnel through `after_source_edit`, so re-check the cap here too.
+        self.pin_source_if_overlong(window, cx);
         true
     }
 
@@ -7516,65 +7335,86 @@ impl Editor {
         self.desired_col = None;
         self.desired_visual_x = None;
         self.ensure_cursor_visible();
-        if self.mode == Mode::Rich && self.rich_surface == RichSurface::Zorite {
-            let matches = self.find_matches.clone();
-            let active = self.find_active;
-            let target = range.end.min(total);
-            self.rich.update(cx, |editor, cx| {
-                editor.set_search(matches, active, cx);
-                editor.set_cursor(target, cx);
-            });
-            self.programmatic_rich_selection_events += 1;
-            self.remember_rich_selection();
-            let line = self.cursor.line as f32 * self.row_height;
-            self.rich_scroll.set_offset(point(px(0.), -px(line)));
-        }
         self.refresh_caret_blink(window, cx);
         window.notify_text_selection_changed(&self.focus_handle);
         cx.notify();
     }
 
-    fn remember_rich_selection(&mut self) {
-        if self.mode != Mode::Rich || self.rich_surface != RichSurface::Zorite {
-            self.rich_selection_fallback = None;
-            return;
-        }
-        let (range, reversed) = selection_utf16(&self.doc, self.anchor, self.cursor);
-        self.rich_selection_fallback = (range.start != range.end).then_some((range, reversed));
-    }
-
-    /// UTF-8 byte selection in the shared exact source. Zorite does not expose
-    /// an arbitrary selection getter; its active find result is returned while
-    /// a search is active, otherwise its current caret is reported.
-    pub fn selection_range(&self, cx: &App) -> Range<usize> {
-        if self.mode == Mode::Rich && self.rich_surface == RichSurface::Zorite {
-            if let Some(range) = self.current_find_match() {
-                return range.clone();
-            }
-            if let Some((range, _)) = &self.rich_selection_fallback {
-                return range.clone();
-            }
-            let caret = self
-                .rich
-                .read(cx)
-                .cursor()
-                .min(self.rich.read(cx).text().len());
-            return caret..caret;
-        }
+    /// UTF-8 byte selection in the shared exact source.
+    pub fn selection_range(&self, _cx: &App) -> Range<usize> {
         self.active_source_range()
     }
 
-    /// Exact byte selection for commands using a committed source snapshot.
-    pub(crate) fn navigation_selection(&self, cx: &App) -> Range<usize> {
-        if self.mode == Mode::Rich && self.rich_surface == RichSurface::Zorite {
-            if let Some(range) = self.current_find_match() {
-                return range.clone();
-            }
-            if let Some((range, _)) = &self.rich_selection_fallback {
-                return range.clone();
-            }
-            return self.rich.read(cx).byte_selection().0;
+    /// 1-based source line and grapheme-column of the caret.
+    ///
+    /// Columns count extended grapheme clusters, so a combining sequence or a
+    /// joined emoji advances by one column. The column is measured in the
+    /// exact Markdown source; Live Preview may hide part of that source, but
+    /// the reported position stays consistent across modes.
+    pub(crate) fn cursor_line_column(&self) -> (usize, usize) {
+        let line = self
+            .cursor
+            .line
+            .min(self.doc.line_count().saturating_sub(1));
+        let text = self.doc.grapheme_line(line);
+        let col = clamp_col(text, self.cursor.col);
+        (line + 1, text[..col].graphemes(true).count() + 1)
+    }
+
+    /// 0-based source line and byte column of the caret. O(1), for hosts that
+    /// cache the more expensive grapheme-column projection.
+    pub(crate) fn cursor_source_position(&self) -> (usize, usize) {
+        (self.cursor.line, self.cursor.col)
+    }
+
+    /// Copy a clamped byte range from the exact source. Callers that need a
+    /// whole document or large selection can copy it in bounded chunks so no
+    /// single UI-thread allocation is proportional to the document.
+    pub(crate) fn source_text_range(&self, range: Range<usize>) -> String {
+        let total = self.doc.total_bytes();
+        let start = range.start.min(total);
+        let end = range.end.clamp(start, total);
+        if start == end {
+            return String::new();
         }
+        self.doc
+            .text_between(self.doc.pos_of_byte(start), self.doc.pos_of_byte(end))
+    }
+
+    /// Number of Unicode scalar values in the current source selection.
+    ///
+    /// A logical line break between selected lines counts as one character,
+    /// matching the source bytes that copy would produce.
+    pub(crate) fn selection_char_count(&self) -> usize {
+        let span = normalize_selection(self.anchor, self.cursor);
+        if span.start == span.end {
+            return 0;
+        }
+        let mut count = 0;
+        for line in span.start.line..=span.end.line {
+            let text = self.doc.line(line);
+            let start = if line == span.start.line {
+                span.start.col
+            } else {
+                0
+            };
+            let end = if line == span.end.line {
+                span.end.col
+            } else {
+                text.len()
+            };
+            if start < end {
+                count += text[start..end].chars().count();
+            }
+            if line < span.end.line {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Exact byte selection for commands using a committed source snapshot.
+    pub(crate) fn navigation_selection(&self, _cx: &App) -> Range<usize> {
         self.active_source_range()
     }
 
@@ -7588,45 +7428,32 @@ impl Editor {
         {
             return None;
         }
-        let (offset, caret, bounds, scroll) =
-            if self.mode == Mode::Rich && self.rich_surface == RichSurface::Zorite {
-                let bounds = self.last_zorite_text_bounds?;
-                let (offset, caret) = self.rich.read(cx).drop_caret_at(position)?;
-                let scroll = self.rich_scroll.offset();
-                (
-                    offset,
-                    image_drop_caret(caret.origin, caret.size.height),
-                    bounds,
-                    (scroll.x, scroll.y),
-                )
-            } else {
-                let bounds = self.last_text_bounds?;
-                if !bounds.contains(&position) {
-                    return None;
-                }
-                let pos = self.document_pos_for_point(position);
-                let (left, _) = self.content_metrics(bounds);
-                // A protected preview may have no shaped text on the row.
-                // Its block edges will resolve the insertion once known.
-                let caret = self
-                    .last_rows
-                    .iter()
-                    .find(|row| row.line == pos.line)
-                    .map_or(Bounds::new(position, size(px(0.), px(0.))), |row| {
-                        let caret = row.caret_position(pos.col);
-                        let origin = point(
-                            px(left + row.inset - row.scroll_x(self.scroll_x)) + caret.x,
-                            bounds.top() + px(PAD_Y + row.text_top) + caret.y,
-                        );
-                        image_drop_caret(origin, px(row.text_height))
-                    });
-                (
-                    self.doc.byte_of(pos),
-                    caret,
-                    bounds,
-                    (px(self.scroll_x), px(self.scroll_y)),
-                )
-            };
+        let bounds = self.last_text_bounds?;
+        if !bounds.contains(&position) {
+            return None;
+        }
+        let pos = self.document_pos_for_point(position);
+        let (left, _) = self.content_metrics(bounds);
+        // A protected preview may have no shaped text on the row. Its block
+        // edges will resolve the insertion once known.
+        let caret = self
+            .last_rows
+            .iter()
+            .find(|row| row.line == pos.line)
+            .map_or(Bounds::new(position, size(px(0.), px(0.))), |row| {
+                let caret = row.caret_position(pos.col);
+                let origin = point(
+                    px(left + row.inset - row.scroll_x(self.scroll_x)) + caret.x,
+                    bounds.top() + px(PAD_Y + row.text_top) + caret.y,
+                );
+                image_drop_caret(origin, px(row.text_height))
+            });
+        let (offset, caret, bounds, scroll) = (
+            self.doc.byte_of(pos),
+            caret,
+            bounds,
+            (px(self.scroll_x), px(self.scroll_y)),
+        );
         Some(ExternalImageHit {
             position,
             offset,
@@ -7650,13 +7477,6 @@ impl Editor {
         cx: &mut Context<Self>,
     ) -> RichPreparation {
         if self.is_composing(cx) || !self.markdown_features_enabled() {
-            return RichPreparation::Unavailable;
-        }
-        if self.mode == Mode::Rich
-            && self.rich_surface == RichSurface::Zorite
-            && self.sync_from_rich(cx)
-            && self.doc.text() != root.source.as_ref()
-        {
             return RichPreparation::Unavailable;
         }
         if self.fence_draft_source_line().is_some() {
@@ -7698,7 +7518,7 @@ impl Editor {
     fn external_drop_edge(
         &mut self,
         hit: ExternalImageHit,
-        cx: &App,
+        _cx: &App,
     ) -> Option<(usize, Bounds<Pixels>)> {
         let line = self.doc.pos_of_byte(hit.offset).line;
         let Some(block) = self.image_drop_protected_block(line) else {
@@ -7706,26 +7526,15 @@ impl Editor {
         };
         let lines = block.lines.clone();
         let range = block.source_range.clone();
-        let (left, top, bottom) = if self.mode == Mode::Rich
-            && self.rich_surface == RichSurface::Zorite
-        {
-            let rich = self.rich.read(cx);
-            (
-                hit.bounds.left(),
-                hit.bounds.top() + rich.row_band(lines.start)?.0,
-                hit.bounds.top() + rich.row_band(lines.end - 1)?.1,
-            )
-        } else {
-            let (left, _) = self.content_metrics(hit.bounds);
-            let first = self.native_top_of_line(lines.start)?;
-            let last = self.native_top_of_line(lines.end - 1).unwrap_or(first);
-            (
-                px(left),
-                hit.bounds.top() + px(PAD_Y + first - self.scroll_y),
-                hit.bounds.top()
-                    + px(PAD_Y + last + self.native_height_of_line(lines.end - 1) - self.scroll_y),
-            )
-        };
+        let (left, _) = self.content_metrics(hit.bounds);
+        let first = self.native_top_of_line(lines.start)?;
+        let last = self.native_top_of_line(lines.end - 1).unwrap_or(first);
+        let (left, top, bottom) = (
+            px(left),
+            hit.bounds.top() + px(PAD_Y + first - self.scroll_y),
+            hit.bounds.top()
+                + px(PAD_Y + last + self.native_height_of_line(lines.end - 1) - self.scroll_y),
+        );
         Some(image_drop_block_edge(
             hit.position,
             &range,
@@ -7804,23 +7613,8 @@ impl Editor {
         ))
     }
 
-    /// Place a dropped image after the complete top-level Markdown block on
-    /// `line`; blank lines remain valid insertion points.
-    #[cfg(test)]
-    pub fn image_drop_insertion_offset(&mut self, line: usize, cx: &mut Context<Self>) -> usize {
-        if self.mode == Mode::Rich && self.rich_surface == RichSurface::Zorite {
-            self.sync_from_rich(cx);
-        }
-        self.ensure_block_index();
-        if let Some(block) = self.blocks.root_at_line(line) {
-            block.source_range.end
-        } else {
-            self.doc.line_byte_start(line.saturating_add(1))
-        }
-    }
-
     /// Replace an exact source byte range in one undoable transaction. Works in
-    /// Source, Reading (programmatically), native Rich and Zorite Rich.
+    /// Source, Reading (programmatically) and Native Rich.
     pub fn replace_bytes(
         &mut self,
         range: Range<usize>,
@@ -7828,6 +7622,11 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // App-driven structural commands (links, table and image edits) must
+        // not commit a live IME preedit.
+        if self.composition.is_some() {
+            return;
+        }
         if !self.apply_source_transaction(
             range,
             replacement,
@@ -7842,6 +7641,21 @@ impl Editor {
         window.notify_text_input_changed(&self.focus_handle);
         window.notify_text_selection_changed(&self.focus_handle);
         self.ensure_cursor_visible();
+        let clamped = self.edit_caret_was_visible
+            && self.folds.row_of(self.cursor.line).is_none()
+            && self.clamp_caret_out_of_hidden_fold();
+        if clamped {
+            window.notify_text_selection_changed(&self.focus_handle);
+            self.ensure_cursor_visible();
+        }
+        if clamped || !self.has_selection() {
+            // A programmatic edit can collapse a selection into a single
+            // caret; refresh once even when no fold clamp ran.
+            self.refresh_caret_blink(window, cx);
+        }
+        if self.deferred_structural_layout() {
+            self.pending_defer_viewport = Some(self.uniform_viewport_anchor());
+        }
         cx.emit(Changed);
         cx.notify();
     }
@@ -7856,6 +7670,9 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.composition.is_some() {
+            return false;
+        }
         let selection = self.active_source_range();
         if !self.apply_source_transaction(
             range,
@@ -7877,19 +7694,18 @@ impl Editor {
     }
 
     pub(crate) fn clear_find(&mut self, cx: &mut Context<Self>) {
-        if self.find_query.is_empty() {
+        if self.find_query.is_empty() && self.find_options == FindOptions::default() {
             return;
         }
         self.find_query.clear();
+        self.find_options = FindOptions::default();
         self.find_matches.clear();
         self.find_active = None;
-        if self.rich_surface == RichSurface::Zorite {
-            self.rich
-                .update(cx, |editor, cx| editor.set_search(Vec::new(), None, cx));
-        }
+        self.find_revision = u64::MAX;
         cx.notify();
     }
 
+    #[cfg(test)]
     pub(crate) fn current_find_match(&self) -> Option<&Range<usize>> {
         self.find_active
             .and_then(|active| self.find_matches.get(active))
@@ -7899,17 +7715,36 @@ impl Editor {
         self.doc.total_bytes()
     }
 
-    pub(crate) fn update_find_query(&mut self, query: &str, cx: &mut Context<Self>) -> usize {
-        if self.find_query == query {
+    pub(crate) fn update_find_query(
+        &mut self,
+        query: &str,
+        options: FindOptions,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        let query_changed = self.find_query != query;
+        let options_changed = self.find_options != options;
+        if !query_changed && !options_changed && self.find_revision == self.revision {
             return self.find_matches.len();
         }
+        // Changing only the options keeps the nearest previous match as the
+        // new active match. The app then moves the selection there, so Next and
+        // Replace never target a match the user cannot see selected.
+        let previous_active = (!query_changed && options_changed)
+            .then(|| {
+                self.find_active
+                    .and_then(|active| self.find_matches.get(active).cloned())
+            })
+            .flatten();
         self.clear_find(cx);
         if query.is_empty() {
+            self.find_revision = self.revision;
             return 0;
         }
         self.find_query.push_str(query);
-        self.find_matches = if query.contains('\n') {
-            find_ranges(&self.doc.text(), query)
+        self.find_options = options;
+        self.find_matches = if query.contains('\n') || !options.case_sensitive || options.whole_word
+        {
+            find_ranges_with_options(&self.doc.text(), query, options)
         } else {
             let mut start = 0;
             let mut matches = Vec::new();
@@ -7922,23 +7757,81 @@ impl Editor {
             }
             matches
         };
+        if let Some(previous) = previous_active
+            && !self.find_matches.is_empty()
+        {
+            let index = self
+                .find_matches
+                .partition_point(|range| range.start < previous.start);
+            self.find_active = Some(index.min(self.find_matches.len() - 1));
+        }
+        self.find_revision = self.revision;
         self.find_matches.len()
     }
 
-    /// Find the next exact source match and scroll it into view.
-    pub fn find_text(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        self.find_in_direction(query, FindDirection::Next, window, cx)
+    pub(crate) fn active_find_range(&self) -> Option<Range<usize>> {
+        self.find_active
+            .and_then(|active| self.find_matches.get(active).cloned())
+    }
+
+    /// Move the document selection to the current find match after an option
+    /// refresh. This keeps Replace and Next anchored to what the user sees.
+    pub(crate) fn select_active_find_match(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(range) = self
+            .find_active
+            .and_then(|active| self.find_matches.get(active).cloned())
+        else {
+            return;
+        };
+        if self.selection_range(cx) != range {
+            self.select_source_range(range, window, cx);
+        }
+    }
+
+    /// Select the match nearest `anchor` after a deferred option recount, and
+    /// make it active so Replace and Next agree with the visible selection.
+    pub(crate) fn select_find_match_near(
+        &mut self,
+        anchor: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.find_matches.is_empty() {
+            return false;
+        }
+        let index = self
+            .find_matches
+            .partition_point(|range| range.start < anchor.start)
+            .min(self.find_matches.len() - 1);
+        let range = self.find_matches[index].clone();
+        self.find_active = Some(index);
+        if self.selection_range(cx) != range {
+            self.select_source_range(range, window, cx);
+        }
+        true
+    }
+
+    /// Find the next match using the caller's options and scroll it into view.
+    pub fn find_text(
+        &mut self,
+        query: &str,
+        options: FindOptions,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.find_in_direction(query, options, FindDirection::Next, window, cx)
             .is_some()
     }
 
     pub(crate) fn find_in_direction(
         &mut self,
         query: &str,
+        options: FindOptions,
         direction: FindDirection,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<usize> {
-        let count = self.update_find_query(query, cx);
+        let count = self.update_find_query(query, options, cx);
         if count == 0 {
             return None;
         }
@@ -7974,6 +7867,7 @@ impl Editor {
     pub fn replace_match(
         &mut self,
         query: &str,
+        options: FindOptions,
         replacement: &str,
         all: bool,
         window: &mut Window,
@@ -7981,13 +7875,13 @@ impl Editor {
     ) -> usize {
         if self.mode == Mode::Reading
             || query.is_empty()
-            || (!all && self.update_find_query(query, cx) == 0)
+            || (!all && self.update_find_query(query, options, cx) == 0)
         {
             return 0;
         }
         let changed = if all {
             let text = self.doc.text();
-            let (out, count) = replace_all_text(&text, query, replacement);
+            let (out, count) = replace_all_text(&text, query, replacement, options);
             if count == 0 {
                 return 0;
             }
@@ -8005,13 +7899,33 @@ impl Editor {
                 0
             }
         } else {
-            let index = self.find_active.unwrap_or_else(|| {
-                let start = self.selection_range(cx).start;
-                self.find_matches
-                    .partition_point(|range| range.start < start)
-                    % self.find_matches.len()
-            });
+            let selection = self.selection_range(cx);
+            let index = if let Some(index) = self
+                .find_matches
+                .iter()
+                .position(|range| *range == selection)
+            {
+                // The user selected another visible match; replace that one
+                // instead of pulling the selection back to the old active row.
+                index
+            } else {
+                self.find_active
+                    .filter(|index| *index < self.find_matches.len())
+                    .unwrap_or_else(|| {
+                        let start = selection.start;
+                        self.find_matches
+                            .partition_point(|range| range.start < start)
+                            % self.find_matches.len()
+                    })
+            };
             let range = self.find_matches[index].clone();
+            // Make the replacement target the visible selection before the
+            // transaction. If an option toggle invalidated the old active
+            // match, Replace must not silently rewrite a different match than
+            // the one the user currently sees selected.
+            if self.selection_range(cx) != range {
+                self.select_source_range(range.clone(), window, cx);
+            }
             let caret = range.start + replacement.len();
             self.apply_source_transaction(
                 range,
@@ -8050,7 +7964,6 @@ impl Editor {
             self.apply_document_kind(kind, window, cx);
         }
         self.document_path = path;
-        self.install_media_providers(cx);
         cx.notify();
     }
 
@@ -8072,7 +7985,6 @@ impl Editor {
         self.block_fold_projection_cleared = false;
         if kind.is_plain_text() {
             self.set_mode(Mode::Source, window, cx);
-            self.rich_profile = None;
             self.rich_available = false;
             self.rich_surface = RichSurface::Native;
             self.fence_draft = None;
@@ -8083,13 +7995,10 @@ impl Editor {
             self.active_table = None;
             self.last_table_cells.clear();
             self.last_inline_maths.clear();
-            self.rich
-                .update(cx, |editor, cx| editor.set_text(String::new(), cx));
         } else {
             // A plain-to-Markdown path change leaves the current Source surface
             // intact. Rich entry performs its normal size/normalization checks.
-            self.rich_available =
-                !self.zorite_comparison_enabled() || self.doc.total_bytes() <= RICH_LIMIT;
+            self.rich_available = true;
             self.rich_surface = RichSurface::Native;
             self.refresh_html_image_preview_enabled();
             self.rebuild_block_index();
@@ -8097,8 +8006,8 @@ impl Editor {
         cx.notify();
     }
 
-    /// Install native media resolvers. Existing Zorite providers are replaced.
-    pub fn set_media_provider(&mut self, provider: impl MediaProvider, cx: &mut Context<Self>) {
+    /// Install native media resolvers.
+    pub fn set_media_provider(&mut self, provider: impl MediaProvider, _cx: &mut Context<Self>) {
         self.media_provider = Some(Rc::new(provider));
         self.last_inline_images.clear();
         self.native_blocks.clear_document_cache();
@@ -8106,7 +8015,6 @@ impl Editor {
         if let (Some(provider), Some(theme)) = (&self.media_provider, self.asset_theme) {
             provider.set_theme(theme);
         }
-        self.install_media_providers(cx);
     }
 
     /// Inspect an existing Native projection without running another parse.
@@ -8139,7 +8047,6 @@ impl Editor {
 
     pub(crate) fn refresh_image_media(&mut self, cx: &mut Context<Self>) {
         self.native_blocks.invalidate_layout();
-        self.rich.update(cx, |_, cx| cx.notify());
         cx.notify();
     }
 
@@ -8241,12 +8148,7 @@ impl Editor {
         window: &mut Window,
     ) -> Option<f32> {
         let block = self.table_chrome_block(target)?;
-        let table = self
-            .active_table
-            .as_ref()
-            .filter(|active| active.block_id == target.block)
-            .map(|active| active.table.clone())
-            .or_else(|| self.native_blocks.table_for_block(target.block))?;
+        let table = self.native_blocks.table_for_block(target.block)?;
         let font = window.text_style().font();
         let size = px(prose::table_font_size(self.typography.size));
         let stride = table.row_count().div_ceil(prose::TABLE_SAMPLE_ROWS).max(1);
@@ -8514,13 +8416,12 @@ impl Editor {
             let Some(block) = self.blocks.block(hit.block_id) else {
                 return false;
             };
-            let Some(table) = self.native_blocks.table_for_block(hit.block_id) else {
+            if self.native_blocks.table_for_block(hit.block_id).is_none() {
                 return false;
-            };
+            }
             self.active_table = Some(InlineTable {
                 block_id: hit.block_id,
                 first_line: block.lines.start,
-                table,
                 selected_row: hit.row,
                 selected_column: hit.column,
             });
@@ -8536,8 +8437,14 @@ impl Editor {
 
     fn active_table_cell_range(&self) -> Option<Range<usize>> {
         let table = self.active_table.as_ref()?;
+        let preview = self.native_blocks.table_for_block(table.block_id)?;
         table
-            .cell_range(&self.doc, table.selected_row, table.selected_column)
+            .cell_range(
+                &self.doc,
+                &preview,
+                table.selected_row,
+                table.selected_column,
+            )
             .filter(|range| range.end <= self.doc.total_bytes())
     }
 
@@ -8575,9 +8482,10 @@ impl Editor {
     }
 
     fn finish_active_table(&mut self) {
-        if let Some(table) = self.active_table.take() {
-            self.native_blocks
-                .set_table_for_block(table.block_id, table.table);
+        if self.active_table.take().is_some() {
+            // Cell geometry changed in place while editing; measure wrapped
+            // row heights once on exit instead of on every keystroke.
+            self.native_blocks.invalidate_layout();
         }
         self.last_table_cells.clear();
     }
@@ -8606,13 +8514,7 @@ impl Editor {
             self.finish_active_table();
             return;
         }
-        let table = self
-            .active_table
-            .as_ref()
-            .filter(|active| active.block_id == block_id)
-            .map(|active| active.table.clone())
-            .or_else(|| self.native_blocks.table_for_block(block_id));
-        let Some(table) = table else {
+        let Some(table) = self.native_blocks.table_for_block(block_id) else {
             self.finish_active_table();
             return;
         };
@@ -8661,7 +8563,6 @@ impl Editor {
         self.active_table = Some(InlineTable {
             block_id,
             first_line,
-            table,
             selected_row: row,
             selected_column: column,
         });
@@ -8669,9 +8570,9 @@ impl Editor {
 
     fn prepare_active_table_input(&self, start: Pos, end: Pos, text: &str) -> Option<TableInput> {
         let table = self.active_table.as_ref()?;
+        let preview = self.native_blocks.table_for_block(table.block_id)?;
         let cell = self.active_table_cell_range()?;
-        if table
-            .table
+        if preview
             .cell(table.selected_row, table.selected_column)
             .is_none()
         {
@@ -8742,14 +8643,23 @@ impl Editor {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        let preview = {
+            let Some(active) = self.active_table.as_ref() else {
+                return false;
+            };
+            let Some(preview) = self.native_blocks.table_for_block(active.block_id) else {
+                return false;
+            };
+            preview
+        };
+        let row = row.min(preview.row_count().saturating_sub(1));
+        let column = column.min(preview.columns.saturating_sub(1));
+        if preview.row_count() == 0 || preview.columns == 0 {
+            return false;
+        }
         let Some(table) = self.active_table.as_mut() else {
             return false;
         };
-        let row = row.min(table.table.row_count().saturating_sub(1));
-        let column = column.min(table.table.columns.saturating_sub(1));
-        if table.table.row_count() == 0 || table.table.columns == 0 {
-            return false;
-        }
         table.selected_row = row;
         table.selected_column = column;
         let caret = self
@@ -8776,8 +8686,11 @@ impl Editor {
         let Some(table) = self.active_table.as_ref() else {
             return false;
         };
-        let rows = table.table.row_count();
-        let columns = table.table.columns;
+        let Some(preview) = self.native_blocks.table_for_block(table.block_id) else {
+            return false;
+        };
+        let rows = preview.row_count();
+        let columns = preview.columns;
         if rows == 0 || columns == 0 {
             return false;
         }
@@ -8812,8 +8725,11 @@ impl Editor {
         let Some(table) = self.active_table.as_ref() else {
             return false;
         };
+        let Some(preview) = self.native_blocks.table_for_block(table.block_id) else {
+            return false;
+        };
         let (row, column) = (table.selected_row, table.selected_column);
-        let columns = table.table.columns;
+        let columns = preview.columns;
         if self.composition.is_some() || columns == 0 {
             return true;
         }
@@ -8827,7 +8743,7 @@ impl Editor {
             }
         } else if column + 1 < columns {
             (row, column + 1)
-        } else if row + 1 < table.table.row_count() {
+        } else if row + 1 < preview.row_count() {
             (row + 1, 0)
         } else {
             self.insert_row_after_active_cell(window, cx);
@@ -9148,10 +9064,11 @@ impl Editor {
         let line = self.doc.line(source_line);
         let line_start = self.doc.line_byte_start(source_line);
         let line_end = line_start + line.len();
-        let code = line
-            .contains('`')
-            .then(|| html_scripts::inline_code_ranges(line))
-            .unwrap_or_default();
+        let code = if line.contains('`') {
+            html_scripts::inline_code_ranges(line)
+        } else {
+            Default::default()
+        };
         self.blocks
             .inline_markup(line_start, line_end)
             .filter_map(|span| {
@@ -9383,6 +9300,7 @@ impl Editor {
         ) {
             return false;
         }
+        self.folds.revealed_callouts.remove(&hit.header);
         self.refresh_callout_visibility(window);
         if let (Some(old), Some(new)) = (top, self.native_top_of_line(hit.header)) {
             self.scroll_y = (new - old).clamp(0., self.max_scroll_y());
@@ -9405,43 +9323,6 @@ impl Editor {
         })
     }
 
-    fn install_media_providers(&mut self, cx: &mut Context<Self>) {
-        let Some(provider) = self.media_provider.clone() else {
-            return;
-        };
-        let path = self.document_path.clone();
-        self.rich.update(cx, |editor, _cx| {
-            let image_provider = provider.clone();
-            let image_path = path.clone();
-            editor.set_block_image_provider(move |source| {
-                image_provider.image(source, image_path.as_deref())
-            });
-
-            let math_provider = provider.clone();
-            let math_path = path.clone();
-            editor.set_block_math_provider(move |latex| {
-                math_provider
-                    .display_math_with_placeholder(latex, math_path.as_deref())
-                    .map(|media| (media.image, media.width, media.height))
-            });
-
-            editor.set_block_math_em(32.);
-
-            let diagram_provider = provider.clone();
-            let diagram_path = path.clone();
-            editor.set_block_diagram_provider(move |kind, source| {
-                let kind = match kind {
-                    DiagramKind::Mermaid => AssetKind::Mermaid,
-                    DiagramKind::PlantUml => AssetKind::PlantUml,
-                    DiagramKind::Markmap => AssetKind::Markmap,
-                };
-                diagram_provider
-                    .diagram(kind, source, diagram_path.as_deref())
-                    .map(|media| (media.image, media.width, media.height))
-            });
-        });
-    }
-
     /// Apply a Markdown inline format to the current source selection.
     pub fn toggle_inline_format(
         &mut self,
@@ -9450,6 +9331,11 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         if !self.markdown_features_enabled() || self.mode == Mode::Reading {
+            return;
+        }
+        // A structural command must never commit an IME preedit as document
+        // text. Leave the live composition and the document untouched.
+        if self.composition.is_some() {
             return;
         }
         self.reveal_hidden_selection_for_edit(cx);
@@ -9472,11 +9358,10 @@ impl Editor {
             }
             return;
         }
-        if self.mode == Mode::Rich && self.rich_surface == RichSurface::Zorite {
-            self.sync_from_rich(cx);
-        }
+        let Some(selection) = self.inline_format_source_selection() else {
+            return;
+        };
         let text = self.doc.text();
-        let selection = self.active_source_range();
         let Some(edit) = inline_format_edit(&text, selection, format) else {
             return;
         };
@@ -9498,6 +9383,171 @@ impl Editor {
         }
     }
 
+    /// The exact source range inline formatting may rewrite.
+    ///
+    /// Formatting is limited to the prose body of one Paragraph, Heading or
+    /// tight list Item on a single source line. Quote/list container prefixes,
+    /// the ATX heading markers and a trailing closing hash run stay outside the
+    /// range, so an inline command can never dissolve block structure. A
+    /// trailing line ending is excluded as well.
+    fn inline_format_source_selection(&mut self) -> Option<Range<usize>> {
+        // The paragraph fast-path may leave the block index at the previous
+        // source length after an inline edit whose ranges no later preview
+        // needs. Never classify against that stale index.
+        if self.blocks.source_len() != self.doc.total_bytes() {
+            self.blocks_dirty = true;
+        }
+        self.ensure_block_index();
+        let selection = self.active_source_range();
+        let start = self.doc.pos_of_byte(selection.start);
+        let end = self.doc.pos_of_byte(selection.end);
+        // A selection ending at column zero of the next line covers the
+        // previous line's content only.
+        let (start, end) = if end.line == start.line + 1 && end.col == 0 {
+            (start, Pos::new(start.line, self.doc.line(start.line).len()))
+        } else {
+            (start, end)
+        };
+        if start.line != end.line {
+            return None;
+        }
+        let line = start.line;
+        let block = self.blocks.block_at_line(line)?;
+        if !matches!(
+            block.kind,
+            blocks::BlockKind::Paragraph | blocks::BlockKind::Heading(_) | blocks::BlockKind::Item
+        ) {
+            return None;
+        }
+        // A footnote definition owns its `[^label]: ` prefix and continuation
+        // indentation. Treating those bytes as prose would dissolve the
+        // definition, so inline formatting stays out of Footnote ancestry.
+        let in_footnote = std::iter::once(block)
+            .chain(
+                self.blocks
+                    .ancestors(block.id)
+                    .filter_map(|id| self.blocks.block(id)),
+            )
+            .any(|ancestor| ancestor.kind == blocks::BlockKind::Footnote);
+        if in_footnote {
+            return None;
+        }
+        // A setext heading stores its underline on a second source line. The
+        // underline is not prose and must never receive inline markers.
+        if matches!(block.kind, blocks::BlockKind::Heading(_))
+            && block.lines.len() > 1
+            && line != block.lines.start
+        {
+            return None;
+        }
+
+        let text = self.doc.line(line);
+        let line_start = self.doc.line_byte_start(line);
+        let bom = if line == 0 {
+            text.strip_prefix('\u{feff}')
+                .map_or(0, |_| '\u{feff}'.len_utf8())
+        } else {
+            0
+        };
+        let line_end = if line + 1 < self.doc.line_count() && text.ends_with('\r') {
+            text.len().saturating_sub(1)
+        } else {
+            text.len()
+        };
+        let after_bom = &text[bom..];
+        let quote = bom
+            + native_markup::quote_prefixes(after_bom)
+                .last()
+                .map_or(0, |prefix| prefix.end);
+        let mut body_start = quote;
+        if let Some(prefix) = native_list_prefix_at(&self.doc, &self.blocks, line) {
+            body_start = body_start.max(prefix.prefix_len);
+        } else if let Some(toggle) = native_task_toggle_at(&self.doc, &self.blocks, line) {
+            // `native_list_prefix_at` intentionally rejects task rows; skip the
+            // list marker plus the `[ ]` checkbox here.
+            let marker_end = toggle.marker_range.end.saturating_sub(line_start);
+            body_start = body_start.max(marker_end);
+            body_start += text.get(body_start..).map_or(0, |rest| {
+                rest.bytes()
+                    .take_while(|b| matches!(b, b' ' | b'\t'))
+                    .count()
+            });
+        } else if let Some((list_len, ..)) = text.get(quote..).and_then(list_syntax::list_prefix) {
+            let marker_end = quote + list_len;
+            let spacing = text.get(marker_end..).map_or(0, |rest| {
+                rest.bytes()
+                    .take_while(|b| matches!(b, b' ' | b'\t'))
+                    .count()
+            });
+            body_start = body_start.max(marker_end + spacing);
+        }
+        // A nested quote may follow the list marker (`- > quoted`).
+        if let Some(rest) = text.get(body_start.min(text.len())..) {
+            body_start += native_markup::quote_prefixes(rest)
+                .last()
+                .map_or(0, |prefix| prefix.end);
+        }
+        let mut body_end = line_end;
+        let atx = native_markup::heading_prefix(text, body_start);
+        if let Some(opening) = &atx {
+            body_start = body_start.max(opening.end);
+            if let Some(suffix) = native_markup::heading_suffix(text, opening) {
+                body_end = body_end.min(suffix.start);
+            }
+        }
+        // A setext heading's text line has no ATX marker, but a trailing
+        // `{#id}`/`{.class}` block is still structural metadata.
+        if atx.is_none()
+            && matches!(block.kind, blocks::BlockKind::Heading(_))
+            && let Some(suffix) = native_markup::heading_attribute_suffix(text, body_start)
+        {
+            body_end = body_end.min(suffix.start);
+        }
+        let mut body_start = body_start.min(line_end);
+        let mut body_end = body_end.max(body_start).min(line_end);
+        // Inline delimiters adjacent to whitespace are not flanking and would
+        // render literally. Keep edge whitespace outside the formatted body.
+        while body_start < body_end && matches!(text.as_bytes()[body_start], b' ' | b'\t') {
+            body_start += 1;
+        }
+        while body_end > body_start && matches!(text.as_bytes()[body_end - 1], b' ' | b'\t' | b'\r')
+        {
+            body_end -= 1;
+        }
+        // An empty heading or list item has no prose to format.
+        if body_start >= body_end {
+            return None;
+        }
+        let body_start_byte = line_start + body_start;
+        let body_end_byte = line_start + body_end;
+
+        if selection.start == selection.end {
+            // A caret in the structure prefix moves to the prose start. A caret
+            // in trailing whitespace moves back to the prose end; a caret after
+            // real structural suffix (closing hashes or attributes) has no
+            // prose position to format.
+            if selection.start > body_end_byte {
+                let column = selection.start.saturating_sub(line_start).min(text.len());
+                let tail = text.get(body_end..column);
+                if tail.is_some_and(|tail| {
+                    tail.bytes()
+                        .all(|byte| matches!(byte, b' ' | b'\t' | b'\r'))
+                }) {
+                    return Some(body_end_byte..body_end_byte);
+                }
+                return None;
+            }
+            let at = selection.start.max(body_start_byte);
+            return Some(at..at);
+        }
+        // A selection that lies entirely outside the prose body is refused
+        // instead of rewriting a prefix or suffix.
+        if selection.end <= body_start_byte || selection.start >= body_end_byte {
+            return None;
+        }
+        Some(selection.start.max(body_start_byte)..selection.end.min(body_end_byte))
+    }
+
     /// Insert a GFM table as one transaction and select its first header cell.
     pub fn insert_table(
         &mut self,
@@ -9506,7 +9556,10 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.markdown_features_enabled() || self.mode == Mode::Reading {
+        if !self.markdown_features_enabled()
+            || self.mode == Mode::Reading
+            || self.composition.is_some()
+        {
             return;
         }
         self.reveal_hidden_selection_for_edit(cx);
@@ -9552,9 +9605,6 @@ impl Editor {
         if !self.markdown_features_enabled() {
             return;
         }
-        if self.mode == Mode::Rich && self.rich_surface == RichSurface::Zorite {
-            self.sync_from_rich(cx);
-        }
         self.ensure_block_index();
         let text = self.doc.text();
         let offset = self.active_source_range().start;
@@ -9577,7 +9627,10 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.markdown_features_enabled() || self.mode == Mode::Reading {
+        if !self.markdown_features_enabled()
+            || self.mode == Mode::Reading
+            || self.composition.is_some()
+        {
             return;
         }
         self.reveal_hidden_selection_for_edit(cx);
@@ -9629,7 +9682,19 @@ impl Editor {
         ) {
             return None;
         }
+        // The setext underline is structure, not colored prose.
+        if matches!(block.kind, blocks::BlockKind::Heading(_))
+            && block.lines.len() > 1
+            && line != block.lines.start
+        {
+            return None;
+        }
         let text = self.doc.line(line);
+        let line_end = if line + 1 < self.doc.line_count() && text.ends_with('\r') {
+            text.len().saturating_sub(1)
+        } else {
+            text.len()
+        };
         let quote = native_markup::quote_prefixes(text)
             .last()
             .map_or(0, |prefix| prefix.end);
@@ -9637,10 +9702,18 @@ impl Editor {
             .map_or(quote, |prefix| prefix.prefix_len.max(quote));
         let heading = native_markup::heading_prefix(text, start);
         let body_start = heading.as_ref().map_or(start, |prefix| prefix.end);
-        let body_end = heading
+        let mut body_end = heading
             .as_ref()
             .and_then(|prefix| native_markup::heading_suffix(text, prefix))
-            .map_or(text.len(), |suffix| suffix.start);
+            .map_or(line_end, |suffix| suffix.start.min(line_end));
+        // Setext headings have no ATX prefix, so their trailing attribute
+        // block is not covered by `heading_suffix`.
+        if heading.is_none()
+            && matches!(block.kind, blocks::BlockKind::Heading(_))
+            && let Some(suffix) = native_markup::heading_attribute_suffix(text, body_start)
+        {
+            body_end = body_end.min(suffix.start);
+        }
         (selection.start.col >= body_start && selection.end.col <= body_end)
             .then_some((line, selection.start.col..selection.end.col))
     }
@@ -9679,7 +9752,7 @@ impl Editor {
     }
 
     fn on_insert_table(&mut self, _: &InsertTable, window: &mut Window, cx: &mut Context<Self>) {
-        self.insert_table(2, 3, window, cx);
+        self.insert_table(1, 2, window, cx);
     }
 
     fn on_insert_image(&mut self, _: &InsertImage, window: &mut Window, cx: &mut Context<Self>) {
@@ -9706,8 +9779,19 @@ impl Editor {
         self.format_action(InlineFormat::Strike, window, cx);
     }
 
+    /// End byte of a line's content, excluding the line ending. CRLF keeps
+    /// both bytes outside the range.
+    fn line_content_end(&self, line: usize) -> usize {
+        if line + 1 < self.doc.line_count() {
+            let text = self.doc.line(line);
+            self.doc.line_byte_start(line + 1) - if text.ends_with('\r') { 2 } else { 1 }
+        } else {
+            self.doc.total_bytes()
+        }
+    }
+
     fn indent(&mut self, _: &Indent, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.editing_source_surface() {
+        if !self.editing_source_surface() || self.composition.is_some() {
             return;
         }
         self.reveal_hidden_selection_for_edit(cx);
@@ -9721,13 +9805,50 @@ impl Editor {
             self.after_source_edit(window, cx);
             return;
         }
-        let selection = self.active_source_range();
-        let line_start = self.doc.line_byte_start(self.anchor.line);
-        let range = line_start..line_start;
-        let after = selection.start + 2..selection.end + 2;
+        // Indent every line the selection covers, in one exact transaction.
+        let lines = selection_line_range(self.anchor, self.cursor);
+        let first = lines.start;
+        let last = lines.end - 1;
+        let range_start = self.doc.line_byte_start(first);
+        let range_end = self.line_content_end(last);
+        let mut replacement = String::with_capacity(range_end - range_start + lines.len() * 2);
+        let mut insertions = Vec::with_capacity(lines.len());
+        for line in lines.clone() {
+            let line_start = self.doc.line_byte_start(line);
+            let text = self.doc.line(line);
+            // The last selected line's CRLF/LF stays outside the transaction
+            // range, so its stored CR must not be duplicated by the replacement.
+            let content = if line == last && last + 1 < self.doc.line_count() {
+                text.strip_suffix('\r').unwrap_or(text)
+            } else {
+                text
+            };
+            // Keep a first-line BOM ahead of the inserted indentation.
+            let bom = if line == 0 {
+                content
+                    .strip_prefix('\u{feff}')
+                    .map_or(0, |_| '\u{feff}'.len_utf8())
+                    .min(content.len())
+            } else {
+                0
+            };
+            insertions.push(line_start + bom);
+            replacement.push_str(&content[..bom]);
+            replacement.push_str("  ");
+            replacement.push_str(&content[bom..]);
+            if line < last {
+                replacement.push('\n');
+            }
+        }
+        // An insertion at a line start shifts every later byte, including a
+        // caret that sits exactly on that line start.
+        let map = |byte: usize| byte + 2 * insertions.partition_point(|&point| point <= byte);
+        let anchor = map(self.doc.byte_of(self.anchor));
+        let cursor = map(self.doc.byte_of(self.cursor));
+        let after = anchor.min(cursor)..anchor.max(cursor);
         if self.apply_source_transaction(
-            range,
-            "  ",
+            range_start..range_end,
+            &replacement,
             Some(after),
             EditKind::Other,
             false,
@@ -9740,33 +9861,78 @@ impl Editor {
     }
 
     fn outdent(&mut self, _: &Outdent, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.editing_source_surface() || self.in_trailing_paragraph {
+        if !self.editing_source_surface()
+            || self.in_trailing_paragraph
+            || self.composition.is_some()
+        {
             return;
         }
         self.reveal_hidden_selection_for_edit(cx);
         if self.step_inline_table_cell(true, window, cx) {
             return;
         }
-        let line = self.anchor.line;
-        let start = self.doc.line_byte_start(line);
-        let remove = self
-            .doc
-            .line(line)
-            .bytes()
-            .take(2)
-            .take_while(|&byte| byte == b' ')
-            .count();
-        if remove == 0 {
+        // Outdent every line the selection covers. Each line loses at most one
+        // leading tab or two leading ASCII spaces.
+        let lines = selection_line_range(self.anchor, self.cursor);
+        let first = lines.start;
+        let last = lines.end - 1;
+        let range_start = self.doc.line_byte_start(first);
+        let range_end = self.line_content_end(last);
+        let mut replacement = String::with_capacity(range_end - range_start);
+        let mut removals = Vec::new();
+        for line in lines.clone() {
+            let line_start = self.doc.line_byte_start(line);
+            let text = self.doc.line(line);
+            // The last selected line's CRLF/LF stays outside the transaction
+            // range, so its stored CR must not survive in the replacement.
+            let content = if line == last && last + 1 < self.doc.line_count() {
+                text.strip_suffix('\r').unwrap_or(text)
+            } else {
+                text
+            };
+            // A first-line BOM is not indentation and must stay at byte zero.
+            let bom = if line == 0 {
+                content
+                    .strip_prefix('\u{feff}')
+                    .map_or(0, |_| '\u{feff}'.len_utf8())
+                    .min(content.len())
+            } else {
+                0
+            };
+            let remove = indentation_removal(&content[bom..]);
+            if remove > 0 {
+                removals.push((line_start + bom, remove));
+            }
+            replacement.push_str(&content[..bom]);
+            replacement.push_str(&content[bom + remove..]);
+            if line < last {
+                replacement.push('\n');
+            }
+        }
+        if removals.is_empty() {
             return;
         }
-        let selection = self.active_source_range();
-        let after = Range {
-            start: selection.start.saturating_sub(remove),
-            end: selection.end.saturating_sub(remove),
+        // Removed bytes before an offset shift it back. An endpoint inside the
+        // removed indentation clamps to that line's first kept byte.
+        let map = |byte: usize| {
+            let mut shift = 0;
+            for &(line_start, remove) in &removals {
+                if byte <= line_start {
+                    break;
+                }
+                if byte < line_start + remove {
+                    return line_start - shift;
+                }
+                shift += remove;
+            }
+            byte - shift
         };
+        let anchor = map(self.doc.byte_of(self.anchor));
+        let cursor = map(self.doc.byte_of(self.cursor));
+        let after = anchor.min(cursor)..anchor.max(cursor);
         if self.apply_source_transaction(
-            start..start + remove,
-            "",
+            range_start..range_end,
+            &replacement,
             Some(after),
             EditKind::Other,
             false,
@@ -9861,7 +10027,11 @@ impl Editor {
             return;
         }
         self.reveal_hidden_selection_for_edit(cx);
-        let row = self.anchor.line;
+        // Move the caret's line. Row and column come from the same position so
+        // a selection that is not a caret at `anchor` cannot pair one line with
+        // another line's column.
+        let row = self.cursor.line;
+        let col = self.cursor.col;
         if (down && row + 1 >= self.doc.line_count()) || (!down && row == 0) {
             return;
         }
@@ -9883,12 +10053,7 @@ impl Editor {
         if trailing_newline {
             replacement.push('\n');
         }
-        let caret_in_block = if down {
-            self.cursor.col.min(upper.len())
-        } else {
-            lower.len() + 1 + self.cursor.col.min(upper.len())
-        };
-        let caret = start + caret_in_block;
+        let caret = moved_caret_offset(start, upper, lower, down, col);
         if self.apply_source_transaction(
             start..end,
             &replacement,
@@ -9903,30 +10068,51 @@ impl Editor {
         }
     }
 
-    fn after_source_edit(&mut self, window: &Window, cx: &mut Context<Self>) {
-        self.clear_find(cx);
-        // This is O(log lines), not a whole-document scan. Crossing either Rich
-        // cap drops the stale eligibility flag (and the retained rich copy)
-        // immediately. A later explicit Rich request rechecks the current text;
-        // source keystrokes never clone or normalize the whole document.
-        // The native rich surface is virtualized, so row count no longer
-        // disables it. Only retain the app's 256 KiB retained-copy bound.
-        if self.zorite_comparison_enabled()
-            && self.doc.total_bytes() > RICH_LIMIT
-            && self.rich_available
-        {
-            self.rich_available = false;
-            if self.mode != Mode::Rich && self.rich_surface == RichSurface::Zorite {
-                self.rich
-                    .update(cx, |editor, cx| editor.set_text(String::new(), cx));
-            }
+    fn after_source_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.after_source_edit_with_event(window, cx, true);
+    }
+
+    /// Transient IME composition edits live in the document for rendering but
+    /// are excluded from `persistable_text`; they must not emit `Changed`, or
+    /// the host marks the tab dirty before anything is actually committed.
+    fn after_source_edit_without_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.after_source_edit_with_event(window, cx, false);
+    }
+
+    fn after_source_edit_with_event(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        emit_changed: bool,
+    ) {
+        // Every typing, paste, IME commit, table and structural edit ends here,
+        // so an edit that crosses the Native shaping cap is pinned back to
+        // Source before the next frame paints a truncated Rich line.
+        self.pin_source_if_overlong(window, cx);
+        if emit_changed {
+            // A transient preedit cancel restores the same bytes; keeping the
+            // host find state avoids a stale/dirty refresh without Changed.
+            self.clear_find(cx);
         }
         self.sync_table_selection_to_cursor();
         self.refresh_caret_blink(window, cx);
         window.notify_text_input_changed(&self.focus_handle);
         window.notify_text_selection_changed(&self.focus_handle);
         self.ensure_cursor_visible();
-        cx.emit(Changed);
+        if self.deferred_structural_layout() {
+            self.pending_defer_viewport = Some(self.uniform_viewport_anchor());
+        }
+        if self.edit_caret_was_visible
+            && self.folds.row_of(self.cursor.line).is_none()
+            && self.clamp_caret_out_of_hidden_fold()
+        {
+            self.refresh_caret_blink(window, cx);
+            window.notify_text_selection_changed(&self.focus_handle);
+            self.ensure_cursor_visible();
+        }
+        if emit_changed {
+            cx.emit(Changed);
+        }
         cx.notify();
     }
 
@@ -10272,6 +10458,9 @@ impl Editor {
     // -- action handlers ----------------------------------------------------
 
     fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
+        if self.composition.is_some() {
+            return;
+        }
         self.reveal_hidden_selection_for_edit(cx);
         if self.in_trailing_paragraph {
             self.set_caret(self.cursor, false, window, cx);
@@ -10286,6 +10475,7 @@ impl Editor {
         }
         if self.has_selection() {
             let selection = self.selection();
+            self.reveal_hidden_lines(selection.start.line, selection.end.line, cx);
             self.replace_user_text(selection.start, selection.end, "", false, EditKind::Other);
         } else {
             let proof = if self.native_previews_enabled()
@@ -10327,12 +10517,16 @@ impl Editor {
                 }
                 return;
             }
+            self.reveal_hidden_lines(start.line, end.line, cx);
             self.replace_user_text(start, end, "", true, EditKind::Backspace);
         }
         self.after_source_edit(window, cx);
     }
 
     fn delete(&mut self, _: &Delete, window: &mut Window, cx: &mut Context<Self>) {
+        if self.composition.is_some() {
+            return;
+        }
         self.reveal_hidden_selection_for_edit(cx);
         if self.in_trailing_paragraph {
             return;
@@ -10346,6 +10540,7 @@ impl Editor {
         }
         if self.has_selection() {
             let selection = self.selection();
+            self.reveal_hidden_lines(selection.start.line, selection.end.line, cx);
             self.replace_user_text(selection.start, selection.end, "", false, EditKind::Other);
         } else {
             let Span { start, end } = self.character_delete_span(true);
@@ -10355,6 +10550,7 @@ impl Editor {
                 }
                 return;
             }
+            self.reveal_hidden_lines(start.line, end.line, cx);
             self.replace_user_text(start, end, "", true, EditKind::Delete);
         }
         self.after_source_edit(window, cx);
@@ -10365,13 +10561,13 @@ impl Editor {
             self.set_caret(self.cursor, false, window, cx);
             return;
         }
-        if self.active_table.is_some() && !self.has_selection() {
-            if let Some(cell) = self.active_table_cell_range()
-                && self.doc.byte_of(self.cursor) <= cell.start
-            {
-                self.move_active_table_cell(0, -1, window, cx);
-                return;
-            }
+        if self.active_table.is_some()
+            && !self.has_selection()
+            && let Some(cell) = self.active_table_cell_range()
+            && self.doc.byte_of(self.cursor) <= cell.start
+        {
+            self.move_active_table_cell(0, -1, window, cx);
+            return;
         }
         let target = self.horizontal_caret_target(false);
         self.set_caret(target, false, window, cx);
@@ -10381,13 +10577,13 @@ impl Editor {
         if self.in_trailing_paragraph {
             return;
         }
-        if self.active_table.is_some() && !self.has_selection() {
-            if let Some(cell) = self.active_table_cell_range()
-                && self.doc.byte_of(self.cursor) >= cell.end
-            {
-                self.move_active_table_cell(0, 1, window, cx);
-                return;
-            }
+        if self.active_table.is_some()
+            && !self.has_selection()
+            && let Some(cell) = self.active_table_cell_range()
+            && self.doc.byte_of(self.cursor) >= cell.end
+        {
+            self.move_active_table_cell(0, 1, window, cx);
+            return;
         }
         let target = self.horizontal_caret_target(true);
         self.set_caret(target, false, window, cx);
@@ -10470,6 +10666,9 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.composition.is_some() {
+            return;
+        }
         self.reveal_hidden_selection_for_edit(cx);
         if self.in_trailing_paragraph {
             self.set_caret(self.cursor, false, window, cx);
@@ -10481,8 +10680,12 @@ impl Editor {
         } else {
             (self.previous_word(self.cursor), self.cursor)
         };
+        self.reveal_hidden_lines(start.line, end.line, cx);
+        let revision = self.revision;
         self.replace_user_text(start, end, "", false, EditKind::Other);
-        self.after_source_edit(window, cx);
+        if self.revision != revision {
+            self.after_source_edit(window, cx);
+        }
     }
 
     fn delete_word_right(
@@ -10491,15 +10694,26 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.composition.is_some() {
+            return;
+        }
         self.reveal_hidden_selection_for_edit(cx);
+        if self.in_trailing_paragraph {
+            self.set_caret(self.cursor, false, window, cx);
+            return;
+        }
         let (start, end) = if self.has_selection() {
             let selection = self.selection();
             (selection.start, selection.end)
         } else {
             (self.cursor, self.next_word(self.cursor))
         };
+        self.reveal_hidden_lines(start.line, end.line, cx);
+        let revision = self.revision;
         self.replace_user_text(start, end, "", false, EditKind::Other);
-        self.after_source_edit(window, cx);
+        if self.revision != revision {
+            self.after_source_edit(window, cx);
+        }
     }
 
     fn home(&mut self, _: &Home, window: &mut Window, cx: &mut Context<Self>) {
@@ -10610,6 +10824,9 @@ impl Editor {
     }
 
     fn newline(&mut self, _: &Newline, window: &mut Window, cx: &mut Context<Self>) {
+        if self.composition.is_some() {
+            return;
+        }
         self.reveal_hidden_selection_for_edit(cx);
         if let Some(prefix) = self.trailing_prefix_for_input(self.cursor, self.cursor) {
             let eof = self.doc.total_bytes();
@@ -10636,22 +10853,31 @@ impl Editor {
         if self.markdown_features_enabled()
             && !self.has_selection()
             && let Some(edit) =
-                zorite_editor::list_newline(self.doc.line(self.cursor.line), self.cursor.col)
+                list_syntax::list_newline(self.doc.line(self.cursor.line), self.cursor.col)
         {
             let on_list = if self.source_list_item_is_current(self.cursor.line) {
                 true
+            } else if self.blocks_dirty {
+                // A deferred projection still owns the exact index. Reuse a
+                // ready worker result if present; otherwise decide from the
+                // stale (structurally unchanged) list marker instead of
+                // parsing 5 MiB on the Enter key.
+                self.index_list_item_starts_at(self.cursor.line)
+                    || (list_syntax::list_prefix(self.doc.line(self.cursor.line)).is_some()
+                        && self
+                            .blocks
+                            .kind_at_line(self.cursor.line, blocks::BlockKind::is_code)
+                            .is_none())
             } else {
-                // Use the installed index or take the ready projection via
-                // the usual rebuild path before falling back to a parse.
                 self.ensure_block_index();
                 self.index_list_item_starts_at(self.cursor.line)
             };
             if on_list {
                 let (start, end, inserted) = match edit {
-                    zorite_editor::ListNewline::Continue(inserted) => {
+                    list_syntax::ListNewline::Continue(inserted) => {
                         (self.cursor, self.cursor, inserted)
                     }
-                    zorite_editor::ListNewline::Exit { keep } => {
+                    list_syntax::ListNewline::Exit { keep } => {
                         let line = self.cursor.line;
                         let end = self.doc.line(line).trim_end_matches('\r').len();
                         (Pos::new(line, keep), Pos::new(line, end), String::new())
@@ -10673,6 +10899,9 @@ impl Editor {
     }
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
+        if self.composition.is_some() {
+            return;
+        }
         let Some(item) = cx.read_from_clipboard() else {
             return;
         };
@@ -10732,7 +10961,7 @@ impl Editor {
             let quote = native_markup::quote_prefixes(text)
                 .into_iter()
                 .take(native_markup::quote_depth(&self.blocks, start.line))
-                .last()
+                .next_back()
                 .map(|range| range.end);
             let prefix = native_task_toggle_at(&self.doc, &self.blocks, start.line)
                 .map(|task| {
@@ -10791,6 +11020,9 @@ impl Editor {
     }
 
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
+        if self.composition.is_some() {
+            return;
+        }
         if !self.has_selection() {
             return;
         }
@@ -11216,1457 +11448,6 @@ impl Editor {
         }
     }
 
-    fn on_table_context_click(
-        &mut self,
-        event: &MouseDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        use crate::tables::find_table;
-
-        if self.native_table_resize.take().is_some() {
-            cx.notify();
-        }
-        if self.native_image_resize.take().is_some() {
-            cx.notify();
-        }
-        if self.code_language_menu.take().is_some() {
-            cx.notify();
-        }
-        if self.table_context_menu.take().is_some() {
-            cx.notify();
-        }
-        if self.format_context_menu.take().is_some() {
-            cx.notify();
-        }
-        if self.image_context_menu.take().is_some() {
-            cx.notify();
-        }
-        if !self.editing_source_surface() || !self.markdown_features_enabled() {
-            return;
-        }
-        if self.mode == Mode::Rich
-            && let Some(hit) = self.native_image_at(event.position)
-        {
-            self.focus_handle.focus(window, cx);
-            self.end_mouse_selection();
-            let mut range = hit.range;
-            if hit.block && self.doc.text().as_bytes().get(range.end) == Some(&b'\n') {
-                range.end += 1;
-            }
-            let image_start = self.doc.pos_of_byte(range.start);
-            self.update_selection(image_start, image_start, window, cx);
-            self.image_context_menu = Some(ImageContextMenu {
-                position: event.position,
-                range,
-                source: hit.source.into(),
-                revision: self.source_revision(),
-            });
-            cx.stop_propagation();
-            cx.notify();
-            return;
-        }
-        let hit = self.table_cell_hit_at(event.position);
-        let offset = if let Some(hit) = &hit {
-            hit.cell_range.start
-        } else if self.mode == Mode::Source
-            && self
-                .last_text_bounds
-                .is_some_and(|bounds| bounds.contains(&event.position))
-        {
-            let pos = self.pos_for_point(event.position);
-            if !self.doc.line(pos.line).contains('|') {
-                self.open_format_context_menu(event, window, cx);
-                return;
-            }
-            let Some(bounds) = self.last_text_bounds else {
-                self.open_format_context_menu(event, window, cx);
-                return;
-            };
-            let y = f32::from(event.position.y - bounds.top()) - PAD_Y + self.scroll_y;
-            if !(0. ..self.native_content_height()).contains(&y) {
-                self.open_format_context_menu(event, window, cx);
-                return;
-            }
-            self.doc.byte_of(pos)
-        } else {
-            self.open_format_context_menu(event, window, cx);
-            return;
-        };
-        let Ok(table) = find_table(&self.doc.text(), offset) else {
-            self.open_format_context_menu(event, window, cx);
-            return;
-        };
-        // Missing cells in a short data row share one source boundary. Use the
-        // matching header cell for column actions and keep the clicked row for
-        // row actions and the cell editor.
-        let column_offset = hit
-            .as_ref()
-            .and_then(|hit| table.source_row_for_data_row(0)?.cells.get(hit.column))
-            .map_or(offset, |cell| cell.range.start);
-        self.focus_handle.focus(window, cx);
-        self.end_mouse_selection();
-        if let Some(hit) = &hit {
-            if !self.activate_table_cell(hit, event.position, window, cx) {
-                return;
-            }
-        } else {
-            let pos = self.doc.pos_of_byte(offset);
-            self.update_selection(pos, pos, window, cx);
-        }
-        let native_target = hit.as_ref().and_then(|hit| {
-            self.last_painted_tables
-                .iter()
-                .find(|table| {
-                    table.target.block == hit.block_id && table.target.revision == self.revision
-                })
-                .map(|table| table.target)
-        });
-        let native_style = native_target.and_then(|target| {
-            self.table_chrome_block(target)?;
-            let visual = self
-                .native_blocks
-                .visual_for_line(&self.blocks, target.header)?;
-            Some((target, visual.table_metadata.style))
-        });
-        self.table_menu_scroll.set_offset(point(px(0.), px(0.)));
-        self.submenu_scroll.set_offset(point(px(0.), px(0.)));
-        self.table_context_menu = Some(TableContextMenu {
-            position: event.position,
-            revision: self.revision,
-            offset,
-            column_offset,
-            can_delete_row: table
-                .body_rows()
-                .any(|row| row.range.contains(&offset) || row.range.end == offset),
-            can_delete_column: table.columns > 1,
-            native_target,
-            native_style,
-            view: TableMenuView::Main,
-        });
-        cx.stop_propagation();
-        cx.notify();
-    }
-
-    fn open_format_context_menu(
-        &mut self,
-        event: &MouseDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.markdown_features_enabled()
-            || self
-                .last_text_bounds
-                .is_none_or(|bounds| !bounds.contains(&event.position))
-        {
-            return;
-        }
-        let pos = self.pos_for_point(event.position);
-        let byte = self.doc.byte_of(pos);
-        let selection = self.selection();
-        let selected_start = self.doc.byte_of(selection.start);
-        let selected_end = self.doc.byte_of(selection.end);
-        self.focus_handle.focus(window, cx);
-        self.end_mouse_selection();
-        if self.native_previews_enabled() && self.active_table.is_some() {
-            self.finish_active_table();
-        }
-        if self.has_selection()
-            && ((selected_start..selected_end).contains(&byte)
-                || (self.native_previews_enabled() && byte == selected_end))
-        {
-            window.notify_text_selection_changed(&self.focus_handle);
-        } else {
-            self.update_selection(pos, pos, window, cx);
-        }
-        self.format_context_menu = Some(FormatContextMenu {
-            position: event.position,
-            revision: self.revision,
-            selection: (self.anchor, self.cursor),
-            view: FormatMenuView::Main,
-        });
-        self.format_menu_scroll.set_offset(point(px(0.), px(0.)));
-        self.submenu_scroll.set_offset(point(px(0.), px(0.)));
-        cx.stop_propagation();
-        cx.notify();
-    }
-
-    fn render_image_context_menu(
-        &self,
-        palette: DocumentPalette,
-        cx: &mut Context<Self>,
-    ) -> Option<gpui::AnyElement> {
-        let menu = self.image_context_menu.as_ref()?;
-        let style = markdown_style(palette);
-        Some(
-            gpui::deferred(
-                gpui::anchored()
-                    .position(menu.position)
-                    .snap_to_window()
-                    .child(
-                        div()
-                            .id("native-image-context-menu")
-                            .occlude()
-                            .min_w(px(140.))
-                            .py_1()
-                            .bg(style.popover_bg)
-                            .border_1()
-                            .border_color(style.popover_border)
-                            .rounded(px(6.))
-                            .shadow_md()
-                            .cursor(CursorStyle::Arrow)
-                            .text_size(px(13.))
-                            .text_color(style.popover_fg)
-                            .on_mouse_down_out(cx.listener(|editor, _: &MouseDownEvent, _, cx| {
-                                editor.image_context_menu = None;
-                                cx.notify();
-                            }))
-                            .child(
-                                div()
-                                    .id("native-image-menu-properties")
-                                    .role(Role::Button)
-                                    .px_3()
-                                    .py_1()
-                                    .hover(move |row| row.bg(style.popover_hover))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|editor, _, _, cx| {
-                                            cx.stop_propagation();
-                                            let Some(menu) = editor.image_context_menu.take()
-                                            else {
-                                                return;
-                                            };
-                                            if menu.revision == editor.source_revision() {
-                                                cx.emit(EditorEvent::RequestEditImage);
-                                            }
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .child(tr!("图片属性…", "Image Properties…")),
-                            )
-                            .child(
-                                div()
-                                    .id("native-image-menu-delete")
-                                    .role(Role::Button)
-                                    .debug_selector(|| "image-menu-delete".to_owned())
-                                    .px_3()
-                                    .py_1()
-                                    .hover(move |row| row.bg(style.popover_hover))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|editor, _, window, cx| {
-                                            cx.stop_propagation();
-                                            if let Some(menu) = editor.image_context_menu.take()
-                                                && menu.revision == editor.source_revision()
-                                            {
-                                                editor.replace_bytes(menu.range, "", window, cx);
-                                                cx.emit(EditorEvent::ImageDeleted(menu.source));
-                                            }
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .child(tr!("删除图片", "Delete Image")),
-                            ),
-                    ),
-            )
-            .into_any_element(),
-        )
-    }
-
-    fn table_menu_source_bounds(&self, menu: TableContextMenu) -> Option<(usize, usize)> {
-        let target = menu.native_target?;
-        if !self.native_previews_enabled()
-            || self.composition.is_some()
-            || target.revision != self.revision
-            || self.folds.row_of(target.header).is_none()
-        {
-            return None;
-        }
-        let line = self.doc.pos_of_byte(menu.offset).line;
-        let block = self.blocks.block(target.block).filter(|block| {
-            block.kind == blocks::BlockKind::Table
-                && block.lines.start == target.header
-                && block.lines.contains(&line)
-        })?;
-        let first_line = if self.html_image_preview_enabled.get() {
-            table_chrome::marker_line(&self.blocks, block)
-                .filter(|line| table_chrome::Marker::read(self.doc.line(*line)).is_some())
-                .unwrap_or(block.lines.start)
-        } else {
-            block.lines.start
-        };
-        let mut start = self.doc.line_byte_start(first_line);
-        if start == 0 && self.doc.line(0).starts_with('\u{feff}') {
-            start += '\u{feff}'.len_utf8();
-        }
-        Some((start, block.source_range.end))
-    }
-
-    fn apply_native_table_operation(
-        &mut self,
-        menu: TableContextMenu,
-        operation: crate::tables::TableOp,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let Some(target) = menu.native_target else {
-            return false;
-        };
-        if !self.native_previews_enabled()
-            || self.composition.is_some()
-            || target.revision != self.revision
-            || self.folds.row_of(target.header).is_none()
-        {
-            return false;
-        }
-        let Some(block) = self.blocks.block(target.block).filter(|block| {
-            block.kind == blocks::BlockKind::Table && block.lines.start == target.header
-        }) else {
-            return false;
-        };
-        let table_start = self.doc.line_byte_start(block.lines.start);
-        let table_end = self.doc.line_byte_start(block.lines.end);
-        if !(table_start..=table_end).contains(&menu.offset) {
-            return false;
-        }
-        let ending = self.doc.pos_of_byte(table_end);
-        let text = self
-            .doc
-            .text_between(Pos::new(block.lines.start, 0), ending);
-        let offset = if matches!(operation, crate::tables::TableOp::InsertColumnLeft) {
-            menu.column_offset
-        } else {
-            menu.offset
-        };
-        let Some(offset) = offset.checked_sub(table_start) else {
-            return false;
-        };
-        let Ok((local, replacement)) = crate::tables::apply(&text, offset, operation) else {
-            return false;
-        };
-        self.replace_bytes(
-            table_start + local.start..table_start + local.end,
-            &replacement,
-            window,
-            cx,
-        );
-        true
-    }
-
-    fn apply_table_menu_action(
-        &mut self,
-        menu: TableContextMenu,
-        action: TableMenuAction,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        use crate::tables::TableOp;
-
-        if menu.revision != self.revision {
-            return;
-        }
-        match action {
-            TableMenuAction::Operation(operation) => {
-                if matches!(
-                    operation,
-                    TableOp::InsertRowAbove | TableOp::DuplicateRow | TableOp::InsertColumnLeft
-                ) && menu.native_target.is_some()
-                {
-                    self.apply_native_table_operation(menu, operation.clone(), window, cx);
-                    return;
-                }
-                let offset = if matches!(
-                    operation,
-                    TableOp::InsertColumn
-                        | TableOp::InsertColumnLeft
-                        | TableOp::DeleteColumn
-                        | TableOp::AlignLeft
-                        | TableOp::AlignCenter
-                        | TableOp::AlignRight
-                ) {
-                    menu.column_offset
-                } else {
-                    menu.offset
-                };
-                cx.emit(EditorEvent::ApplyTableOperation { operation, offset });
-            }
-            TableMenuAction::OpenCellEditor => cx.emit(EditorEvent::OpenTableCellEditor),
-            TableMenuAction::CopyMarkdown => {
-                let Some((start, end)) = self.table_menu_source_bounds(menu) else {
-                    return;
-                };
-                let text = self.doc.text();
-                let Some(copied) = text.get(start..end) else {
-                    return;
-                };
-                let copied = copied
-                    .strip_suffix("\r\n")
-                    .or_else(|| copied.strip_suffix('\n'))
-                    .unwrap_or(copied);
-                cx.write_to_clipboard(ClipboardItem::new_string(copied.to_owned()));
-            }
-            TableMenuAction::DeleteTable => {
-                let Some((start, end)) = self.table_menu_source_bounds(menu) else {
-                    return;
-                };
-                self.replace_bytes(start..end, "", window, cx);
-            }
-        }
-    }
-
-    fn render_table_menu_action(
-        &self,
-        id: &'static str,
-        label: impl Into<gpui::SharedString>,
-        action: TableMenuAction,
-        enabled: bool,
-        collapse_submenu_on_hover: bool,
-        palette: DocumentPalette,
-        cx: &mut Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
-        let style = markdown_style(palette);
-        div()
-            .id(id)
-            .debug_selector(move || id.to_owned())
-            .role(Role::Button)
-            .flex()
-            .flex_none()
-            .items_center()
-            .h(px(CONTEXT_MENU_ROW_HEIGHT))
-            .px(px(CONTEXT_MENU_ROW_PADDING_X))
-            .text_color(if enabled {
-                style.popover_fg
-            } else {
-                palette.menu_disabled_text()
-            })
-            .when(!enabled, |row| {
-                row.aria_description(tr!("不可用", "Unavailable"))
-            })
-            .when(collapse_submenu_on_hover, |row| {
-                row.on_hover(cx.listener(|editor, hovered: &bool, _, cx| {
-                    if *hovered
-                        && editor
-                            .table_context_menu
-                            .is_some_and(|menu| menu.view != TableMenuView::Main)
-                    {
-                        if let Some(menu) = &mut editor.table_context_menu {
-                            menu.view = TableMenuView::Main;
-                        }
-                        editor.submenu_scroll.set_offset(point(px(0.), px(0.)));
-                        cx.notify();
-                    }
-                }))
-            })
-            .when(enabled, |row| {
-                row.hover(move |row| row.bg(style.popover_hover))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |editor, _, window, cx| {
-                            cx.stop_propagation();
-                            let Some(menu) = editor.table_context_menu.take() else {
-                                return;
-                            };
-                            editor.apply_table_menu_action(menu, action.clone(), window, cx);
-                            cx.notify();
-                        }),
-                    )
-            })
-            .child(label.into())
-    }
-
-    fn render_table_menu_group(
-        &self,
-        id: &'static str,
-        label: impl Into<gpui::SharedString>,
-        view: TableMenuView,
-        palette: DocumentPalette,
-        cx: &mut Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
-        let style = markdown_style(palette);
-        div()
-            .id(id)
-            .debug_selector(move || id.to_owned())
-            .role(Role::Button)
-            .flex()
-            .flex_none()
-            .items_center()
-            .justify_between()
-            .h(px(CONTEXT_MENU_ROW_HEIGHT))
-            .px(px(CONTEXT_MENU_ROW_PADDING_X))
-            .hover(move |row| row.bg(style.popover_hover))
-            .when(
-                self.table_context_menu
-                    .is_some_and(|menu| menu.view == view),
-                |row| row.bg(style.popover_hover),
-            )
-            .child(label.into())
-            .child("›")
-            .on_hover(cx.listener(move |editor, hovered: &bool, _, cx| {
-                if *hovered
-                    && let Some(menu) = &mut editor.table_context_menu
-                    && menu.view != view
-                {
-                    menu.view = view;
-                    editor.submenu_scroll.set_offset(point(px(0.), px(0.)));
-                    cx.notify();
-                }
-            }))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |editor, _, _, cx| {
-                    cx.stop_propagation();
-                    let Some(menu) = &mut editor.table_context_menu else {
-                        return;
-                    };
-                    menu.view = view;
-                    editor.submenu_scroll.set_offset(point(px(0.), px(0.)));
-                    cx.notify();
-                }),
-            )
-    }
-
-    fn render_table_context_menu(
-        &self,
-        palette: DocumentPalette,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> Vec<gpui::AnyElement> {
-        use crate::tables::TableOp;
-
-        let Some(menu) = self.table_context_menu else {
-            return Vec::new();
-        };
-        let whole_table_target_valid = self.table_menu_source_bounds(menu).is_some();
-        let style = markdown_style(palette);
-        let Some(bounds) = self.last_text_bounds else {
-            return Vec::new();
-        };
-        let viewport = window.viewport_size();
-        let width = context_menu_width(bounds.size.width, 180., viewport.width);
-        let height_limit = context_menu_height_limit(viewport.height);
-        let natural_height = context_menu_panel_height(
-            7 + usize::from(whole_table_target_valid),
-            0,
-            2 + usize::from(whole_table_target_valid),
-        );
-        let visible_height = height_limit.min(px(natural_height));
-        let origin =
-            snapped_context_menu_origin(menu.position, gpui::size(width, visible_height), viewport);
-        let common = [
-            (
-                "table-context-insert-row-below",
-                tr!("在下方插入行", "Insert Row Below"),
-                TableMenuAction::Operation(TableOp::InsertRow),
-                true,
-            ),
-            (
-                "table-context-insert-column-right",
-                tr!("在右侧插入列", "Insert Column Right"),
-                TableMenuAction::Operation(TableOp::InsertColumn),
-                true,
-            ),
-            (
-                "table-context-delete-row",
-                tr!("删除行", "Delete Row"),
-                TableMenuAction::Operation(TableOp::DeleteRow),
-                menu.can_delete_row,
-            ),
-            (
-                "table-context-delete-column",
-                tr!("删除列", "Delete Column"),
-                TableMenuAction::Operation(TableOp::DeleteColumn),
-                menu.can_delete_column,
-            ),
-        ];
-        let parent_panel = div()
-            .id("table-context-menu")
-            .debug_selector(|| "table-context-menu".to_owned())
-            .occlude()
-            .w(width)
-            .max_h(height_limit)
-            .overflow_y_scroll()
-            .track_scroll(&self.table_menu_scroll)
-            .py(px(CONTEXT_MENU_PADDING))
-            .bg(style.popover_bg)
-            .border_1()
-            .border_color(style.popover_border)
-            .rounded(px(6.))
-            .shadow_md()
-            .cursor(CursorStyle::Arrow)
-            .text_size(px(13.))
-            .children(common.into_iter().map(|(id, label, action, enabled)| {
-                self.render_table_menu_action(id, label, action, enabled, true, palette, cx)
-            }))
-            .child(context_menu_divider(style.popover_divider))
-            .child(self.render_table_menu_group(
-                "table-context-row-group",
-                tr!("行", "Rows"),
-                TableMenuView::Rows,
-                palette,
-                cx,
-            ))
-            .child(self.render_table_menu_group(
-                "table-context-column-group",
-                tr!("列", "Columns"),
-                TableMenuView::Columns,
-                palette,
-                cx,
-            ))
-            .child(context_menu_divider(style.popover_divider))
-            .child(self.render_table_menu_group(
-                "table-context-options-group",
-                tr!("表格选项", "Table Options"),
-                TableMenuView::Options,
-                palette,
-                cx,
-            ))
-            .when(whole_table_target_valid, |menu_root| {
-                menu_root
-                    .child(context_menu_divider(style.popover_divider))
-                    .child(
-                        div()
-                            .id("table-context-delete-table")
-                            .debug_selector(|| "table-context-delete-table".to_owned())
-                            .role(Role::Button)
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .h(px(CONTEXT_MENU_ROW_HEIGHT))
-                            .px(px(CONTEXT_MENU_ROW_PADDING_X))
-                            .text_color(style.popover_danger)
-                            .hover(move |row| row.bg(style.popover_hover))
-                            .on_hover(cx.listener(|editor, hovered: &bool, _, cx| {
-                                if *hovered
-                                    && editor
-                                        .table_context_menu
-                                        .is_some_and(|menu| menu.view != TableMenuView::Main)
-                                {
-                                    if let Some(menu) = &mut editor.table_context_menu {
-                                        menu.view = TableMenuView::Main;
-                                    }
-                                    editor.submenu_scroll.set_offset(point(px(0.), px(0.)));
-                                    cx.notify();
-                                }
-                            }))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |editor, _, window, cx| {
-                                    cx.stop_propagation();
-                                    let Some(menu) = editor.table_context_menu.take() else {
-                                        return;
-                                    };
-                                    editor.apply_table_menu_action(
-                                        menu,
-                                        TableMenuAction::DeleteTable,
-                                        window,
-                                        cx,
-                                    );
-                                    cx.notify();
-                                }),
-                            )
-                            .child(tr!("删除表格", "Delete Table")),
-                    )
-            });
-
-        let child_width = context_menu_width(bounds.size.width, 180., viewport.width);
-        let child_height = table_submenu_height(
-            menu.view,
-            whole_table_target_valid,
-            menu.native_style.is_some(),
-        );
-        let child_height = height_limit.min(px(child_height));
-        let row_top = table_menu_child_row_top(menu.view);
-        let child_origin = side_flyout_position(
-            origin,
-            width,
-            row_top,
-            self.table_menu_scroll.offset().y,
-            child_width,
-            child_height,
-            viewport,
-        );
-        let child_panel = (menu.view != TableMenuView::Main)
-            .then(|| self.render_table_submenu(menu, viewport, palette, cx))
-            .flatten();
-        let parent_bounds = Bounds::new(origin, size(width, visible_height));
-        let child_bounds = child_panel
-            .is_some()
-            .then(|| Bounds::new(child_origin, size(child_width, child_height)));
-        let union = flyout_union(parent_bounds, child_bounds);
-        let union_origin = union.origin;
-        // The wrapper is a capture surface only. Each painted panel occludes
-        // independently, while clicks in the blank corners of their union can
-        // dismiss and still reach the editor underneath.
-        let wrapper = gpui::deferred(
-            gpui::anchored().position(union_origin).child(
-                div()
-                    .relative()
-                    .w(union.size.width)
-                    .h(union.size.height)
-                    .capture_any_mouse_down(cx.listener(
-                        move |editor, event: &MouseDownEvent, _, cx| {
-                            if !flyout_panels_contain(event.position, parent_bounds, child_bounds)
-                                && editor.table_context_menu.take().is_some()
-                            {
-                                cx.notify();
-                            }
-                        },
-                    ))
-                    .on_mouse_down_out(cx.listener(|editor, _: &MouseDownEvent, _, cx| {
-                        if editor.table_context_menu.take().is_some() {
-                            cx.notify();
-                        }
-                    }))
-                    .child(
-                        div()
-                            .absolute()
-                            .left(origin.x - union_origin.x)
-                            .top(origin.y - union_origin.y)
-                            .child(parent_panel),
-                    )
-                    .children(child_panel.map(|panel| {
-                        div()
-                            .absolute()
-                            .left(child_origin.x - union_origin.x)
-                            .top(child_origin.y - union_origin.y)
-                            .child(panel)
-                    })),
-            ),
-        )
-        .into_any_element();
-        vec![wrapper]
-    }
-
-    fn render_table_submenu(
-        &self,
-        menu: TableContextMenu,
-        viewport: gpui::Size<Pixels>,
-        palette: DocumentPalette,
-        cx: &mut Context<Self>,
-    ) -> Option<gpui::AnyElement> {
-        use crate::tables::TableOp;
-
-        let bounds = self.last_text_bounds?;
-        let style = markdown_style(palette);
-        let width = context_menu_width(bounds.size.width, 180., viewport.width);
-        let height = context_menu_height_limit(viewport.height);
-        let whole_table_target_valid = self.table_menu_source_bounds(menu).is_some();
-        let rows = [
-            (
-                "table-context-insert-row-above",
-                tr!("在上方插入行", "Insert Row Above"),
-                TableMenuAction::Operation(TableOp::InsertRowAbove),
-                true,
-            ),
-            (
-                "table-context-duplicate-row",
-                tr!("复制行", "Duplicate Row"),
-                TableMenuAction::Operation(TableOp::DuplicateRow),
-                true,
-            ),
-        ];
-        let columns = [(
-            "table-context-insert-column-left",
-            tr!("在左侧插入列", "Insert Column Left"),
-            TableMenuAction::Operation(TableOp::InsertColumnLeft),
-            true,
-        )];
-        let options = [
-            (
-                "table-context-align-left",
-                tr!("左对齐", "Align Left"),
-                TableMenuAction::Operation(TableOp::AlignLeft),
-            ),
-            (
-                "table-context-align-center",
-                tr!("居中", "Align Center"),
-                TableMenuAction::Operation(TableOp::AlignCenter),
-            ),
-            (
-                "table-context-align-right",
-                tr!("右对齐", "Align Right"),
-                TableMenuAction::Operation(TableOp::AlignRight),
-            ),
-            (
-                "table-context-copy-markdown",
-                tr!("复制为 Markdown", "Copy as Markdown"),
-                TableMenuAction::CopyMarkdown,
-            ),
-            (
-                "table-context-open-cell-editor",
-                tr!("打开单元格编辑器", "Open Cell Editor"),
-                TableMenuAction::OpenCellEditor,
-            ),
-        ];
-        Some(
-            div()
-                .id("table-context-submenu")
-                .debug_selector(|| "table-context-submenu".to_owned())
-                .occlude()
-                .w(width)
-                .max_h(height)
-                .overflow_y_scroll()
-                .track_scroll(&self.submenu_scroll)
-                .py(px(CONTEXT_MENU_PADDING))
-                .bg(style.popover_bg)
-                .border_1()
-                .border_color(style.popover_border)
-                .rounded(px(6.))
-                .shadow_md()
-                .cursor(CursorStyle::Arrow)
-                .text_size(px(13.))
-                .when(menu.view == TableMenuView::Rows, |rows_menu| {
-                    rows_menu
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .h(px(CONTEXT_MENU_SECTION_HEIGHT))
-                                .px(px(CONTEXT_MENU_ROW_PADDING_X))
-                                .text_size(px(11.))
-                                .text_color(palette.marker)
-                                .child(tr!("行操作", "Row Actions")),
-                        )
-                        .children(rows.into_iter().map(|(id, label, action, enabled)| {
-                            self.render_table_menu_action(
-                                id, label, action, enabled, false, palette, cx,
-                            )
-                        }))
-                })
-                .when(menu.view == TableMenuView::Columns, |columns_menu| {
-                    columns_menu
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .h(px(CONTEXT_MENU_SECTION_HEIGHT))
-                                .px(px(CONTEXT_MENU_ROW_PADDING_X))
-                                .text_size(px(11.))
-                                .text_color(palette.marker)
-                                .child(tr!("列操作", "Column Actions")),
-                        )
-                        .children(columns.into_iter().map(|(id, label, action, enabled)| {
-                            self.render_table_menu_action(
-                                id, label, action, enabled, false, palette, cx,
-                            )
-                        }))
-                })
-                .when(menu.view == TableMenuView::Options, |options_menu| {
-                    options_menu
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .h(px(CONTEXT_MENU_SECTION_HEIGHT))
-                                .px(px(CONTEXT_MENU_ROW_PADDING_X))
-                                .text_size(px(11.))
-                                .text_color(palette.marker)
-                                .child(tr!("表格选项", "Table Options")),
-                        )
-                        .children(options.into_iter().filter_map(|(id, label, action)| {
-                            if matches!(action, TableMenuAction::CopyMarkdown)
-                                && !whole_table_target_valid
-                            {
-                                return None;
-                            }
-                            Some(self.render_table_menu_action(
-                                id, label, action, true, false, palette, cx,
-                            ))
-                        }))
-                        .children(
-                            menu.native_style
-                                .into_iter()
-                                .flat_map(|(target, current)| {
-                                    use table_chrome::TableStyle;
-                                    [
-                                        (TableStyle::Grid, tr!("网格样式", "Grid Style")),
-                                        (TableStyle::Striped, tr!("斑马纹样式", "Striped Style")),
-                                        (TableStyle::Header, tr!("表头样式", "Header Style")),
-                                        (TableStyle::Minimal, tr!("简洁样式", "Minimal Style")),
-                                    ]
-                                    .into_iter()
-                                    .enumerate()
-                                    .map(
-                                        move |(index, (kind, label))| {
-                                            (target, current, index, kind, label)
-                                        },
-                                    )
-                                })
-                                .map(|(target, current, index, kind, label)| {
-                                    div()
-                                        .id(("native-table-style", index))
-                                        .debug_selector(move || {
-                                            format!("native-table-style-{index}")
-                                        })
-                                        .role(Role::Button)
-                                        .flex()
-                                        .flex_none()
-                                        .items_center()
-                                        .justify_between()
-                                        .h(px(CONTEXT_MENU_ROW_HEIGHT))
-                                        .px(px(CONTEXT_MENU_ROW_PADDING_X))
-                                        .text_color(style.popover_fg)
-                                        .hover(move |row| row.bg(style.popover_hover))
-                                        .child(label)
-                                        .children((kind == current).then(|| div().child("✓")))
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |editor, _, window, cx| {
-                                                cx.stop_propagation();
-                                                if editor.table_context_menu.take().is_some() {
-                                                    editor.apply_table_chrome(
-                                                        target,
-                                                        table_chrome::Change::Style(kind),
-                                                        window,
-                                                        cx,
-                                                    );
-                                                    cx.notify();
-                                                }
-                                            }),
-                                        )
-                                }),
-                        )
-                })
-                .into_any_element(),
-        )
-    }
-
-    fn turn_into_target(&self, menu: &FormatContextMenu) -> Option<turn_into::Target> {
-        if !self.native_previews_enabled()
-            || self.composition.is_some()
-            || self.blocks_dirty
-            || menu.revision != self.revision
-            || menu.selection != (self.anchor, self.cursor)
-        {
-            return None;
-        }
-        turn_into::target(
-            &self.doc,
-            &self.blocks,
-            menu.selection.0.min(menu.selection.1).line,
-        )
-    }
-
-    fn apply_turn_into(
-        &mut self,
-        kind: turn_into::Kind,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(menu) = self.format_context_menu.take() else {
-            return;
-        };
-        cx.notify();
-        let Some(edit) = self
-            .turn_into_target(&menu)
-            .and_then(|target| target.edit(&self.doc, &self.blocks, kind))
-        else {
-            return;
-        };
-        if self.apply_source_transaction(
-            edit.range,
-            &edit.text,
-            Some(edit.caret..edit.caret),
-            EditKind::Other,
-            false,
-            window,
-            cx,
-        ) {
-            self.after_source_edit(window, cx);
-        }
-    }
-
-    fn render_turn_into_flyout(
-        &self,
-        current: turn_into::Kind,
-        viewport: gpui::Size<Pixels>,
-        palette: DocumentPalette,
-        cx: &mut Context<Self>,
-    ) -> gpui::AnyElement {
-        let bounds = self.last_text_bounds.expect("format menu text bounds");
-        let style = markdown_style(palette);
-        let labels = editor_labels();
-        let width = context_menu_width(bounds.size.width, 168., viewport.width);
-        div()
-            .id("native-turn-into-menu")
-            .debug_selector(|| "native-turn-into-menu".to_owned())
-            .occlude()
-            .w(width)
-            .max_h(context_menu_height_limit(viewport.height))
-            .overflow_y_scroll()
-            .track_scroll(&self.submenu_scroll)
-            .py(px(CONTEXT_MENU_PADDING))
-            .bg(style.popover_bg)
-            .border_1()
-            .border_color(style.popover_border)
-            .rounded(px(6.))
-            .shadow_md()
-            .cursor(CursorStyle::Arrow)
-            .text_size(px(13.))
-            .text_color(style.popover_fg)
-            .children(
-                turn_into::Kind::MENU
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, kind)| {
-                        div()
-                            .id(("native-turn-kind", i))
-                            .debug_selector(move || format!("native-turn-kind-{i}"))
-                            .role(Role::Button)
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .justify_between()
-                            .h(px(CONTEXT_MENU_ROW_HEIGHT))
-                            .px(px(CONTEXT_MENU_ROW_PADDING_X))
-                            .hover(move |row| row.bg(style.popover_hover))
-                            .child(kind.label(&labels))
-                            .children((kind == current).then(|| div().child("✓")))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |editor, _, window, cx| {
-                                    cx.stop_propagation();
-                                    editor.apply_turn_into(kind, window, cx);
-                                }),
-                            )
-                    }),
-            )
-            .into_any_element()
-    }
-
-    fn render_format_menu_action(
-        &self,
-        id: &'static str,
-        label: impl Into<gpui::SharedString>,
-        action: FormatMenuAction,
-        palette: DocumentPalette,
-        cx: &mut Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
-        let style = markdown_style(palette);
-        div()
-            .id(id)
-            .debug_selector(move || id.to_owned())
-            .role(Role::Button)
-            .flex()
-            .flex_none()
-            .items_center()
-            .h(px(CONTEXT_MENU_ROW_HEIGHT))
-            .px(px(CONTEXT_MENU_ROW_PADDING_X))
-            .hover(move |row| row.bg(style.popover_hover))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |editor, _, window, cx| {
-                    cx.stop_propagation();
-                    let Some(menu) = editor.format_context_menu.take() else {
-                        return;
-                    };
-                    if menu.revision == editor.revision
-                        && menu.selection == (editor.anchor, editor.cursor)
-                    {
-                        match action {
-                            FormatMenuAction::Inline(format) => {
-                                editor.format_action(format, window, cx);
-                            }
-                            FormatMenuAction::Link => cx.emit(EditorEvent::InsertLink),
-                        }
-                    }
-                    cx.notify();
-                }),
-            )
-            .child(label.into())
-    }
-
-    fn render_inline_format_flyout(
-        &self,
-        viewport: gpui::Size<Pixels>,
-        palette: DocumentPalette,
-        cx: &mut Context<Self>,
-    ) -> gpui::AnyElement {
-        let style = markdown_style(palette);
-        let width = self.last_text_bounds.map_or(px(180.), |bounds| {
-            context_menu_width(bounds.size.width, 190., viewport.width)
-        });
-        let rows = [
-            (
-                "native-format-bold",
-                tr!("粗体", "Bold"),
-                FormatMenuAction::Inline(InlineFormat::Bold),
-            ),
-            (
-                "native-format-italic",
-                tr!("斜体", "Italic"),
-                FormatMenuAction::Inline(InlineFormat::Italic),
-            ),
-            (
-                "native-format-strike",
-                tr!("删除线", "Strikethrough"),
-                FormatMenuAction::Inline(InlineFormat::Strike),
-            ),
-            (
-                "native-format-code",
-                tr!("行内代码", "Inline Code"),
-                FormatMenuAction::Inline(InlineFormat::Code),
-            ),
-            (
-                "native-format-link",
-                tr!("链接", "Link"),
-                FormatMenuAction::Link,
-            ),
-        ];
-        div()
-            .id("native-inline-format-menu")
-            .debug_selector(|| "native-inline-format-menu".to_owned())
-            .occlude()
-            .w(width)
-            .max_h(context_menu_height_limit(viewport.height))
-            .overflow_y_scroll()
-            .track_scroll(&self.submenu_scroll)
-            .py(px(CONTEXT_MENU_PADDING))
-            .bg(style.popover_bg)
-            .border_1()
-            .border_color(style.popover_border)
-            .rounded(px(6.))
-            .shadow_md()
-            .cursor(CursorStyle::Arrow)
-            .text_size(px(13.))
-            .text_color(style.popover_fg)
-            .children(rows.into_iter().map(|(id, label, action)| {
-                self.render_format_menu_action(id, label, action, palette, cx)
-            }))
-            .when(self.text_color_selection().is_some(), |menu| {
-                menu.child(context_menu_divider(style.popover_divider))
-                    .child(self.render_text_colors(palette, cx))
-            })
-            .into_any_element()
-    }
-
-    fn render_format_context_menu(
-        &self,
-        palette: DocumentPalette,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> Vec<gpui::AnyElement> {
-        let Some(menu) = self.format_context_menu.as_ref() else {
-            return Vec::new();
-        };
-        let target = self.turn_into_target(menu);
-        let has_selection = self.has_selection();
-        let style = markdown_style(palette);
-        let viewport = window.viewport_size();
-        let width = self.last_text_bounds.map_or(px(180.), |bounds| {
-            context_menu_width(bounds.size.width, 190., viewport.width)
-        });
-        let height_limit = context_menu_height_limit(viewport.height);
-        type Invoke = fn(&mut Editor, &mut Window, &mut Context<Editor>);
-        let clipboard_actions = if self.native_previews_enabled() {
-            let actions: [(_, _, Invoke, _); 3] = [
-                (
-                    "native-menu-cut",
-                    tr!("剪切", "Cut"),
-                    |e, w, cx| e.cut(&Cut, w, cx),
-                    has_selection,
-                ),
-                (
-                    "native-menu-copy",
-                    tr!("复制", "Copy"),
-                    |e, w, cx| e.copy(&Copy, w, cx),
-                    has_selection,
-                ),
-                (
-                    "native-menu-paste",
-                    tr!("粘贴", "Paste"),
-                    |e, w, cx| e.paste(&Paste, w, cx),
-                    true,
-                ),
-            ];
-            actions
-                .into_iter()
-                .filter(|(_, _, _, enabled)| *enabled)
-                .collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
-        let layout =
-            FormatMenuLayout::new(clipboard_actions.len(), target.is_some(), has_selection);
-        let visible_height = height_limit.min(px(layout.natural_height()));
-        let origin =
-            snapped_context_menu_origin(menu.position, gpui::size(width, visible_height), viewport);
-        let parent_panel = div()
-            .id("native-format-context-menu")
-            .debug_selector(|| "native-format-context-menu".to_owned())
-            .occlude()
-            .w(width)
-            .max_h(height_limit)
-            .overflow_y_scroll()
-            .track_scroll(&self.format_menu_scroll)
-            .py(px(CONTEXT_MENU_PADDING))
-            .bg(style.popover_bg)
-            .border_1()
-            .border_color(style.popover_border)
-            .rounded(px(6.))
-            .shadow_md()
-            .cursor(CursorStyle::Arrow)
-            .text_size(px(13.))
-            .text_color(style.popover_fg)
-            .when(self.native_previews_enabled(), |menu_root| {
-                menu_root
-                    .children(clipboard_actions.iter().map(|(id, label, action, _)| {
-                        let id = *id;
-                        let label = *label;
-                        let action = *action;
-                        div()
-                            .id(id)
-                            .debug_selector(move || id.to_owned())
-                            .role(Role::Button)
-                            .flex()
-                            .items_center()
-                            .h(px(CONTEXT_MENU_ROW_HEIGHT))
-                            .px(px(CONTEXT_MENU_ROW_PADDING_X))
-                            .hover(move |row| row.bg(style.popover_hover))
-                            .on_hover(cx.listener(|editor, hovered: &bool, _, cx| {
-                                if *hovered
-                                    && editor
-                                        .format_context_menu
-                                        .as_ref()
-                                        .is_some_and(|menu| menu.view != FormatMenuView::Main)
-                                {
-                                    if let Some(menu) = &mut editor.format_context_menu {
-                                        menu.view = FormatMenuView::Main;
-                                    }
-                                    editor.submenu_scroll.set_offset(point(px(0.), px(0.)));
-                                    cx.notify();
-                                }
-                            }))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |editor, _, window, cx| {
-                                    cx.stop_propagation();
-                                    let Some(menu) = editor.format_context_menu.take() else {
-                                        return;
-                                    };
-                                    if menu.revision == editor.revision
-                                        && menu.selection == (editor.anchor, editor.cursor)
-                                    {
-                                        action(editor, window, cx);
-                                    }
-                                    cx.notify();
-                                }),
-                            )
-                            .child(label)
-                    }))
-                    .child(context_menu_divider(style.popover_divider))
-            })
-            .when(target.is_some(), |menu_root| {
-                menu_root.child(
-                    div()
-                        .id("native-turn-into")
-                        .debug_selector(|| "native-turn-into".to_owned())
-                        .role(Role::Button)
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_3()
-                        .h(px(CONTEXT_MENU_ROW_HEIGHT))
-                        .px(px(CONTEXT_MENU_ROW_PADDING_X))
-                        .hover(move |row| row.bg(style.popover_hover))
-                        .when(
-                            self.format_context_menu
-                                .as_ref()
-                                .is_some_and(|menu| menu.view == FormatMenuView::TurnInto),
-                            |row| row.bg(style.popover_hover),
-                        )
-                        .child(tr!("转换为", "Turn into"))
-                        .child("›")
-                        .on_hover(cx.listener(|editor, hovered: &bool, _, cx| {
-                            if *hovered
-                                && let Some(menu) = &mut editor.format_context_menu
-                                && menu.view != FormatMenuView::TurnInto
-                                && menu.revision == editor.revision
-                                && menu.selection == (editor.anchor, editor.cursor)
-                            {
-                                menu.view = FormatMenuView::TurnInto;
-                                editor.submenu_scroll.set_offset(point(px(0.), px(0.)));
-                                cx.notify();
-                            }
-                        }))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|editor, _, _, cx| {
-                                cx.stop_propagation();
-                                editor.open_format_submenu(FormatMenuView::TurnInto, cx);
-                            }),
-                        ),
-                )
-            })
-            .when(has_selection, |menu_root| {
-                menu_root.child(
-                    div()
-                        .id("native-inline-format")
-                        .debug_selector(|| "native-inline-format".to_owned())
-                        .role(Role::Button)
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_3()
-                        .h(px(CONTEXT_MENU_ROW_HEIGHT))
-                        .px(px(CONTEXT_MENU_ROW_PADDING_X))
-                        .hover(move |row| row.bg(style.popover_hover))
-                        .when(
-                            self.format_context_menu
-                                .as_ref()
-                                .is_some_and(|menu| menu.view == FormatMenuView::InlineFormat),
-                            |row| row.bg(style.popover_hover),
-                        )
-                        .child(tr!("行内格式", "Inline formatting"))
-                        .child("›")
-                        .on_hover(cx.listener(|editor, hovered: &bool, _, cx| {
-                            if *hovered
-                                && let Some(menu) = &mut editor.format_context_menu
-                                && menu.view != FormatMenuView::InlineFormat
-                                && menu.revision == editor.revision
-                                && menu.selection == (editor.anchor, editor.cursor)
-                            {
-                                menu.view = FormatMenuView::InlineFormat;
-                                editor.submenu_scroll.set_offset(point(px(0.), px(0.)));
-                                cx.notify();
-                            }
-                        }))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|editor, _, _, cx| {
-                                cx.stop_propagation();
-                                editor.open_format_submenu(FormatMenuView::InlineFormat, cx);
-                            }),
-                        ),
-                )
-            })
-            .child(context_menu_divider(style.popover_divider))
-            .child(
-                div()
-                    .id("native-insert-image")
-                    .debug_selector(|| "native-insert-image".to_owned())
-                    .role(Role::Button)
-                    .flex()
-                    .items_center()
-                    .h(px(CONTEXT_MENU_ROW_HEIGHT))
-                    .px(px(CONTEXT_MENU_ROW_PADDING_X))
-                    .hover(move |row| row.bg(style.popover_hover))
-                    .on_hover(cx.listener(|editor, hovered: &bool, _, cx| {
-                        if *hovered
-                            && editor
-                                .format_context_menu
-                                .as_ref()
-                                .is_some_and(|menu| menu.view != FormatMenuView::Main)
-                        {
-                            if let Some(menu) = &mut editor.format_context_menu {
-                                menu.view = FormatMenuView::Main;
-                            }
-                            editor.submenu_scroll.set_offset(point(px(0.), px(0.)));
-                            cx.notify();
-                        }
-                    }))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|editor, _, _, cx| {
-                            cx.stop_propagation();
-                            let Some(menu) = editor.format_context_menu.take() else {
-                                return;
-                            };
-                            if menu.revision == editor.revision
-                                && menu.selection == (editor.anchor, editor.cursor)
-                            {
-                                cx.emit(EditorEvent::RequestInsertImage);
-                            }
-                            cx.notify();
-                        }),
-                    )
-                    .child(tr!("插入图片…", "Insert Image…")),
-            );
-
-        let row_top = layout.child_row_top(menu.view);
-        let child_width = self.last_text_bounds.map_or(px(180.), |bounds| {
-            context_menu_width(bounds.size.width, 190., viewport.width)
-        });
-        let child_height = height_limit.min(px(format_submenu_height(
-            menu.view,
-            menu.view == FormatMenuView::InlineFormat && self.text_color_selection().is_some(),
-        )));
-        let child_origin = side_flyout_position(
-            origin,
-            width,
-            row_top,
-            self.format_menu_scroll.offset().y,
-            child_width,
-            child_height,
-            viewport,
-        );
-        let child_panel = match menu.view {
-            FormatMenuView::TurnInto => target
-                .map(|target| self.render_turn_into_flyout(target.kind, viewport, palette, cx)),
-            FormatMenuView::InlineFormat => {
-                has_selection.then(|| self.render_inline_format_flyout(viewport, palette, cx))
-            }
-            FormatMenuView::Main => None,
-        };
-        let parent_bounds = Bounds::new(origin, size(width, visible_height));
-        let child_bounds = child_panel
-            .is_some()
-            .then(|| Bounds::new(child_origin, size(child_width, child_height)));
-        let union = flyout_union(parent_bounds, child_bounds);
-        let union_origin = union.origin;
-        // Keep both painted panels occluding, but use capture only to dismiss
-        // clicks in the blank corners between them so the editor below works.
-        let wrapper = gpui::deferred(
-            gpui::anchored().position(union_origin).child(
-                div()
-                    .relative()
-                    .w(union.size.width)
-                    .h(union.size.height)
-                    .capture_any_mouse_down(cx.listener(
-                        move |editor, event: &MouseDownEvent, _, cx| {
-                            if !flyout_panels_contain(event.position, parent_bounds, child_bounds)
-                                && editor.format_context_menu.take().is_some()
-                            {
-                                cx.notify();
-                            }
-                        },
-                    ))
-                    .on_mouse_down_out(cx.listener(|editor, _: &MouseDownEvent, _, cx| {
-                        if editor.format_context_menu.take().is_some() {
-                            cx.notify();
-                        }
-                    }))
-                    .child(
-                        div()
-                            .absolute()
-                            .left(origin.x - union_origin.x)
-                            .top(origin.y - union_origin.y)
-                            .child(parent_panel),
-                    )
-                    .children(child_panel.map(|panel| {
-                        div()
-                            .absolute()
-                            .left(child_origin.x - union_origin.x)
-                            .top(child_origin.y - union_origin.y)
-                            .child(panel)
-                    })),
-            ),
-        )
-        .into_any_element();
-        vec![wrapper]
-    }
-
-    fn open_format_submenu(&mut self, view: FormatMenuView, cx: &mut Context<Self>) {
-        if let Some(menu) = &mut self.format_context_menu
-            && menu.revision == self.revision
-            && menu.selection == (self.anchor, self.cursor)
-        {
-            menu.view = view;
-            self.submenu_scroll.set_offset(point(px(0.), px(0.)));
-            cx.notify();
-        }
-    }
-
     fn render_text_colors(&self, palette: DocumentPalette, cx: &mut Context<Self>) -> gpui::Div {
         let style = markdown_style(palette);
         div()
@@ -12678,32 +11459,27 @@ impl Editor {
                     .text_size(px(11.))
                     .child(tr!("文字颜色", "Text Color")),
             )
-            .child(
-                div().flex().gap(px(2.)).py_1().children(
-                    zorite_editor::TEXT_COLORS
-                        .into_iter()
-                        .enumerate()
-                        .map(|(index, color)| {
-                            div()
-                                .id(("native-text-color", index))
-                                .debug_selector(move || format!("native-text-color-{index}"))
-                                .role(Role::Button)
-                                .size(px(17.))
-                                .rounded(px(3.))
-                                .bg(rgba(color))
-                                .border_1()
-                                .border_color(style.popover_border)
-                                .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |editor, _, window, cx| {
-                                        cx.stop_propagation();
-                                        editor.apply_text_color(Some(color), window, cx);
-                                    }),
-                                )
-                        }),
-                ),
-            )
+            .child(div().flex().gap(px(2.)).py_1().children(
+                TEXT_COLORS.into_iter().enumerate().map(|(index, color)| {
+                    div()
+                        .id(("native-text-color", index))
+                        .debug_selector(move || format!("native-text-color-{index}"))
+                        .role(Role::Button)
+                        .size(px(17.))
+                        .rounded(px(3.))
+                        .bg(rgba(color))
+                        .border_1()
+                        .border_color(style.popover_border)
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |editor, _, window, cx| {
+                                cx.stop_propagation();
+                                editor.apply_text_color(Some(color), window, cx);
+                            }),
+                        )
+                }),
+            ))
             .child(
                 div()
                     .id("native-clear-text-color")
@@ -12748,16 +11524,13 @@ impl Editor {
         }
         if let Some(mut press) = self.native_image_press.take() {
             if event.dragging() && press.revision == self.revision {
-                if press.moving
-                    || zorite_editor::image_drag::passed_drag_threshold(press.start, event.position)
-                {
+                if press.moving || image_drag::passed_drag_threshold(press.start, event.position) {
                     press.moving = true;
                     press.drop = self.native_image_drop_target(event.position, press.hit.block);
                 }
                 self.native_image_press = Some(press);
             }
             cx.notify();
-            return;
         }
     }
 
@@ -12798,12 +11571,10 @@ impl Editor {
             return;
         };
         if press.revision == self.revision && self.native_previews_enabled() {
-            if press.moving
-                || zorite_editor::image_drag::passed_drag_threshold(press.start, event.position)
-            {
+            if press.moving || image_drag::passed_drag_threshold(press.start, event.position) {
                 if let Some((destination, block, _)) =
                     self.native_image_drop_target(event.position, press.hit.block)
-                    && let Some(edit) = zorite_editor::image_drag::move_image_source(
+                    && let Some(edit) = image_drag::move_image_source(
                         &self.doc.text(),
                         press.hit.range,
                         destination,
@@ -12899,13 +11670,7 @@ impl Editor {
                     executor.timer(SELECTION_DRAG_INTERVAL).await;
                     if !editor
                         .update_in(cx, |editor, window, cx| {
-                            let advanced = if editor.mode == Mode::Rich
-                                && editor.rich_surface == RichSurface::Zorite
-                            {
-                                editor.scroll_zorite_selection(window, cx)
-                            } else {
-                                editor.scroll_source_selection(window, cx)
-                            };
+                            let advanced = editor.scroll_source_selection(window, cx);
                             if !advanced {
                                 editor.stop_selection_drag_scroll();
                             }
@@ -12918,47 +11683,6 @@ impl Editor {
                 }
             }));
         }
-    }
-
-    fn on_zorite_selection_drag(
-        &mut self,
-        position: Point<Pixels>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.mode != Mode::Rich || self.rich_surface != RichSurface::Zorite {
-            return;
-        }
-        let bounds = self.rich_scroll.bounds();
-        let edge = position.clamp(&bounds.origin, &bounds.bottom_right());
-        self.rich.update(cx, |rich, cx| {
-            rich.extend_pointer_selection(edge, window, cx);
-        });
-        self.track_selection_drag_outside((edge.y != position.y).then_some(position), window, cx);
-    }
-
-    fn scroll_zorite_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(position) = self.selection_drag_outside else {
-            return false;
-        };
-        if !self.rich.read(cx).is_pointer_selecting() {
-            return false;
-        }
-        let bounds = self.rich_scroll.bounds();
-        let mut edge = position.clamp(&bounds.origin, &bounds.bottom_right());
-        let delta = (f32::from(position.y - edge.y) * 0.5).clamp(-20., 20.);
-        let old = self.rich_scroll.offset().y;
-        self.set_zorite_scroll_offset(-f32::from(old) + delta, cx);
-        let new = self.rich_scroll.offset().y;
-        if old == new {
-            return false;
-        }
-        // Until the next paint, the child's hit test still uses the old origin.
-        edge.y += old - new;
-        self.rich.update(cx, |rich, cx| {
-            rich.extend_pointer_selection(edge, window, cx);
-        });
-        true
     }
 
     fn scroll_source_selection(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
@@ -12974,128 +11698,10 @@ impl Editor {
         if old == self.scroll_y {
             return false;
         }
+        self.refresh_pending_defer_anchor_after_scroll();
         let cursor = self.pos_for_point(edge);
         self.update_selection(self.anchor, cursor, window, cx);
         true
-    }
-
-    /// Zorite's element is measured to its content height, so the padding and
-    /// the rest of the scroll viewport do not receive its mouse handlers. Seat
-    /// the nearest valid caret from this host layer. A click inside Zorite's
-    /// measured bounds is ignored here because Zorite already handled it,
-    /// including links, checkboxes, tables and other protected affordances.
-    fn on_zorite_blank_mouse_down(
-        &mut self,
-        event: &MouseDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.mode != Mode::Rich || self.rich_surface != RichSurface::Zorite {
-            return;
-        }
-        self.stop_selection_drag_scroll();
-        if self
-            .last_zorite_text_bounds
-            .is_some_and(|bounds| bounds.contains(&event.position))
-        {
-            return;
-        }
-        let caret = self.zorite_blank_caret_offset(event.position, cx);
-        let mut modifiers = event.modifiers;
-        modifiers.shift = false;
-        let selecting = event.click_count == 1 && !modifiers.modified();
-        self.rich.update(cx, |editor, cx| {
-            editor.focus(window, cx);
-            if selecting {
-                editor.begin_pointer_selection(caret, event.modifiers.shift, cx);
-            } else {
-                editor.set_cursor(caret, cx);
-            }
-        });
-        // The surrounding application also tracks focus. Keep its automatic
-        // mouse-down handler from taking focus back during event bubbling.
-        window.prevent_default();
-        window.request_virtual_keyboard();
-        cx.notify();
-    }
-
-    fn on_zorite_selection_mouse_up(
-        &mut self,
-        _: &MouseUpEvent,
-        _: &mut Window,
-        _: &mut Context<Self>,
-    ) {
-        self.stop_selection_drag_scroll();
-    }
-
-    fn zorite_blank_caret_offset(&self, position: Point<Pixels>, cx: &App) -> usize {
-        let text = self.rich.read(cx).text().to_owned();
-        if text.is_empty() {
-            return 0;
-        }
-        let Some(bounds) = self.last_zorite_text_bounds else {
-            return 0;
-        };
-        if position.y < bounds.top() {
-            return 0;
-        }
-        // Empty space below the last measured row is the document end, matching
-        // the native canvas and common Markdown-editor click behavior.
-        if position.y >= bounds.bottom() {
-            return text.len();
-        }
-        if position.x < bounds.left() {
-            return self.zorite_line_start(&text, position, bounds, cx);
-        }
-        if position.x >= bounds.right() {
-            return self.zorite_line_end(&text, position, bounds, cx);
-        }
-        // This layer only sees the space outside the child's measured bounds.
-        // Keep a defensive fallback for stale geometry between scroll and paint.
-        self.zorite_line_end(&text, position, bounds, cx)
-    }
-
-    fn zorite_line_at_position(
-        &self,
-        position: Point<Pixels>,
-        bounds: Bounds<Pixels>,
-        cx: &App,
-    ) -> usize {
-        let rows = self.rich.read(cx).row_layout();
-        if rows.is_empty() {
-            return 0;
-        }
-        let local_y = f32::from(position.y - bounds.top());
-        rows.partition_point(|(top, _)| f32::from(*top) <= local_y)
-            .saturating_sub(1)
-            .min(rows.len().saturating_sub(1))
-    }
-
-    fn zorite_line_start(
-        &self,
-        text: &str,
-        position: Point<Pixels>,
-        bounds: Bounds<Pixels>,
-        cx: &App,
-    ) -> usize {
-        let line = self.zorite_line_at_position(position, bounds, cx);
-        rich_line_byte_start(text, line)
-    }
-
-    fn zorite_line_end(
-        &self,
-        text: &str,
-        position: Point<Pixels>,
-        bounds: Bounds<Pixels>,
-        cx: &App,
-    ) -> usize {
-        let line = self.zorite_line_at_position(position, bounds, cx);
-        let lines = text.split('\n').count();
-        if line + 1 < lines {
-            rich_line_byte_start(text, line + 1).saturating_sub(1)
-        } else {
-            text.len()
-        }
     }
 
     fn word_bounds(&self, pos: Pos) -> (Pos, Pos) {
@@ -13163,6 +11769,7 @@ impl Editor {
             self.scroll_x = (self.scroll_x - f32::from(delta.x)).max(0.);
         }
         self.scroll_y = self.scroll_y.min(self.max_scroll_y());
+        self.refresh_pending_defer_anchor_after_scroll();
         cx.stop_propagation();
         cx.notify();
     }
@@ -13224,7 +11831,7 @@ impl Editor {
         Pos::new(line, clamp_col(self.doc.line(line), col))
     }
 
-    fn prepare_viewport(&mut self, width: f32, height: f32) {
+    fn prepare_viewport(&mut self, width: f32, height: f32, window: &Window, cx: &App) {
         // Native previews depend on the centered text column, whose width stops
         // growing at the typography limit. Widening the surrounding editor pane
         // must not rebuild every visible media/table layout.
@@ -13236,17 +11843,29 @@ impl Editor {
             }
         };
         let column = content_width(width);
-        if self
+        let font = window.text_style().font();
+        let width_changed = self
             .last_viewport
-            .is_some_and(|(old_width, _)| (content_width(old_width) - column).abs() > 0.01)
-        {
-            // Keep measured table rows as estimates until they reenter the
-            // viewport. Resetting their prefix heights would jump to a
-            // different row as soon as the pane changes width.
+            .is_some_and(|(old_width, _)| (content_width(old_width) - column).abs() > 0.01);
+        let font_changed = self.native_font != font;
+        let mut reproject = None;
+        if width_changed || font_changed {
+            // Capture before invalidation: the old layout still describes the
+            // user-visible position. New-key estimates then rebuild the same
+            // source line + intra-row fraction.
+            let anchor = self.viewport_anchor(cx);
             self.native_blocks.clear_line_wrap_heights();
+            if font_changed {
+                self.native_font = font;
+            }
             self.native_blocks.invalidate_layout();
+            self.last_viewport = Some((width, height));
+            let target = self.anchor_scroll_target(anchor);
+            self.scroll_y = target.clamp(0., self.max_scroll_y());
+            reproject = Some(anchor);
+        } else {
+            self.last_viewport = Some((width, height));
         }
-        self.last_viewport = Some((width, height));
         // Let the theme guard move the old source anchor before generic scroll
         // clamping. A shrinking document can reduce max_scroll below the old
         // offset; clamping first would look like a user scroll and strand the
@@ -13255,6 +11874,10 @@ impl Editor {
             self.reconcile_native_theme_anchor();
         }
         self.scroll_y = self.scroll_y.min(self.max_scroll_y());
+        if let Some(anchor) = reproject {
+            self.apply_viewport_anchor(anchor);
+        }
+        self.reconcile_pending_viewport_anchor();
     }
 
     fn source_wrap_for_line(
@@ -13271,27 +11894,35 @@ impl Editor {
             ..TextRun::default()
         };
         let size = px(self.typography.size);
-        let shaped =
-            window
-                .text_system()
-                .shape_line(shown.to_owned().into(), size, &[run.clone()], None);
+        let shaped = window.text_system().shape_line(
+            shown.to_owned().into(),
+            size,
+            std::slice::from_ref(&run),
+            None,
+        );
         native_wrap::NativeWrap::source(&shaped, width, window, cx, size, &[run])
     }
 
     fn prepare_source_rows(&mut self, bounds: Bounds<Pixels>, window: &Window, cx: &App) {
         let height = f32::from(bounds.size.height);
         let width = self.content_metrics(bounds).1;
+        // Capture the complete anchor under the old key before clearing any
+        // measured counts. A width/font change re-estimates every line, and the
+        // same source row plus intra fraction must survive until paint feedback
+        // replaces the estimates.
+        let anchor = self.viewport_anchor(cx);
+        let mut reproject = None;
+        if self.source_rows.key_changed(width, self.typography.size) {
+            self.source_rows.reset_key(width, self.typography.size);
+            self.ensure_native_layout();
+            let target = self.anchor_scroll_target(anchor);
+            self.scroll_y = target.clamp(0., self.max_scroll_y());
+            reproject = Some(anchor);
+        }
         let top = self.native_line_at_y(self.scroll_y).unwrap_or(0);
         let fraction = self.native_top_of_line(top).map_or(0., |line_top| {
             ((self.scroll_y - line_top) / self.native_height_of_line(top).max(1.)).clamp(0., 0.999)
         });
-        if self.source_rows.width != width || self.source_rows.font_size != self.typography.size {
-            self.source_rows.by_line.clear();
-            self.source_rows.dirty = true;
-            self.source_rows.width = width;
-            self.source_rows.font_size = self.typography.size;
-            self.ensure_native_layout();
-        }
         let row_height = self.row_height.max(1.);
         let top_row = self.source_row_of_line(top).unwrap_or(0);
         let mut first = top_row.saturating_sub(3);
@@ -13345,14 +11976,29 @@ impl Editor {
                 .source_wrap_for_line(line, px(width), window, cx)
                 .as_ref()
                 .map_or(1, |wrap| wrap.len());
-            let old_top = self.source_rows.heights.prefix(row + 1) as f32 * row_height;
-            if self.source_rows.set(line, row, count) && old_top <= self.scroll_y {
-                let new_top = self.source_rows.heights.prefix(row + 1) as f32 * row_height;
-                self.scroll_y = (self.scroll_y + new_top - old_top).max(0.);
+            let old_start = self.source_rows.heights.prefix(row) as f32 * row_height;
+            let old_end = self.source_rows.heights.prefix(row + 1) as f32 * row_height;
+            if self.source_rows.set(line, row, count) {
+                // Rows fully above the viewport shift the scroll by the whole
+                // delta; a partly visible top row only by its visible fraction;
+                // rows below the viewport must not move it at all.
+                let new_end = self.source_rows.heights.prefix(row + 1) as f32 * row_height;
+                let delta = new_end - old_end;
+                if old_end <= self.scroll_y {
+                    self.scroll_y += delta;
+                } else if old_start < self.scroll_y {
+                    let intra =
+                        ((self.scroll_y - old_start) / (old_end - old_start).max(1.)).clamp(0., 1.);
+                    self.scroll_y += intra * delta;
+                }
             }
             row += 1;
         }
         self.scroll_y = self.scroll_y.clamp(0., self.max_scroll_y());
+        if let Some(anchor) = reproject {
+            self.apply_viewport_anchor(anchor);
+        }
+        self.reconcile_pending_viewport_anchor();
     }
 
     fn point_to_utf16(&mut self, position: Point<Pixels>) -> usize {
@@ -13369,6 +12015,10 @@ impl Editor {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
+        // While a structural edit is deferred, the old BlockIndex line numbers
+        // no longer match the document. Paint the exact source text with the
+        // rebased fold map instead of querying stale blocks for decorations.
+        let visual = visual && !self.deferred_structural_layout();
         let base = div()
             .size_full()
             .relative()
@@ -13536,7 +12186,7 @@ impl Editor {
     /// that Escape as a no-op lets the raw preedit be autosaved. Committed text
     /// never reaches this path because `replace_text_in_range` clears the
     /// composition before the next key.
-    fn cancel_composition(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+    fn cancel_composition(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(composition) = self.composition.take() else {
             return false;
         };
@@ -13596,457 +12246,11 @@ impl Editor {
         self.desired_visual_x = None;
         self.revision += 1;
         self.refresh_caret_blink(window, cx);
-        self.after_source_edit(window, cx);
+        self.after_source_edit_without_changed(window, cx);
+        // Cached find ranges described the pre-edit text. The restored bytes
+        // differ, so they must never be reused for Replace.
+        self.clear_find(cx);
         true
-    }
-}
-
-impl EntityInputHandler for Editor {
-    fn text_for_range(
-        &mut self,
-        range_utf16: Range<usize>,
-        actual_range: &mut Option<Range<usize>>,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) -> Option<String> {
-        let start = self.doc.pos_of_utf16(range_utf16.start);
-        let end = self.doc.pos_of_utf16(range_utf16.end);
-        actual_range.replace(self.doc.utf16_of(start)..self.doc.utf16_of(end));
-        Some(self.doc.text_between(start, end))
-    }
-
-    fn selected_text_range(
-        &mut self,
-        _ignore_disabled_input: bool,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) -> Option<UTF16Selection> {
-        let selection = self.selection();
-        Some(UTF16Selection {
-            range: self.doc.utf16_of(selection.start)..self.doc.utf16_of(selection.end),
-            reversed: self.selection_is_reversed(),
-        })
-    }
-
-    fn marked_text_range(
-        &self,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) -> Option<Range<usize>> {
-        self.marked.as_ref().map(|marked| {
-            let start = self.doc.pos_of_byte(marked.start);
-            let end = self.doc.pos_of_byte(marked.end);
-            self.doc.utf16_of(start)..self.doc.utf16_of(end)
-        })
-    }
-
-    fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.marked.is_none() && self.composition.is_some() {
-            // The preedit was already emptied. Unmarking that composition
-            // means the input method cancelled it, so restore the text it
-            // replaced instead of deleting the selection for good.
-            self.cancel_composition(window, cx);
-            return;
-        }
-        let committed = self.composition.take().is_some();
-        self.ime_index_restore = None;
-        self.marked = None;
-        window.notify_text_input_changed(&self.focus_handle);
-        if committed {
-            // The text stays as ordinary committed text, so persistence must
-            // observe it even though no characters were replaced.
-            cx.emit(Changed);
-        }
-        cx.notify();
-    }
-
-    fn replace_text_in_range(
-        &mut self,
-        range_utf16: Option<Range<usize>>,
-        new_text: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.editing_source_surface() {
-            return;
-        }
-        if new_text.is_empty() {
-            if self.composition.is_some() {
-                // A cancel may arrive as replaceText("") over the preedit.
-                self.cancel_composition(window, cx);
-                return;
-            }
-            if self.ignore_empty_input_after_cancel {
-                // Cleanup tail from the cancelled composition: the restored
-                // selection must survive.
-                return;
-            }
-        } else {
-            self.ignore_empty_input_after_cancel = false;
-        }
-        self.reveal_hidden_selection_for_edit(cx);
-        let (mut start, mut end) = if let Some(range) = range_utf16 {
-            (
-                self.doc.pos_of_utf16(range.start),
-                self.doc.pos_of_utf16(range.end),
-            )
-        } else if let Some(marked) = self.marked.clone() {
-            (
-                self.doc.pos_of_byte(marked.start),
-                self.doc.pos_of_byte(marked.end),
-            )
-        } else {
-            let selection = self.selection();
-            (selection.start, selection.end)
-        };
-        let mut normalized = None;
-        let mut table_content = None;
-        if self.active_table.is_some() {
-            let Some(input) = self.prepare_active_table_input(start, end, new_text) else {
-                return;
-            };
-            start = input.start;
-            end = input.end;
-            table_content = Some(input.content);
-            normalized = Some(input.replacement);
-        }
-        let append = (!new_text.is_empty())
-            .then(|| self.trailing_prefix_for_input(start, end))
-            .flatten();
-        if let Some(prefix) = append {
-            normalized = Some(format!("{prefix}{new_text}"));
-        } else if self.in_trailing_paragraph && new_text.is_empty() && start == end {
-            return;
-        }
-        let new_text = normalized.as_deref().unwrap_or(new_text);
-        if start == end && new_text.is_empty() && self.active_table.is_some() {
-            return;
-        }
-
-        let composition = self.composition;
-        if let Some(composition) = composition
-            && !self.update_composition_record(composition, start, end, new_text)
-        {
-            return;
-        }
-        let selection_before = (self.anchor, self.cursor);
-        let removed = self.doc.text_between(start, end);
-        self.replace_document_text(start, end, new_text, true);
-        let caret = self.doc.advance(
-            start,
-            table_content.map_or(new_text.len(), |content| content.end),
-        );
-        if let Some(composition) = composition {
-            if let Some(record) = self.undo.get_mut(composition.undo_index) {
-                record.selection_after = (caret, caret);
-                if record.inserted.is_empty()
-                    && record.removed.is_empty()
-                    && composition.undo_index + 1 == self.undo.len()
-                {
-                    self.undo.pop();
-                }
-            }
-        } else if !(removed.is_empty() && new_text.is_empty()) {
-            self.record_edit(
-                EditRecord {
-                    pos: start,
-                    removed,
-                    inserted: new_text.to_owned(),
-                    selection_before,
-                    selection_after: (caret, caret),
-                    kind: if append.is_some() {
-                        EditKind::AppendParagraph
-                    } else if new_text.chars().count() == 1 {
-                        EditKind::Typing
-                    } else {
-                        EditKind::Other
-                    },
-                    zorite_draft: None,
-                },
-                true,
-            );
-        }
-        self.composition = None;
-        self.ime_index_restore = None;
-        self.marked = None;
-        self.anchor = caret;
-        self.cursor = caret;
-        self.desired_col = None;
-        self.desired_visual_x = None;
-        self.revision += 1;
-        self.refresh_caret_blink(window, cx);
-        self.after_source_edit(window, cx);
-    }
-
-    fn replace_and_mark_text_in_range(
-        &mut self,
-        range_utf16: Option<Range<usize>>,
-        new_text: &str,
-        new_selected_range_utf16: Option<Range<usize>>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.editing_source_surface() {
-            return;
-        }
-        if new_text.is_empty() {
-            if self.composition.is_some() {
-                // A cancel may arrive as setMarkedText("") over the preedit.
-                self.cancel_composition(window, cx);
-            }
-            // Empty marked text never edits ordinary document text.
-            return;
-        }
-        self.reveal_hidden_selection_for_edit(cx);
-        self.ignore_empty_input_after_cancel = false;
-        let (mut start, mut end) = if let Some(range) = range_utf16 {
-            (
-                self.doc.pos_of_utf16(range.start),
-                self.doc.pos_of_utf16(range.end),
-            )
-        } else if let Some(marked) = self.marked.clone() {
-            (
-                self.doc.pos_of_byte(marked.start),
-                self.doc.pos_of_byte(marked.end),
-            )
-        } else {
-            let selection = self.selection();
-            (selection.start, selection.end)
-        };
-        let mut normalized = None;
-        let mut table_content = None;
-        if self.active_table.is_some() {
-            let Some(input) = self.prepare_active_table_input(start, end, new_text) else {
-                return;
-            };
-            if input.start == input.end && input.replacement.is_empty() {
-                return;
-            }
-            start = input.start;
-            end = input.end;
-            table_content = Some(input.content);
-            normalized = Some(input.replacement);
-        }
-        let append = self.trailing_prefix_for_input(start, end);
-        if let Some(prefix) = append {
-            normalized = Some(format!("{prefix}{new_text}"));
-        }
-        let new_text = normalized.as_deref().unwrap_or(new_text);
-        let content = table_content.unwrap_or(append.map_or(0, str::len)..new_text.len());
-
-        let base_utf16 = self.doc.utf16_of(start) + content.start;
-        let selection_before = (self.anchor, self.cursor);
-        let mut began_composition = false;
-        if self.composition.is_none() {
-            self.ime_index_restore = if !self.blocks_dirty
-                && self.active_table.is_none()
-                && self.fence_draft.is_none()
-                && start.line == end.line
-                && self.block_index_edit == Some((self.doc.edit_serial, true))
-            {
-                self.block_index_origin
-                    .get_mut()
-                    .as_ref()
-                    .map(|origin| ImeIndexRestore {
-                        root: origin.root.clone(),
-                        edit_serial: self.doc.edit_serial,
-                        line: start.line,
-                    })
-            } else {
-                None
-            };
-            let removed = self.doc.text_between(start, end);
-            self.record_edit(
-                EditRecord {
-                    pos: start,
-                    removed,
-                    inserted: new_text.to_owned(),
-                    selection_before,
-                    selection_after: (start, start),
-                    kind: if append.is_some() {
-                        EditKind::AppendParagraph
-                    } else if content.end != new_text.len() {
-                        EditKind::MaterializeTableCell
-                    } else {
-                        EditKind::Typing
-                    },
-                    zorite_draft: None,
-                },
-                false,
-            );
-            let undo_index = self.undo.len().saturating_sub(1);
-            self.composition = Some(Composition { undo_index });
-            began_composition = true;
-        } else if let Some(composition) = self.composition
-            && !self.update_composition_record(composition, start, end, new_text)
-        {
-            return;
-        }
-
-        self.replace_document_text(start, end, new_text, true);
-        let start_byte = self.doc.byte_of(start);
-        self.marked = if content.is_empty() {
-            None
-        } else {
-            Some(start_byte + content.start..start_byte + content.end)
-        };
-        let caret = if let Some(selected) = new_selected_range_utf16 {
-            let units = new_text[content.clone()].encode_utf16().count();
-            let local_start = selected.start.min(units);
-            let local_end = selected.end.min(units);
-            (
-                self.doc.pos_of_utf16(base_utf16 + local_start),
-                self.doc.pos_of_utf16(base_utf16 + local_end),
-            )
-        } else {
-            let caret = self.doc.advance(start, content.end);
-            (caret, caret)
-        };
-        if let Some(composition) = self.composition
-            && let Some(record) = self.undo.get_mut(composition.undo_index)
-        {
-            record.selection_after = caret;
-        }
-        self.anchor = caret.0;
-        self.cursor = caret.1;
-        if content.end != new_text.len() {
-            self.sync_table_selection_to_cursor();
-        }
-        self.revision += 1;
-        self.refresh_caret_blink(window, cx);
-        window.notify_text_input_changed(&self.focus_handle);
-        window.notify_text_selection_changed(&self.focus_handle);
-        self.ensure_cursor_visible();
-        if began_composition {
-            cx.emit(Changed);
-        }
-        cx.notify();
-    }
-
-    fn bounds_for_range(
-        &mut self,
-        range_utf16: Range<usize>,
-        element_bounds: Bounds<Pixels>,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) -> Option<Bounds<Pixels>> {
-        let bounds = self.last_text_bounds.unwrap_or(element_bounds);
-        let start = self.doc.pos_of_utf16(range_utf16.start);
-        let end = self.doc.pos_of_utf16(range_utf16.end);
-        if self.trailing_prefix_for_input(start, end).is_some() {
-            let x = px(self.content_metrics(bounds).0);
-            let y = bounds.top() + px(PAD_Y + self.trailing_paragraph_top() - self.scroll_y);
-            return Some(Bounds::new(point(x, y), size(px(0.), px(self.row_height))));
-        }
-        if let Some(table) = self.active_table.as_ref()
-            && let Some(cell) = self.last_table_cells.iter().find(|cell| {
-                cell.block_id == table.block_id
-                    && cell.row == table.selected_row
-                    && cell.column == table.selected_column
-            })
-        {
-            let start_byte = self.doc.byte_of(start);
-            let end_byte = self.doc.byte_of(end);
-            let clamp_local = |byte: usize| {
-                byte.clamp(cell.cell_range.start, cell.cell_range.end) - cell.cell_range.start
-            };
-            let x1 = cell.text_origin.x.max(bounds.left() + px(PAD_X))
-                + cell.shaped.x_for_index(clamp_local(start_byte));
-            let x2 = cell.text_origin.x.max(bounds.left() + px(PAD_X))
-                + cell.shaped.x_for_index(clamp_local(end_byte));
-            return Some(Bounds::from_corners(
-                point(x1, cell.bounds.top()),
-                point(x2.max(x1), cell.bounds.bottom()),
-            ));
-        }
-        let (text_left, _) = self.content_metrics(bounds);
-        let Some(row) = self.last_rows.iter().find(|row| row.line == start.line) else {
-            let x = if start < self.cursor {
-                bounds.left()
-            } else {
-                bounds.right()
-            };
-            return Some(Bounds::new(
-                point(x, bounds.top()),
-                size(px(0.), px(self.row_height)),
-            ));
-        };
-        let origin_x = px(text_left + row.inset - row.scroll_x(self.scroll_x));
-        let start_point = row.position_for_source_index(start.col);
-        let y = bounds.top() + px(PAD_Y + row.text_top) + start_point.y;
-        let end_x = if end.line == start.line {
-            let end_point = row.position_for_source_index(end.col);
-            if end_point.y == start_point.y {
-                end_point.x
-            } else if let Some(wrap) = &row.wrap {
-                let visual_row = wrap.row_for_index(row.display_index(start.col));
-                row.visual_x_for_index(
-                    wrap,
-                    visual_row,
-                    wrap.end_index(visual_row, row.shaped.len()),
-                )
-            } else {
-                start_point.x
-            }
-        } else {
-            start_point.x
-        };
-        let height = if start == end {
-            row.caret_height
-        } else {
-            row.text_height
-        };
-        Some(Bounds::from_corners(
-            point(origin_x + start_point.x, y),
-            point(origin_x + end_x.max(start_point.x), y + px(height)),
-        ))
-    }
-
-    fn character_index_for_point(
-        &mut self,
-        point: Point<Pixels>,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) -> Option<usize> {
-        self.last_text_bounds?;
-        Some(self.point_to_utf16(point))
-    }
-
-    fn set_selected_text_range(
-        &mut self,
-        range_utf16: Range<usize>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.ignore_empty_input_after_cancel = false;
-        let mut start = self.doc.pos_of_utf16(range_utf16.start);
-        let mut end = self.doc.pos_of_utf16(range_utf16.end);
-        if self.trailing_prefix_for_input(start, end).is_none() {
-            self.in_trailing_paragraph = false;
-        }
-        if let Some(cell) = self.active_table_cell_range() {
-            let a = self.doc.byte_of(start).clamp(cell.start, cell.end);
-            let b = self.doc.byte_of(end).clamp(a, cell.end);
-            start = self.doc.pos_of_byte(a);
-            end = self.doc.pos_of_byte(b);
-        }
-        self.anchor = start;
-        self.cursor = end;
-        self.refresh_caret_blink(window, cx);
-        window.notify_text_selection_changed(&self.focus_handle);
-        cx.notify();
-    }
-
-    fn text_length_utf16(
-        &mut self,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) -> Option<usize> {
-        Some(self.doc.total_utf16())
-    }
-
-    fn accepts_text_input(&self, _window: &mut Window, _cx: &mut Context<Self>) -> bool {
-        self.editing_source_surface()
     }
 }
 
@@ -14065,16 +12269,8 @@ impl EventEmitter<EditorEvent> for Editor {}
 
 impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let dark = effective_is_dark(window);
-        let high_contrast = effective_is_high_contrast();
-        if dark != self.rich_dark || high_contrast != self.rich_high_contrast {
-            self.rich_dark = dark;
-            self.rich_high_contrast = high_contrast;
-            self.rich_code_dark.set(dark);
-            let style = markdown_style(DocumentPalette::for_preferences(dark, high_contrast));
-            self.rich
-                .update(cx, |editor, cx| editor.set_markdown_style(style, cx));
-        }
+        self.restore_pending_deferred_viewport(cx);
+        self.adopt_ready_committed_index(window, cx);
         let palette = DocumentPalette::for_window(window);
         let asset_theme = if palette.dark {
             AssetTheme::Dark
@@ -14092,103 +12288,20 @@ impl Render for Editor {
             }
             // Native diagrams and math rasters are theme-specific. Re-request
             // them through the provider and rebuild geometry with the new
-            // intrinsic dimensions. Native blocks retain a logical footprint,
-            // and Zorite receives transparent same-size stand-ins from the
-            // provider, so a cache reset does not temporarily reveal raw source.
+            // intrinsic dimensions. Native blocks retain a logical footprint, so
+            // a cache reset does not temporarily reveal raw source.
             self.native_blocks.clear_document_cache();
             self.last_inline_maths.clear();
         }
-        self.reconcile_zorite_theme_anchor(cx);
         match self.mode {
-            Mode::Rich if self.rich_surface == RichSurface::Zorite => {
-                let weak = cx.entity().downgrade();
-                let viewport_height = f32::from(self.rich_scroll.bounds().size.height);
-                let end_padding = writing_end_padding(viewport_height, self.typewriter);
-                let measure_viewport = weak.clone();
-                div()
-                    .size_full()
-                    .relative()
-                    .bg(palette.background)
-                    .text_color(palette.body)
-                    .on_action(cx.listener(Self::undo))
-                    .on_action(cx.listener(Self::redo))
-                    .on_children_prepainted(move |bounds, _, cx| {
-                        if let Some(bounds) = bounds.first() {
-                            let measured = f32::from(bounds.size.height);
-                            if (measured - viewport_height).abs() > 0.5 {
-                                let _ = measure_viewport.update(cx, |_, cx| cx.notify());
-                            }
-                        }
-                    })
-                    .child(
-                        div()
-                            .id("inkling-rich-scroll")
-                            .size_full()
-                            .overflow_hidden()
-                            .track_scroll(&self.rich_scroll)
-                            .cursor(CursorStyle::IBeam)
-                            .on_scroll(cx.listener(Self::on_zorite_scroll))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(Self::on_zorite_blank_mouse_down),
-                            )
-                            .on_mouse_up(
-                                MouseButton::Left,
-                                cx.listener(Self::on_zorite_selection_mouse_up),
-                            )
-                            .on_mouse_up_out(
-                                MouseButton::Left,
-                                cx.listener(Self::on_zorite_selection_mouse_up),
-                            )
-                            .child(
-                                div()
-                                    .max_w(px(
-                                        self.typography.content_width + prose::CONTENT_INSET * 2.
-                                    ))
-                                    .mx_auto()
-                                    .px(px(prose::CONTENT_INSET))
-                                    .pt(px(Self::ZORITE_BODY_PAD_Y))
-                                    .pb(px(Self::ZORITE_BODY_PAD_Y + end_padding))
-                                    .text_size(px(self.typography.size))
-                                    .child(
-                                        div()
-                                            .on_children_prepainted(move |bounds, _window, cx| {
-                                                if let Some(bounds) = bounds.first().copied() {
-                                                    weak.update(cx, |editor, _| {
-                                                        editor.last_zorite_text_bounds =
-                                                            Some(bounds);
-                                                        editor.external_drop_paint = Some((
-                                                            editor.revision,
-                                                            editor.mode,
-                                                            editor.rich_surface(),
-                                                        ));
-                                                    })
-                                                    .ok();
-                                                }
-                                            })
-                                            .child(self.rich.clone()),
-                                    ),
-                            ),
-                    )
-                    .child(scrollbar::vertical_scrollbar(
-                        "inkling-editor-scrollbar-zorite",
-                        cx.entity(),
-                        palette,
-                        |editor, _cx| {
-                            (
-                                (-f32::from(editor.rich_scroll.offset().y)).max(0.),
-                                f32::from(editor.rich_scroll.max_offset().y).max(0.),
-                            )
-                        },
-                        |editor, offset, _window, cx| editor.set_zorite_scroll_offset(offset, cx),
-                        |editor, dragging, _cx| editor.scrollbar_drag_changed(dragging),
-                    ))
-                    .into_any_element()
-            }
             Mode::Rich => self.render_source_canvas(Mode::Rich, true, true, palette, window, cx),
             Mode::Source => {
                 self.render_source_canvas(Mode::Source, false, true, palette, window, cx)
             }
+            // The application renders its Reader entity for Reading and skips
+            // this editor view entirely (`app/document_ui.rs`). Keep a
+            // non-interactive canvas for embedders that render the editor
+            // directly and for tests; it never accepts input.
             Mode::Reading => {
                 self.render_source_canvas(Mode::Reading, false, false, palette, window, cx)
             }
@@ -14203,6 +12316,48 @@ struct SourceElement {
     visual: bool,
     /// Source and native Rich accept caret, selection and IME input.
     editable: bool,
+}
+
+/// Hasher that reproduces GPUI's `GlobalElementId` path hash.
+///
+/// GPUI derives the id from the element id path hash but only exposes
+/// `GlobalElementId::accesskit_node_id` inside the GPUI crate. Its public
+/// `Hash` implementation writes exactly that hash as one `u64`
+/// (`state.write_u64(self.hash)`), so capturing that value reproduces the same
+/// id without depending on private APIs.
+///
+/// Only `GlobalElementId::default()` is publicly constructible, so the capture
+/// behavior is unit-tested through this hasher directly.
+struct AccessKitHash(u64);
+
+impl std::hash::Hasher for AccessKitHash {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        // GPUI currently hashes the path hash with `write_u64` only. If a
+        // future version switches to `write(bytes)`, fold those bytes instead
+        // of silently returning `NodeId(0)`. The fold cannot equal GPUI's
+        // private hash, so such an upgrade must also revisit
+        // `accesskit_node_id` rather than trust this fallback.
+        for &byte in bytes {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.0 = value;
+    }
+}
+
+/// Recover the AccessKit node id for this element's `GlobalElementId`.
+fn accesskit_node_id(id: &GlobalElementId) -> gpui::accesskit::NodeId {
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = AccessKitHash(0);
+    id.hash(&mut hasher);
+    gpui::accesskit::NodeId(hasher.finish())
 }
 
 impl IntoElement for SourceElement {
@@ -14316,13 +12471,6 @@ impl Element for SourceElement {
         let height = f32::from(bounds.size.height);
         let visual = self.visual;
 
-        #[derive(Clone, Copy)]
-        struct RenderRow {
-            line: usize,
-            top: f32,
-            height: f32,
-        }
-
         let (render_rows, row_h, _scroll_y, scroll_x, trailing_top) =
             self.view.update(cx, |editor, _cx| {
                 editor.row_height = editor.body_row_height();
@@ -14335,7 +12483,7 @@ impl Element for SourceElement {
                     editor.last_viewport = Some((width, height));
                     editor.prepare_source_rows(bounds, window, _cx);
                 } else {
-                    editor.prepare_viewport(width, height);
+                    editor.prepare_viewport(width, height, window, _cx);
                 }
                 let row_h = editor.row_height.max(1.);
                 let scroll_y = editor.scroll_y;
@@ -14478,609 +12626,87 @@ impl Element for SourceElement {
         let mut viewport_wrap_delta = 0.;
         let mut wrap_updates = Vec::new();
         for render_row in render_rows {
-            let line = render_row.line;
-            if line >= doc.line_count() {
+            let render_line = render_row.line;
+            if render_line >= doc.line_count() {
                 continue;
             }
-            let measured_height = render_row.height.max(1.);
-            let text = doc.line(line);
-            let visual_block = if self.visual && editor.native_previews_enabled() {
-                editor.native_blocks.visual_for_line(&editor.blocks, line)
-            } else {
-                None
-            };
-            let preview_surface = visual_block
-                .filter(|block| block.lines.start == line && block.should_collapse(active_visuals));
-            let collapsed_surface = preview_surface.is_some();
-            let shown_len = if collapsed_surface {
-                0
-            } else if self.mode == Mode::Source {
-                text.len()
-            } else {
-                shape_prefix_len(text)
-            };
-            let shown = &text[..shown_len];
-            let line_start = doc.line_byte_start(line);
-            let line_end = line_start + text.len();
-            let top = render_row.top + wrap_delta;
-            let has_image_caption =
-                preview_surface.is_some_and(|block| block.image_caption().is_some());
-            let previous_extra = if self.visual && (!collapsed_surface || has_image_caption) {
-                editor.native_blocks.wrap_height(line)
-            } else {
-                0.
-            };
-            let row_height = (measured_height - previous_extra).max(1.);
-            let task_toggle = if self.visual && !collapsed_surface {
-                native_task_toggle_at(doc, &editor.blocks, line).filter(|toggle| {
-                    toggle.marker_range.start >= line_start
-                        && toggle.marker_range.end <= line_start + shown_len
-                })
-            } else {
-                None
-            };
-            let list_prefix = if self.visual && !collapsed_surface && task_toggle.is_none() {
-                native_list_prefix_at(doc, &editor.blocks, line)
-            } else {
-                None
-            };
-            // Match Zorite's reveal-on-caret behavior: only a caret inside the
-            // source marker reveals it. Body carets and selections keep the
-            // projected marker.
-            let reveal_list_prefix = list_prefix.is_some_and(|prefix| {
-                focused
-                    && edit_cursor_byte >= line_start
-                    && edit_cursor_byte < line_start + prefix.prefix_len
+            let projection = project_row(RowProjectionInput {
+                render_line,
+                render_top: render_row.top,
+                render_height: render_row.height,
+                doc,
+                editor,
+                window,
+                cx,
+                bounds,
+                palette,
+                base_font: &base_font,
+                font_size,
+                base_color,
+                visual: self.visual,
+                mode: self.mode,
+                editable: self.editable,
+                focused,
+                edit_cursor_byte,
+                edit_selection,
+                marked: &marked,
+                strike_caret,
+                has_selection,
+                cursor,
+                full_visual_selection,
+                trailing_top,
+                row_h,
+                scroll_x,
+                text_left,
+                text_width,
+                active_visuals,
+                surfaces: &mut surfaces,
+                surface_text: &mut surface_text,
+                hidden_backspace: &mut hidden_backspace,
+                code_cards: &mut code_cards,
+                wrap_updates: &mut wrap_updates,
+                wrap_delta: &mut wrap_delta,
+                viewport_wrap_delta: &mut viewport_wrap_delta,
             });
-            let projected_list_prefix = list_prefix.filter(|_| !reveal_list_prefix);
-            let hidden_list_prefix = projected_list_prefix
-                .filter(|prefix| prefix.number.is_none() && !prefix.continuation)
-                .map(|prefix| prefix.indent..prefix.prefix_len);
-            let line_block = self
-                .visual
-                .then(|| editor.blocks.block_at_line(line))
-                .flatten();
-            let preserve_source_range = |range: &Range<usize>| {
-                (focused && range.contains(&edit_cursor_byte))
-                    || edit_selection.is_some_and(|(a, b)| a < range.end && b > range.start)
-                    || marked
-                        .as_ref()
-                        .is_some_and(|marked| marked.start < range.end && marked.end > range.start)
-            };
-            let preserve = |range: &Range<usize>| {
-                preserve_source_range(&(line_start + range.start..line_start + range.end))
-            };
-            let source_heading = line_block.is_some_and(|block| {
-                if !matches!(block.kind, blocks::BlockKind::Heading(_)) {
-                    return false;
-                }
-                let start = doc.line_byte_start(block.lines.start);
-                let last = block.lines.end - 1;
-                let end = doc.line_byte_start(last) + doc.line(last).len();
-                preserve_source_range(&(start..end)) || (focused && edit_cursor_byte == end)
-            });
-            let projected_list_prefix = projected_list_prefix.filter(|_| !source_heading);
-            let hidden_list_prefix = hidden_list_prefix.filter(|_| !source_heading);
-            let shown_end = line_start + shown_len;
-            let line_local =
-                |range: &Range<usize>| native_links::overlap(&(line_start..shown_end), range);
-            let media_active = |range: &Range<usize>| {
-                (focused && range.start < edit_cursor_byte && edit_cursor_byte < range.end)
-                    || edit_selection
-                        .is_some_and(|(start, end)| start < range.end && end > range.start)
-                    || marked
-                        .as_ref()
-                        .is_some_and(|marked| marked.start < range.end && marked.end > range.start)
-            };
-            let source_active = preserve(&(0..shown_len.saturating_add(1)));
-            let quote_depth = if self.visual {
-                native_markup::quote_depth(&editor.blocks, line)
-            } else {
-                0
-            };
-            let quote_prefixes: Vec<_> = native_markup::quote_prefixes(shown)
-                .into_iter()
-                .take(quote_depth)
-                .collect();
-            // Reading advances 12 pixels for each quote border and its gap.
-            let quote_step = (text_width / 2. / quote_depth.max(1) as f32).min(12.);
-            let quote_inset = quote_step * quote_depth as f32;
-            let continuation_inset = projected_list_prefix
-                .filter(|prefix| prefix.continuation)
-                .map_or(0., |prefix| {
-                    let layout_prefix =
-                        native_list_item_display_prefix(doc, &editor.blocks, prefix.item_line);
-                    let run = TextRun {
-                        len: layout_prefix.len(),
-                        font: base_font.clone(),
-                        color: palette.body,
-                        ..TextRun::default()
-                    };
-                    let width = window
-                        .text_system()
-                        .shape_line(SharedString::from(layout_prefix), font_size, &[run], None)
-                        .width();
-                    f32::from(width).min((text_width - quote_inset) / 2.)
-                });
-            let task_body_start = task_toggle.as_ref().map(|task| {
-                let end = task.marker_range.end - line_start;
-                end + shown[end..].len() - shown[end..].trim_start_matches([' ', '\t']).len()
-            });
-            let task_inset =
-                task_body_start.map_or(0., |_| prose::task_label_inset(editor.typography.size));
-            let folded_callout = (self.visual && !collapsed_surface)
-                .then(|| editor.blocks.foldable_callout(line))
-                .flatten()
-                .filter(|callout| callout.marker.end <= shown_len);
-            let callout_inset = folded_callout.map_or(0., |_| 22.);
-            let row_inset = quote_inset + continuation_inset + task_inset + callout_inset;
-            let text_left = text_left + row_inset;
-            let text_width = (text_width - row_inset).max(1.);
-            let quote_end = quote_prefixes.last().map_or(0, |range| range.end);
-            let alert = (quote_depth > 0)
-                .then(|| {
-                    editor
-                        .blocks
-                        .kind_at_line(line, |kind| kind == blocks::BlockKind::BlockQuote)
-                })
-                .flatten()
-                .and_then(|block| {
-                    let blocks::BlockPayload::Alert(kind) = block.payload else {
-                        return None;
-                    };
-                    (block.lines.start == line).then(|| {
-                        let label = native_markup::alert_label(kind);
-                        let start = shown[quote_end..]
-                            .find("[!")
-                            .map_or(quote_end, |at| quote_end + at);
-                        let end = shown[start..].find(']').map_or(start, |at| start + at + 1);
-                        (start..end, label)
-                    })
-                })
-                .filter(|(range, _)| !range.is_empty() && !preserve(range));
-            let mut document_labels = Vec::new();
-            if let Some(callout) = folded_callout {
-                if !source_active {
-                    let suffix = shown[callout.marker.end..].trim_end_matches('\r');
-                    let label = callout::label(callout.kind);
-                    let label = if suffix.is_empty() {
-                        label.to_owned()
-                    } else {
-                        format!("{label} ")
-                    };
-                    document_labels.push((callout.marker.clone(), label));
-                }
-            } else if let Some((range, label)) = alert.filter(|_| !source_active) {
-                document_labels.push((range, label.to_owned()));
-            }
-            let disclosure = self
-                .visual
-                .then(|| editor.folds.disclosure_summary(line))
-                .flatten();
-            let heading = self
-                .visual
-                .then(|| native_blocks::heading_at_line(&editor.blocks, line))
-                .flatten();
-            let heading_start = list_prefix
-                .as_ref()
-                .map_or(quote_end, |prefix| prefix.prefix_len)
-                .max(quote_end);
-            let heading_prefix = heading
-                .filter(|_| line_block.is_some_and(|block| line == block.lines.start))
-                .and_then(|_| native_markup::heading_prefix(shown, heading_start));
-            let heading_suffix = heading_prefix
-                .as_ref()
-                .and_then(|prefix| native_markup::heading_suffix(shown, prefix));
-            let setext_underline = self.visual
-                && line_block.is_some_and(|block| {
-                    matches!(block.kind, blocks::BlockKind::Heading(_))
-                        && block.lines.start != line
-                        && block.lines.end == line + 1
-                });
-            let code_block = line_block.filter(|block| {
-                self.visual
-                    && !collapsed_surface
-                    && matches!(
-                        block.kind,
-                        blocks::BlockKind::FencedCode | blocks::BlockKind::IndentedCode
-                    )
-            });
-            let mut hidden = Vec::new();
-            let mut inline_styles = Vec::new();
-            let mut revealed = Vec::new();
-            let mut backspace_pair = None;
-            let mut prose_links = Vec::new();
-            let mut code_header = None;
-            let displayed_heading = heading.filter(|_| !source_heading);
-            let source_summary =
-                (disclosure.is_some() || folded_callout.is_some()) && source_active;
-            if source_heading || source_summary {
-                revealed.push(0..shown_len);
-            }
-            if let Some(details) = disclosure.filter(|_| !source_summary) {
-                if details.title.is_empty() || details.title.start >= shown_len {
-                    document_labels.push((0..shown_len, tr!("详情", "Details").to_owned()));
-                } else {
-                    hidden.push(0..details.title.start);
-                    let end = details.title.end.min(shown_len);
-                    if end < shown_len {
-                        hidden.push(end..shown_len);
-                    }
-                }
-            }
-            if let Some(block) = code_block {
-                // The fence syntax belongs to the source while editing the
-                // block; outside it the opener becomes the language label.
-                let active_code = (focused
-                    && !full_visual_selection
-                    && trailing_top.is_none()
-                    && block.contains_line(cursor.line))
-                    || edit_selection.is_some_and(|(start, end)| {
-                        block.source_range.start < end && block.source_range.end > start
-                    });
-                let first = line == block.lines.start;
-                let last = line + 1 == block.lines.end;
-                let bracket = block.kind == blocks::BlockKind::FencedCode
-                    && (first || (last && native_fence_closes(doc.line(block.lines.start), text)));
-                if !active_code && bracket {
-                    hidden.push(0..shown_len);
-                }
-                if first
-                    && self.mode == Mode::Rich
-                    && self.editable
-                    && editor.composition.is_none()
-                    && let blocks::BlockPayload::FencedCode { info } = &block.payload
-                {
-                    let language = info
-                        .split_ascii_whitespace()
-                        .next()
-                        .filter(|token| !code_card::has_attributes(token));
-                    code_header = Some((
-                        code_card::Target {
-                            block: block.id,
-                            header_line: line,
-                            revision: editor.revision,
-                        },
-                        language,
-                    ));
-                }
-            }
-            if self.visual
-                && !collapsed_surface
-                && !source_active
-                && line_block.is_some_and(|block| block.kind == blocks::BlockKind::Rule)
-            {
-                hidden.push(quote_end..shown_len);
-                surfaces.push(fill(
-                    Bounds::new(
-                        point(
-                            px(text_left),
-                            bounds.top() + px(PAD_Y + top + (row_height - 1.) * 0.5),
-                        ),
-                        size(px(text_width), px(1.)),
-                    ),
-                    palette.rule,
-                ));
-            }
-            if self.visual
-                && !collapsed_surface
-                && !line_block.is_some_and(|block| {
-                    block.kind.is_code() || block.kind == blocks::BlockKind::Metadata
-                })
-            {
-                for range in &quote_prefixes {
-                    if !source_heading && !source_summary && !preserve(range) {
-                        hidden.push(range.clone());
-                    }
-                }
-                if let Some(callout) = folded_callout
-                    && !source_summary
-                    && callout.last_quote_prefix.end > quote_end
-                    && !preserve(&callout.last_quote_prefix)
-                {
-                    hidden.push(callout.last_quote_prefix.clone());
-                }
-                if let Some(prefix) = projected_list_prefix.filter(|prefix| prefix.continuation)
-                    && quote_end < prefix.prefix_len
-                    && prefix.prefix_len <= shown_len
-                {
-                    hidden.push(quote_end..prefix.prefix_len);
-                }
-                if !source_heading {
-                    hidden.extend(heading_prefix);
-                    hidden.extend(heading_suffix.filter(|suffix| !preserve(suffix)));
-                }
-                if setext_underline && !source_heading {
-                    hidden.push(quote_end..shown_len);
-                }
-                if let Some(body_start) = task_body_start {
-                    hidden.push(0..body_start);
-                }
-                if !source_active
-                    && editor.html_image_preview_enabled.get()
-                    && native_markup::is_empty_anchor(shown)
-                {
-                    hidden.push(0..shown_len);
-                } else {
-                    let caret = strike_caret.and_then(|caret| caret.checked_sub(line_start));
-                    let render_html = editor.html_image_preview_enabled.get()
-                        && !line_block.is_some_and(|block| block.kind == blocks::BlockKind::Html);
-                    if edit_selection.is_some() || caret.is_some_and(|caret| caret <= shown_len) {
-                        revealed.extend(html_scripts::revealed_scripts(
-                            shown,
-                            render_html,
-                            |range| preserve(range) || caret == Some(range.end),
-                        ));
-                    }
-                    let external_markup = || editor.blocks.inline_markup(line_start, shown_end);
-                    for span in external_markup() {
-                        if (preserve_source_range(&span.source_range)
-                            || (span.style == native_markup::InlineStyle::Strike
-                                && native_markup::strike_at_caret(
-                                    &span.source_range,
-                                    strike_caret,
-                                )))
-                            && let Some(range) = line_local(&span.source_range)
-                        {
-                            revealed.push(range);
-                        }
-                    }
-                    for (range, _) in editor.blocks.document_markup(line_start, shown_end) {
-                        if preserve_source_range(range) {
-                            revealed.extend(line_local(range));
-                        }
-                    }
-                    if let Some(block) = line_block {
-                        let first_math = block
-                            .inline_maths
-                            .partition_point(|span| span.source_range.end <= line_start);
-                        let first_image = block
-                            .inline_images
-                            .partition_point(|span| span.source_range.end <= line_start);
-                        revealed.extend(
-                            block.inline_maths[first_math..]
-                                .iter()
-                                .map(|span| &span.source_range)
-                                .chain(
-                                    block.inline_images[first_image..]
-                                        .iter()
-                                        .map(|span| &span.source_range),
-                                )
-                                .filter(|span| span.start < shown_end && media_active(span))
-                                .filter_map(line_local),
-                        );
-                    }
-                    let link_protected = if editor.native_previews_enabled()
-                        && !line_block.is_some_and(|block| {
-                            matches!(
-                                block.kind,
-                                blocks::BlockKind::Html
-                                    | blocks::BlockKind::DisplayMath
-                                    | blocks::BlockKind::Image
-                            )
-                        })
-                        && shown_len == text.len()
-                        && native_links::has_candidates(shown)
-                    {
-                        let line_range = line_start..line_end;
-                        let mut protected = editor
-                            .blocks
-                            .document_markup(line_start, line_end)
-                            .map(|(range, _)| range.start - line_start..range.end - line_start)
-                            .collect::<Vec<_>>();
-                        protected.extend(
-                            editor
-                                .blocks
-                                .link_literals(line_start, line_end)
-                                .filter_map(|span| native_links::overlap(&line_range, span)),
-                        );
-                        if let Some(block) = line_block {
-                            let math = &block.inline_maths;
-                            let images = &block.inline_images;
-                            let first_math =
-                                math.partition_point(|span| span.source_range.end <= line_start);
-                            let first_image =
-                                images.partition_point(|span| span.source_range.end <= line_start);
-                            protected.extend(
-                                math[first_math..]
-                                    .iter()
-                                    .map(|span| &span.source_range)
-                                    .take_while(|span| span.start < line_end)
-                                    .chain(
-                                        images[first_image..]
-                                            .iter()
-                                            .map(|span| &span.source_range)
-                                            .take_while(|span| span.start < line_end),
-                                    )
-                                    .filter_map(|span| native_links::overlap(&line_range, span)),
-                            );
-                        }
-                        Some(protected)
-                    } else {
-                        None
-                    };
-                    let projection = native_markup::line_projection(
-                        shown,
-                        preserve,
-                        caret,
-                        render_html,
-                        link_protected,
-                        revealed,
-                    );
-                    prose_links = projection.links;
-                    hidden.extend(projection.hidden);
-                    inline_styles = projection.styles;
-                    backspace_pair = projection.backspace_pair;
-                    revealed = projection.revealed;
-                    for span in external_markup() {
-                        if line_local(&span.source_range).is_some_and(|range| {
-                            native_markup::overlaps_revealed(&range, &revealed)
-                        }) {
-                            continue;
-                        }
-                        if let Some(range) = line_local(&span.style_range) {
-                            inline_styles.push((range, span.style));
-                        }
-                        hidden.extend(span.hidden.iter().filter_map(line_local));
-                    }
-                }
-                use blocks::DocumentMarkup;
-                for (range, markup) in editor
-                    .blocks
-                    .document_markup(line_start, line_start + shown_len)
-                {
-                    let local = range.start - line_start..range.end - line_start;
-                    if native_markup::overlaps_revealed(&local, &revealed) {
-                        continue;
-                    }
-                    match markup {
-                        DocumentMarkup::FootnoteReference { number, .. } => {
-                            let label = number
-                                .to_string()
-                                .chars()
-                                .filter_map(|ch| {
-                                    zorite_editor::inline_script::script_char(
-                                        zorite_editor::inline_script::InlineScript::Sup,
-                                        ch,
-                                    )
-                                })
-                                .collect::<String>();
-                            document_labels.push((local, label));
-                        }
-                        DocumentMarkup::FootnoteDefinition(label) => {
-                            let number = editor.blocks.footnote_number(label);
-                            document_labels.push((local, format!("{number}.")));
-                        }
-                        DocumentMarkup::ReferenceLink(_) => {
-                            if let Some(close) = native_markup::label_end(&shown[local.clone()]) {
-                                hidden.push(local.start..local.start + 1);
-                                hidden.push(local.start + close..local.end);
-                            }
-                        }
-                        DocumentMarkup::ReferenceDefinition => hidden.push(local),
-                    }
-                }
-            }
-            let code_spans = self
-                .visual
-                .then(|| editor.native_code_spans_for_line(line))
-                .flatten()
-                .or_else(|| code_block.map(|_| &[][..]));
-            let code_literal =
-                line_block.is_some_and(|block| block.kind.is_code()) || code_spans.is_some();
-            let line_math = line_block.map_or(&[][..], |block| block.inline_maths.as_slice());
-            let first_math = line_math.partition_point(|span| span.source_range.end <= line_start);
-            let math_spans = line_math[first_math..]
-                .iter()
-                .take_while(|span| span.source_range.start < shown_end);
-            let inline_media_is_source = |range: &Range<usize>| {
-                media_active(range)
-                    || line_local(range)
-                        .is_some_and(|range| native_markup::overlaps_revealed(&range, &revealed))
-            };
-            if self.visual && visual_block.is_none() {
-                for span in math_spans.clone() {
-                    let range = &span.source_range;
-                    if range.start >= line_start && range.end <= line_end {
-                        continue;
-                    }
-                    let local = range.start.saturating_sub(line_start)
-                        ..range.end.min(shown_end) - line_start;
-                    // Markdown-looking content inside a cross-line formula belongs to TeX.
-                    hidden.retain(|marker| marker.start >= local.end || marker.end <= local.start);
-                    inline_styles.retain(|(styled, _)| {
-                        styled.start >= local.end || styled.end <= local.start
-                    });
-                    // The preview is anchored to its first source row. Hide only the
-                    // TeX on later rows and leave adjacent prose in those rows editable.
-                    if range.start < line_start
-                        && !inline_media_is_source(range)
-                        && editor.native_blocks.inline_math(&span.latex).is_some()
-                    {
-                        hidden.push(local);
-                    }
-                }
-            }
-            let inline_media_ranges: Vec<Range<usize>> = line_block
-                .map(|block| {
-                    math_spans
-                        .clone()
-                        .map(|span| &span.source_range)
-                        .chain(block.inline_images.iter().map(|span| &span.source_range))
-                        .filter(|span| span.start < shown_end && span.end > line_start)
-                        .cloned()
-                        .collect()
-                })
-                .unwrap_or_default();
-            let script_projection = (self.visual
-                && editor.native_previews_enabled()
-                && visual_block.is_none()
-                && !line_block.is_some_and(|block| {
-                    matches!(
-                        block.kind,
-                        blocks::BlockKind::Html | blocks::BlockKind::Metadata
-                    )
-                })
-                && !collapsed_surface)
-                .then(|| {
-                    html_scripts::project_line(
-                        shown,
-                        line_start,
-                        if focused {
-                            edit_cursor_byte
-                        } else {
-                            usize::MAX
-                        },
-                        edit_selection,
-                        editor.html_image_preview_enabled.get(),
-                        code_literal,
-                        inline_media_ranges
-                            .iter()
-                            .cloned()
-                            .chain(editor.blocks.link_literals(line_start, shown_end).cloned())
-                            .chain(
-                                revealed
-                                    .iter()
-                                    .map(|range| line_start + range.start..line_start + range.end),
-                            )
-                            .chain(marked.as_ref().and_then(|range| {
-                                line_local(range)
-                                    .map(|part| line_start + part.start..line_start + part.end)
-                            })),
-                    )
-                })
-                .flatten();
-            let script_projection = match script_projection {
-                Some(projection) => Some(projection.omitting(shown, hidden)),
-                None => html_scripts::project_with_hidden(shown, hidden),
-            };
-            let script_projection = match projected_list_prefix {
-                Some(prefix) if !prefix.continuation && prefix.prefix_len <= shown_len => {
-                    if let Some(number) = prefix.number {
-                        Some(html_scripts::project_with_label(
-                            shown,
-                            script_projection,
-                            prefix.indent..prefix.prefix_len,
-                            &format!("{number}. "),
-                        ))
-                    } else {
-                        script_projection
-                    }
-                }
-                _ => script_projection,
-            };
-            let script_projection = document_labels.into_iter().fold(
+            let RowProjection {
+                line,
+                preview_surface,
+                collapsed_surface,
+                shown_len,
+                line_start,
+                line_end,
+                top,
+                row_height,
+                task_toggle,
+                task_body_start,
+                projected_list_prefix,
+                quote_depth,
+                quote_step,
+                continuation_inset,
+                callout_inset,
+                task_inset,
+                folded_callout,
+                row_inset,
+                text_left,
+                text_width,
+                revealed,
+                prose_links,
                 script_projection,
-                |projection, (range, label)| {
-                    Some(html_scripts::project_with_label(
-                        shown, projection, range, &label,
-                    ))
-                },
-            );
-            let mut display = script_projection.as_ref().map_or_else(
-                || shown.to_owned(),
-                |projection| projection.display().to_owned(),
-            );
+                inline_previews,
+                image_previews,
+                shaped,
+                inline_math,
+                wrap,
+                bidi_caret,
+                wraps_prose,
+                scroll_x,
+                text_height,
+                caret_height,
+                caption,
+                extra,
+                disclosure,
+                line_block,
+            } = projection;
             let display_index = |source_local: usize| {
                 script_projection
                     .as_ref()
@@ -15088,418 +12714,6 @@ impl Element for SourceElement {
                         projection.display_index(source_local.min(shown_len))
                     })
             };
-            let mut inline_previews = Vec::new();
-            let mut image_previews = Vec::new();
-            if self.visual
-                && editor.native_previews_enabled()
-                && visual_block.is_none()
-                && let Some(block) = line_block
-            {
-                for span in math_spans {
-                    if span.source_range.start < line_start
-                        || (span.source_range.end <= line_end && span.source_range.end > shown_end)
-                        || inline_media_is_source(&span.source_range)
-                    {
-                        continue;
-                    }
-                    let Some(media) = editor.native_blocks.inline_math(&span.latex).cloned() else {
-                        // Keep the exact Markdown visible until the raster is ready.
-                        continue;
-                    };
-                    inline_previews.push((
-                        span.source_range.start - line_start
-                            ..span.source_range.end.min(shown_end) - line_start,
-                        span.source_range.clone(),
-                        span.display,
-                        media,
-                    ));
-                }
-                let first = block
-                    .inline_images
-                    .partition_point(|image| image.source_range.start < line_start);
-                for span in block.inline_images[first..]
-                    .iter()
-                    .take_while(|image| image.source_range.start < line_end)
-                {
-                    let range = span.source_range.clone();
-                    if range.end > line_start + shown_len || inline_media_is_source(&range) {
-                        continue;
-                    }
-                    if let Some(media) = editor.native_blocks.inline_image(&span.image.destination)
-                    {
-                        let (width, height) = native_blocks::inline_image_display_size(
-                            media,
-                            span.image.width,
-                            text_width,
-                            160.,
-                        );
-                        image_previews.push((
-                            (range.start - line_start)..(range.end - line_start),
-                            span,
-                            media,
-                            px(width),
-                            px(height),
-                        ));
-                    }
-                }
-                if !inline_previews.is_empty() || !image_previews.is_empty() {
-                    display = mask_inline_math_previews(
-                        &display,
-                        &display_index,
-                        inline_previews
-                            .iter()
-                            .map(|(local, ..)| local.clone())
-                            .chain(image_previews.iter().map(|(local, ..)| local.clone())),
-                    );
-                }
-            }
-
-            if editor.native_previews_enabled()
-                && focused
-                && !has_selection
-                && editor.composition.is_none()
-                && line == cursor.line
-                && shown_len == text.len()
-                && let Some(pair) = backspace_pair
-            {
-                hidden_backspace = HiddenBackspace::from_display(
-                    editor.revision,
-                    cursor,
-                    line_start,
-                    shown,
-                    &display,
-                    display_index,
-                    pair,
-                );
-            }
-
-            let checked_task_body = task_body_start.filter(|_| {
-                task_toggle
-                    .as_ref()
-                    .is_some_and(|toggle| !toggle.checked_after)
-            });
-            let row_font =
-                if displayed_heading.is_some() || (disclosure.is_some() && !source_summary) {
-                    base_font.clone().bold()
-                } else if code_literal {
-                    mono_font()
-                } else {
-                    base_font.clone()
-                };
-            let line_color = if quote_depth > 0 {
-                palette.quote_text
-            } else {
-                text_color(self.mode, text, base_color, palette)
-            };
-            let source_runs = if self.visual
-                && !line_block.is_some_and(|block| block.kind == blocks::BlockKind::Metadata)
-            {
-                visual_runs(
-                    shown,
-                    row_font.clone(),
-                    line_color,
-                    palette,
-                    checked_task_body,
-                    hidden_list_prefix.clone(),
-                    code_spans,
-                    &inline_styles,
-                )
-            } else {
-                vec![TextRun {
-                    len: shown.len(),
-                    font: base_font.clone(),
-                    color: line_color,
-                    ..TextRun::default()
-                }]
-            };
-            let runs = remap_text_runs_for_projection(
-                source_runs,
-                script_projection.as_ref(),
-                shown_len,
-                display.len(),
-            );
-            // Mark the exact display bytes after Markdown projections have
-            // hidden delimiters and remapped inline styles. A composition may
-            // start or end inside a style run or span several visual rows.
-            let display_marked = marked.as_ref().and_then(|range| {
-                let start = range.start.max(line_start);
-                let end = range.end.min(line_start + shown_len);
-                (start < end)
-                    .then(|| display_index(start - line_start)..display_index(end - line_start))
-            });
-            let runs = underline_composition(runs, display_marked);
-            let line_font_size = displayed_heading.map_or(font_size, |level| {
-                px(editor.typography.size * zorite_editor::prose::heading_scale(level))
-            });
-            let base_text_height = if displayed_heading.is_some() {
-                f32::from(line_font_size) * zorite_editor::prose::HEADING_LINE_RATIO
-            } else {
-                row_h
-            }
-            .min(row_height);
-            let shaped = window.text_system().shape_line(
-                SharedString::from(display),
-                line_font_size,
-                &runs,
-                None,
-            );
-            let media_slots = inline_previews
-                .iter()
-                .map(|(local, _, display, media)| {
-                    let width = if *display {
-                        // The centered raster owns this row's formula geometry.
-                        // Skip painting and wrapping the masked source spaces.
-                        0.
-                    } else {
-                        native_blocks::inline_math_display_size(
-                            media,
-                            editor.typography.size,
-                            text_width,
-                        )
-                        .0
-                    };
-                    (
-                        display_index(local.start)..display_index(local.end),
-                        px(width),
-                    )
-                })
-                .chain(image_previews.iter().map(|(local, _, _, width, _)| {
-                    (display_index(local.start)..display_index(local.end), *width)
-                }));
-            let scripts = script_projection
-                .as_ref()
-                .map_or_else(Vec::new, |projection| {
-                    projection.shape_scripts(&shaped, &runs, px(text_width), window)
-                });
-            let inline_math = InlineMathLine::new(&shaped, media_slots, scripts);
-            let prose = self.visual && !collapsed_surface && !code_literal;
-            let bidi_text = self.mode == Mode::Rich
-                && self.editable
-                && !collapsed_surface
-                && inline_math.is_none()
-                && shown_len == text.len()
-                && !shaped.text.is_ascii()
-                && zorite_markdown::syntax::contains_rtl(&shaped.text);
-            let wrap = if bidi_text {
-                native_wrap::NativeWrap::bidi(
-                    &shaped,
-                    px(text_width),
-                    window,
-                    cx,
-                    line_font_size,
-                    &runs,
-                )
-            } else if self.mode == Mode::Source
-                || (self.visual && !collapsed_surface && code_literal)
-            {
-                native_wrap::NativeWrap::source(
-                    &shaped,
-                    px(text_width),
-                    window,
-                    cx,
-                    line_font_size,
-                    &runs,
-                )
-            } else if prose {
-                let body = task_toggle
-                    .as_ref()
-                    .map(|task| task.marker_range.end - line_start)
-                    .or_else(|| {
-                        projected_list_prefix
-                            .filter(|list| !list.continuation)
-                            .map(|list| list.prefix_len)
-                    });
-                let hanging = body.map_or(px(0.), |body| shaped.x_for_index(display_index(body)));
-                native_wrap::NativeWrap::with_hanging(
-                    &shaped,
-                    inline_math.as_ref(),
-                    px(text_width),
-                    hanging,
-                )
-            } else {
-                None
-            };
-            let bidi_caret = bidi_text
-                .then(|| native_wrap::BidiCaretLayout::new(&shaped, wrap.as_ref()))
-                .flatten()
-                .map(Arc::new);
-            let wraps_prose = self.mode == Mode::Source
-                || (self.visual && !collapsed_surface && code_literal)
-                || prose
-                    && (wrap.is_some()
-                        || inline_math
-                            .as_ref()
-                            .map_or(shaped.width(), |math| math.width)
-                            <= px(text_width));
-            let scroll_x = if wraps_prose { 0. } else { scroll_x };
-            let text_height = if wrap.is_some() {
-                row_height
-            } else {
-                base_text_height
-            };
-            // Painting decides whether a row visually contains whitespace.
-            // This is not the CommonMark blankness used by structural proofs.
-            let prose_blank =
-                self.visual && !collapsed_surface && !code_literal && text.trim().is_empty();
-            let caret_height = if prose_blank && wrap.is_none() {
-                let desired = f32::from(font_size) * zorite_editor::prose::BODY_LINE_RATIO;
-                // A paragraph-break row is often only the margin itself
-                // (1.15em after body text, or a heading's smaller bottom
-                // margin). Keep a body-height caret when a run of blank rows
-                // supplies the room, but fit it into the real whitespace
-                // before the next nonblank row so it cannot paint over a
-                // heading, paragraph, or table surface.
-                let layout = editor.native_blocks.layout();
-                let available = layout.row_of_line(line).map_or(row_height, |row| {
-                    let mut available = layout.height(row).max(1.);
-                    let mut next = row + 1;
-                    while available < desired && next < layout.row_count() {
-                        let Some(next_line) = layout.line_at(next) else {
-                            break;
-                        };
-                        // UI spacing follows visual whitespace, including
-                        // rows that are Markdown paragraph content.
-                        let next_blank = doc.line(next_line).trim().is_empty()
-                            && !editor
-                                .blocks
-                                .block_at_line(next_line)
-                                .is_some_and(|block| block.kind.is_code());
-                        if !next_blank {
-                            break;
-                        }
-                        available += layout.height(next);
-                        next += 1;
-                    }
-                    available
-                });
-                desired.min(available)
-            } else {
-                text_height
-            };
-            let caption = preview_surface.and_then(|block| {
-                let alt = block.image_caption()?;
-                block.media()?;
-                shape_image_caption(
-                    window,
-                    alt,
-                    &base_font,
-                    palette.secondary,
-                    font_size,
-                    px(text_width),
-                )
-            });
-            let caption_extra = caption.as_ref().map_or(0., |(text, line_height)| {
-                4. + f32::from(*line_height) * (text.wrap_boundaries().len() + 1) as f32
-            });
-            let extra = caption_extra
-                + wrap
-                    .as_ref()
-                    .map_or(0., |wrap| text_height * (wrap.len() - 1) as f32);
-            if self.mode != Mode::Source && (extra - previous_extra).abs() >= 0.01 {
-                let delta = extra - previous_extra;
-                wrap_delta += delta;
-                // Use the row's position before this frame's measurements.
-                // Changes above the viewport contribute in full, and changes
-                // to the anchor row preserve its intra-row fraction.
-                let fraction = (-render_row.top / measured_height).clamp(0., 1.);
-                viewport_wrap_delta += fraction * delta;
-                wrap_updates.push((line, extra));
-            }
-            let row_height = row_height + extra;
-            if let Some(block) = code_block {
-                let top_radius = if line == block.lines.start {
-                    px(6.)
-                } else {
-                    px(0.)
-                };
-                let bottom_radius = if line + 1 == block.lines.end {
-                    px(6.)
-                } else {
-                    px(0.)
-                };
-                surfaces.push(
-                    fill(
-                        Bounds::new(
-                            point(px(text_left - 8.), bounds.top() + px(PAD_Y + top)),
-                            size(px(text_width + 16.), px(row_height)),
-                        ),
-                        palette.code_block_bg,
-                    )
-                    .corner_radii(Corners {
-                        top_left: top_radius,
-                        top_right: top_radius,
-                        bottom_left: bottom_radius,
-                        bottom_right: bottom_radius,
-                    }),
-                );
-            }
-            if let Some((target, language)) = code_header
-                && wrap.is_none()
-            {
-                let height = px(18.).min(px(row_height));
-                let pad = px(6.);
-                let gap = px(4.);
-                let right = px(text_left + text_width - 8.).min(bounds.right() - px(4.));
-                let left = (px(text_left + row_inset - scroll_x) + shaped.width() + px(8.))
-                    .max(bounds.left() + px(4.));
-                let available = right - left;
-                let y = bounds.top() + px(PAD_Y + top) + (px(row_height) - height) * 0.5;
-                // While the raw fence is revealed, the controls may use only
-                // unoccupied space. Never add a hit over editable glyphs.
-                if available >= px(94.)
-                    && height >= px(12.)
-                    && y >= bounds.top()
-                    && y + height <= bounds.bottom()
-                {
-                    let shape = |window: &mut Window, text: &str, max: Pixels| {
-                        shape_preview_cell(
-                            window,
-                            text,
-                            base_font.clone(),
-                            palette.secondary,
-                            px(11.),
-                            Some(max - pad * 2.),
-                        )
-                    };
-                    let copy_limit = (available * 0.48).min(px(72.));
-                    let copy_label = shape(window, tr!("复制", "Copy"), copy_limit);
-                    let copied_label = shape(window, tr!("已复制", "Copied"), copy_limit);
-                    let copy_width =
-                        (copy_label.width().max(copied_label.width()) + pad * 2.).min(copy_limit);
-                    let name = language.map_or(tr!("纯文本", "Plain Text"), |language| {
-                        crate::rendering::code_language_name(language)
-                    });
-                    let limit = (available - copy_width - gap).min(px(134.));
-                    let language_label = shape(window, &format!("{name} ▾"), limit);
-                    let language_width = (language_label.width() + pad * 2.).min(limit);
-                    let copy = Bounds::new(point(right - copy_width, y), size(copy_width, height));
-                    let language = Bounds::new(
-                        point(copy.left() - gap - language_width, y),
-                        size(language_width, height),
-                    );
-                    let copy_label = if editor.copied_code_card == Some(target) {
-                        copied_label
-                    } else {
-                        copy_label
-                    };
-                    for (button, label) in [(language, language_label), (copy, copy_label)] {
-                        surfaces.push(fill(button, palette.code_inline_bg).corner_radii(px(4.)));
-                        surface_text.push(PreviewText {
-                            clip: Some(button),
-                            origin: button.origin + point(pad, px(0.)),
-                            shaped: label,
-                            line_height: height,
-                            align: TextAlign::Left,
-                            align_width: None,
-                        });
-                    }
-                    code_cards.push(code_card::Buttons {
-                        target,
-                        language,
-                        copy,
-                    });
-                }
-            }
             let text_top = top + (row_height - extra - text_height) * 0.5;
             if let Some(callout) = folded_callout {
                 let bounds_left = px(text_left - callout_inset - scroll_x);
@@ -15669,7 +12883,7 @@ impl Element for SourceElement {
             let list_marker = projected_list_prefix
                 .filter(|prefix| prefix.number.is_none() && !prefix.continuation)
                 .map(|prefix| {
-                    let geometry = zorite_editor::list_marker::unordered_marker_geometry(
+                    let geometry = list_marker::unordered_marker_geometry(
                         prefix.depth,
                         editor.typography.size,
                     );
@@ -15805,991 +13019,46 @@ impl Element for SourceElement {
             });
 
             if let Some(block) = preview_surface {
-                let table = block.kind == native_blocks::VisualKind::Table;
-                let surface_top = bounds.top() + px(PAD_Y + top);
-                let body_width = text_width;
-                let body_height = if table {
-                    row_height
-                } else {
-                    block
-                        .preview_body_height(editor.typography.size, body_width)
-                        .min(row_height)
+                let input = VisualSurfaceInput {
+                    block,
+                    editor,
+                    window: &mut *window,
+                    cx: &*cx,
+                    doc,
+                    bounds,
+                    palette,
+                    base_font: &base_font,
+                    font_size,
+                    line_block,
+                    caption,
+                    top,
+                    row_height,
+                    text_left,
+                    text_width,
+                    cursor,
+                    full_visual_selection,
+                    selection_color,
+                    editable: self.editable,
                 };
-                if block.kind.is_diagram() {
-                    surfaces.push(
-                        fill(
-                            Bounds::new(
-                                point(px(text_left), surface_top),
-                                size(px(body_width), px(body_height)),
-                            ),
-                            palette.code_block_bg,
-                        )
-                        .corner_radii(px(8.)),
-                    );
-                }
-
-                match block.kind {
-                    native_blocks::VisualKind::Metadata => {
-                        surfaces.push(
-                            fill(
-                                Bounds::new(
-                                    point(px(text_left - 8.), surface_top),
-                                    size(px(body_width + 16.), px(body_height)),
-                                ),
-                                palette.code_block_bg,
-                            )
-                            .corner_radii(px(6.)),
-                        );
-                        let label = shape_preview_cell(
-                            window,
-                            &block.label,
-                            base_font.clone(),
-                            palette.secondary,
-                            font_size,
-                            Some(px(body_width)),
-                        );
-                        surface_text.push(PreviewText {
-                            clip: None,
-                            origin: point(px(text_left), surface_top),
-                            shaped: label,
-                            line_height: px(body_height),
-                            align: TextAlign::Left,
-                            align_width: None,
-                        });
-                    }
-                    native_blocks::VisualKind::Table => {
-                        let fallback = native_blocks::PreviewTable {
-                            columns: 1,
-                            alignments: vec![native_blocks::CellAlignment::Left],
-                            column_units: vec![1.],
-                            rows: Vec::new(),
-                        };
-                        let active = editor
-                            .active_table
-                            .as_ref()
-                            .filter(|table| table.block_id == block.block_id);
-                        let table = active
-                            .map(|table| table.table.as_ref())
-                            .or_else(|| block.table())
-                            .unwrap_or(&fallback);
-                        if active.is_none() && block.table().is_none() {
-                            let run = TextRun {
-                                len: tr!("正在解析表格…", "Parsing table…").len(),
-                                font: base_font.clone(),
-                                color: palette.secondary,
-                                background_color: None,
-                                underline: None,
-                                strikethrough: None,
-                            };
-                            surface_text.push(PreviewText {
-                                clip: None,
-                                origin: point(px(text_left + 8.), surface_top + px(6.)),
-                                shaped: window.text_system().shape_line(
-                                    SharedString::from(tr!("正在解析表格…", "Parsing table…")),
-                                    px((editor.typography.size * 0.86).max(10.)),
-                                    &[run],
-                                    None,
-                                ),
-                                line_height: px(20.),
-                                align: TextAlign::Left,
-                                align_width: None,
-                            });
-                        } else if table.row_count() == 0 {
-                            let label = tr!(
-                                "表格无法解析，请切换到源码模式",
-                                "The table couldn't be parsed. Switch to Source mode."
-                            );
-                            let run = TextRun {
-                                len: label.len(),
-                                font: base_font.clone(),
-                                color: palette.error_text,
-                                background_color: None,
-                                underline: None,
-                                strikethrough: None,
-                            };
-                            surface_text.push(PreviewText {
-                                clip: None,
-                                origin: point(px(text_left + 8.), surface_top + px(6.)),
-                                shaped: window.text_system().shape_line(
-                                    SharedString::from(label),
-                                    px((editor.typography.size * 0.86).max(10.)),
-                                    &[run],
-                                    None,
-                                ),
-                                line_height: px(20.),
-                                align: TextAlign::Left,
-                                align_width: None,
-                            });
-                        }
-                        let columns = table.columns.max(1);
-                        let target = table_chrome::Target {
-                            block: block.block_id,
-                            header: block.lines.start,
-                            revision: editor.revision,
-                        };
-                        let metadata = &block.table_metadata;
-                        let widths = editor
-                            .native_table_resize
-                            .as_ref()
-                            .filter(|drag| drag.target == target)
-                            .map(|drag| drag.widths.clone())
-                            .unwrap_or_else(|| {
-                                metadata.column_widths(
-                                    &table.column_units,
-                                    editor.typography.size,
-                                    body_width,
-                                )
-                            });
-                        let table_width: f32 = widths.iter().sum();
-                        let horizontal = editor
-                            .table_horizontal_scroll
-                            .offset(target.header)
-                            .clamp(0., (table_width - body_width).max(0.));
-                        let table_left = px(text_left - horizontal);
-                        let mut cursor_x = table_left;
-                        let column_layout = widths
-                            .iter()
-                            .copied()
-                            .map(|width| {
-                                let column = (cursor_x, width);
-                                cursor_x += px(width);
-                                column
-                            })
-                            .collect::<Vec<_>>();
-                        let table_line_height = editor.typography.size * prose::TABLE_LINE_RATIO;
-                        let default_row_px =
-                            native_blocks::table_row_height(editor.typography.size);
-                        let cached_heights = editor
-                            .native_blocks
-                            .table_row_heights(block.block_id)
-                            .filter(|heights| heights.len() == table.row_count());
-                        let row_top = |row| {
-                            cached_heights
-                                .map_or(row as f32 * default_row_px, |heights| heights.top(row))
-                        };
-                        let row_at = |y: f32| {
-                            cached_heights
-                                .map_or((y.max(0.) / default_row_px).floor() as usize, |heights| {
-                                    heights.row_at(y)
-                                })
-                                .min(table.row_count())
-                        };
-                        let horizontal_overflow = table_width > body_width + 0.5;
-                        let table_bottom = surface_top + px(row_top(table.row_count()));
-                        let strip_height = if horizontal_overflow
-                            && bounds.size.height >= px(scrollbar::TABLE_SCROLL_STRIP_HEIGHT + 1.)
-                        {
-                            scrollbar::TABLE_SCROLL_STRIP_HEIGHT
-                        } else {
-                            0.
-                        };
-                        let strip_sticks =
-                            strip_height > 0. && table_bottom + px(strip_height) > bounds.bottom();
-                        let strip = (strip_height > 0.).then(|| {
-                            let top = if strip_sticks {
-                                bounds.bottom() - px(strip_height)
-                            } else {
-                                table_bottom
-                            };
-                            Bounds::new(
-                                point(px(text_left), top),
-                                size(px(body_width), px(strip_height)),
-                            )
-                            .intersect(&bounds)
-                        });
-                        let grid_bottom = strip.map_or(bounds.bottom(), |strip| strip.top());
-                        let table_clip = Bounds::new(
-                            point(px(text_left), bounds.top()),
-                            size(px(body_width), (grid_bottom - bounds.top()).max(px(0.))),
-                        );
-                        let mut table_row_heights = Vec::new();
-                        let local_top = f32::from(bounds.top() - surface_top);
-                        let anchor_row = row_at(local_top);
-                        let first_row = row_at(local_top - default_row_px * 2.);
-                        let last_row =
-                            row_at(f32::from(grid_bottom - surface_top) + default_row_px * 2.)
-                                .saturating_add(1)
-                                .min(table.row_count());
-                        let mut table_y = surface_top + px(row_top(first_row));
-                        let painted_top = table_y;
-                        for row_index in first_row..last_row {
-                            let row = &table.rows[row_index];
-                            let y = table_y;
-                            let mut row_px = default_row_px;
-                            let mut cell_paints = Vec::new();
-                            let mut screen_cells = Vec::new();
-                            let style = metadata.style;
-                            let shaded = match style {
-                                table_chrome::TableStyle::Header => row.header,
-                                table_chrome::TableStyle::Striped => {
-                                    !row.header && row_index % 2 == 0
-                                }
-                                _ => false,
-                            };
-                            let background = if shaded {
-                                palette.table_header_bg
-                            } else {
-                                palette.table_row_bg
-                            };
-                            for (column, &(x, cell_width)) in
-                                column_layout.iter().enumerate().take(columns)
-                            {
-                                let selected = active.is_some_and(|table| {
-                                    table.selected_row == row_index
-                                        && table.selected_column == column
-                                });
-                                screen_cells.push((x, cell_width, selected));
-                                let source_line = block.lines.start + row.line_offset;
-                                let line_start = doc.line_byte_start(source_line);
-                                let local_cell =
-                                    row.cells.get(column).cloned().unwrap_or_else(|| {
-                                        let at = doc.line(source_line).trim_ascii_end().len();
-                                        at..at
-                                    });
-                                let cell_range =
-                                    (line_start + local_cell.start)..(line_start + local_cell.end);
-                                let value = doc.text_between(
-                                    doc.pos_of_byte(cell_range.start),
-                                    doc.pos_of_byte(cell_range.end),
-                                );
-                                let color = if row.header {
-                                    palette.table_header_text
-                                } else {
-                                    palette.table_body_text
-                                };
-                                let font_size = px(prose::table_font_size(editor.typography.size));
-                                let shown_len = shape_prefix_len(&value);
-                                let shown_value = &value[..shown_len];
-                                let mut inline_styles = Vec::new();
-                                let projection = (!selected)
-                                    .then(|| {
-                                        let inline = native_markup::inline_projection(
-                                            shown_value,
-                                            |_| false,
-                                            None,
-                                            true,
-                                            editor.html_image_preview_enabled.get(),
-                                        );
-                                        inline_styles = inline.styles;
-                                        let scripts = html_scripts::project_line(
-                                            shown_value,
-                                            0,
-                                            usize::MAX,
-                                            None,
-                                            editor.html_image_preview_enabled.get(),
-                                            false,
-                                            [],
-                                        );
-                                        match scripts {
-                                            Some(scripts) => {
-                                                Some(scripts.omitting(shown_value, inline.hidden))
-                                            }
-                                            None => html_scripts::project_with_hidden(
-                                                shown_value,
-                                                inline.hidden,
-                                            ),
-                                        }
-                                    })
-                                    .flatten();
-                                let display = projection
-                                    .as_ref()
-                                    .map_or(shown_value, |projection| projection.display());
-                                let display_index = |local| {
-                                    projection
-                                        .as_ref()
-                                        .map_or(local, |projection| projection.display_index(local))
-                                };
-                                let block_spans = line_block
-                                    .map_or(&[][..], |parsed| parsed.inline_maths.as_slice());
-                                let span_start = block_spans.partition_point(|span| {
-                                    span.source_range.start < cell_range.start
-                                });
-                                let mut media_spans = block_spans[span_start..]
-                                    .iter()
-                                    .take_while(|span| span.source_range.start < cell_range.end)
-                                    .filter_map(|span| {
-                                        let end =
-                                            span.source_range.end.checked_sub(cell_range.start)?;
-                                        if selected || end > shown_len {
-                                            return None;
-                                        }
-                                        let start = span.source_range.start - cell_range.start;
-                                        let media =
-                                            editor.native_blocks.inline_math(&span.latex)?;
-                                        let (width, height) =
-                                            native_blocks::paragraph_display_math_size(
-                                                media,
-                                                f32::from(font_size),
-                                                (cell_width - prose::TABLE_CELL_X * 2.).max(1.),
-                                                default_row_px - 4.,
-                                            );
-                                        Some((start..end, px(width), px(height), media))
-                                    })
-                                    .collect::<Vec<_>>();
-                                if !selected && let Some(parsed) = line_block {
-                                    let images = &parsed.inline_images;
-                                    let first = images.partition_point(|span| {
-                                        span.source_range.start < cell_range.start
-                                    });
-                                    for span in images[first..]
-                                        .iter()
-                                        .take_while(|span| span.source_range.start < cell_range.end)
-                                    {
-                                        let start = span.source_range.start - cell_range.start;
-                                        let end = span.source_range.end - cell_range.start;
-                                        if end > shown_len {
-                                            continue;
-                                        }
-                                        if let Some(media) = editor
-                                            .native_blocks
-                                            .inline_image(&span.image.destination)
-                                        {
-                                            let (width, height) =
-                                                native_blocks::inline_image_display_size(
-                                                    media,
-                                                    span.image.width,
-                                                    (cell_width - prose::TABLE_CELL_X * 2.).max(1.),
-                                                    default_row_px - 4.,
-                                                );
-                                            media_spans.push((
-                                                start..end,
-                                                px(width),
-                                                px(height),
-                                                media,
-                                            ));
-                                        }
-                                    }
-                                    media_spans.sort_unstable_by_key(|(span, ..)| span.start);
-                                }
-                                let masked;
-                                let display = if media_spans.is_empty() {
-                                    display
-                                } else {
-                                    masked = mask_inline_math_previews(
-                                        display,
-                                        &display_index,
-                                        media_spans.iter().map(|(span, ..)| span.clone()),
-                                    );
-                                    &masked
-                                };
-                                let cell_font = if row.header {
-                                    base_font.clone().bold()
-                                } else {
-                                    base_font.clone()
-                                };
-                                let mut runs = native_table_runs(
-                                    display.len(),
-                                    &display_index,
-                                    &cell_font,
-                                    color,
-                                    palette,
-                                    &inline_styles,
-                                );
-                                if runs.is_empty() && !display.is_empty() {
-                                    runs.push(TextRun {
-                                        len: display.len(),
-                                        font: cell_font.clone(),
-                                        color,
-                                        ..TextRun::default()
-                                    });
-                                }
-                                let full_shaped = shape_preview_cell_with_runs(
-                                    window,
-                                    display,
-                                    cell_font.clone(),
-                                    color,
-                                    font_size,
-                                    None,
-                                    &runs,
-                                );
-                                let text_width =
-                                    px((cell_width - prose::TABLE_CELL_X * 2.).max(1.));
-                                let scripts =
-                                    projection.as_ref().map_or_else(Vec::new, |projection| {
-                                        projection.shape_scripts(
-                                            &full_shaped,
-                                            &runs,
-                                            text_width,
-                                            window,
-                                        )
-                                    });
-                                let inline_math = InlineMathLine::new(
-                                    &full_shaped,
-                                    media_spans.iter().map(|(span, width, ..)| {
-                                        (display_index(span.start)..display_index(span.end), *width)
-                                    }),
-                                    scripts,
-                                );
-                                let mut wrap = None;
-                                if !selected {
-                                    wrap = match inline_math.as_ref() {
-                                        Some(math) => native_wrap::NativeWrap::new(
-                                            &full_shaped,
-                                            Some(math),
-                                            text_width,
-                                        ),
-                                        None => native_wrap::NativeWrap::source(
-                                            &full_shaped,
-                                            text_width,
-                                            window,
-                                            cx,
-                                            font_size,
-                                            &runs,
-                                        ),
-                                    };
-                                    if let Some(wrap) = &wrap {
-                                        row_px = row_px.max(
-                                            wrap.len() as f32 * table_line_height
-                                                + prose::TABLE_CELL_Y * 2.
-                                                + 1.,
-                                        );
-                                    }
-                                }
-                                let shaped = if wrap.is_some()
-                                    || inline_math.is_some()
-                                    || selected
-                                    || full_shaped.width() <= text_width
-                                {
-                                    full_shaped.clone()
-                                } else {
-                                    shape_preview_cell_with_runs(
-                                        window,
-                                        display,
-                                        cell_font,
-                                        color,
-                                        font_size,
-                                        Some(text_width),
-                                        &runs,
-                                    )
-                                };
-                                let alignment = table
-                                    .alignments
-                                    .get(column)
-                                    .copied()
-                                    .unwrap_or(native_blocks::CellAlignment::Left);
-                                let caret_x =
-                                    selected.then(|| doc.byte_of(cursor)).and_then(|byte| {
-                                        cell_range
-                                            .contains(&byte)
-                                            .then_some(byte)
-                                            .or((byte == cell_range.end).then_some(byte))
-                                            .map(|byte| {
-                                                full_shaped.x_for_index(
-                                                    (byte - cell_range.start).min(shown_len),
-                                                )
-                                            })
-                                    });
-                                cell_paints.push((
-                                    column,
-                                    x,
-                                    cell_width,
-                                    cell_range,
-                                    shown_len,
-                                    projection,
-                                    full_shaped,
-                                    shaped,
-                                    inline_math,
-                                    wrap,
-                                    alignment,
-                                    caret_x,
-                                    media_spans,
-                                ));
-                            }
-
-                            let row_px = row_px.ceil();
-                            let old_height = cached_heights
-                                .map_or(default_row_px, |heights| heights.height(row_index));
-                            if (row_px - old_height).abs() > 0.01 {
-                                let delta = row_px - old_height;
-                                table_row_heights.push((row_index, row_px));
-                                wrap_delta += delta;
-                                if row_index < anchor_row {
-                                    viewport_wrap_delta += delta;
-                                }
-                            }
-                            table_y += px(row_px);
-                            if y > grid_bottom || y + px(row_px) < bounds.top() {
-                                continue;
-                            }
-                            let band = Bounds::new(
-                                point(px(text_left), y),
-                                size(px(body_width), px(row_px)),
-                            )
-                            .intersect(&table_clip);
-                            let row_bounds = Bounds::new(
-                                point(table_left, y),
-                                size(px(table_width), px(row_px)),
-                            )
-                            .intersect(&band);
-                            surfaces.push(fill(row_bounds, background));
-                            if full_visual_selection {
-                                quads.push(fill(row_bounds, selection_color));
-                            }
-                            let grid = palette.quote_border;
-                            let height = px(row_px);
-                            if style == table_chrome::TableStyle::Grid {
-                                for edge in [table_left, table_left + px(table_width - 1.)] {
-                                    let rule = Bounds::new(point(edge, y), size(px(1.), height))
-                                        .intersect(&band);
-                                    if rule.size.width > px(0.) {
-                                        surfaces.push(fill(rule, grid));
-                                    }
-                                }
-                                surfaces.push(fill(
-                                    Bounds::new(
-                                        point(row_bounds.left(), y + height - px(1.)),
-                                        size(row_bounds.size.width, px(1.)),
-                                    ),
-                                    grid,
-                                ));
-                                if row_index == 0 {
-                                    surfaces.push(fill(
-                                        Bounds::new(
-                                            point(row_bounds.left(), y),
-                                            size(row_bounds.size.width, px(1.)),
-                                        ),
-                                        grid,
-                                    ));
-                                }
-                            } else if row.header
-                                && matches!(
-                                    style,
-                                    table_chrome::TableStyle::Striped
-                                        | table_chrome::TableStyle::Minimal
-                                )
-                            {
-                                surfaces.push(fill(
-                                    Bounds::new(
-                                        point(row_bounds.left(), y + height - px(1.)),
-                                        size(row_bounds.size.width, px(1.)),
-                                    ),
-                                    grid,
-                                ));
-                            }
-                            for (column, (x, cell_width, selected)) in
-                                screen_cells.into_iter().enumerate()
-                            {
-                                let bounds =
-                                    Bounds::new(point(x, y), size(px(cell_width), px(row_px)))
-                                        .intersect(&band);
-                                if bounds.size.width <= px(0.) {
-                                    continue;
-                                }
-                                if selected {
-                                    surfaces.push(fill(bounds, palette.selection));
-                                    surfaces.push(
-                                        fill(bounds, rgba(0x00000000))
-                                            .border_widths(px(1.5))
-                                            .border_color(palette.accent),
-                                    );
-                                }
-                                if column > 0
-                                    && style == table_chrome::TableStyle::Grid
-                                    && x >= band.left()
-                                    && x < band.right()
-                                {
-                                    surfaces.push(fill(
-                                        Bounds::new(point(x, y), size(px(1.), px(row_px))),
-                                        grid,
-                                    ));
-                                }
-                            }
-                            for (
-                                column,
-                                x,
-                                cell_width,
-                                cell_range,
-                                shown_len,
-                                projection,
-                                full_shaped,
-                                shaped,
-                                inline_math,
-                                wrap,
-                                alignment,
-                                caret_x,
-                                media_spans,
-                            ) in cell_paints
-                            {
-                                let text_width =
-                                    px((cell_width - prose::TABLE_CELL_X * 2.).max(1.));
-                                let width = inline_math
-                                    .as_ref()
-                                    .map_or(shaped.width(), |math| math.width);
-                                let offset = if wrap.is_none() {
-                                    table_text_alignment(alignment, text_width, width)
-                                } else {
-                                    px(0.)
-                                };
-                                let shift = caret_x
-                                    .map_or(px(0.), |x| (x - text_width + px(2.)).max(px(0.)));
-                                let text_origin = point(
-                                    x + px(prose::TABLE_CELL_X) + offset - shift,
-                                    y + px(prose::TABLE_CELL_Y),
-                                );
-                                let cell_bounds =
-                                    Bounds::new(point(x, y), size(px(cell_width), px(row_px)))
-                                        .intersect(&band);
-                                if cell_bounds.size.width <= px(0.) {
-                                    continue;
-                                }
-                                let clip = Some(
-                                    Bounds::new(
-                                        point(x + px(prose::TABLE_CELL_X), y),
-                                        size(text_width, px(row_px)),
-                                    )
-                                    .intersect(&band),
-                                );
-                                let mut paint_text = |origin, shaped| {
-                                    surface_text.push(PreviewText {
-                                        clip,
-                                        origin,
-                                        shaped,
-                                        line_height: px(table_line_height),
-                                        align: TextAlign::Left,
-                                        align_width: None,
-                                    });
-                                };
-                                let row_shift = |row| {
-                                    wrap.as_ref().map_or(px(0.), |wrap| {
-                                        table_text_alignment(
-                                            alignment,
-                                            text_width,
-                                            table_wrap_width(
-                                                wrap,
-                                                &full_shaped,
-                                                inline_math.as_ref(),
-                                                row,
-                                            ),
-                                        )
-                                    })
-                                };
-                                if let Some(wrap) = &wrap {
-                                    for (row, left, part) in &wrap.pieces {
-                                        paint_text(
-                                            point(
-                                                text_origin.x + *left + row_shift(*row),
-                                                text_origin.y + px(*row as f32 * table_line_height),
-                                            ),
-                                            part.clone(),
-                                        );
-                                    }
-                                } else if let Some(math) = &inline_math {
-                                    for (_, left, part) in &math.pieces {
-                                        paint_text(
-                                            point(text_origin.x + *left, text_origin.y),
-                                            part.clone(),
-                                        );
-                                    }
-                                } else {
-                                    paint_text(text_origin, shaped);
-                                }
-                                if let Some(math) = &inline_math {
-                                    for (slot, script) in math.scripts() {
-                                        let row = wrap.as_ref().map_or(0, |wrap| {
-                                            wrap.row_for_index(slot.display.start)
-                                        });
-                                        let left = slot.left
-                                            - wrap
-                                                .as_ref()
-                                                .map_or(px(0.), |wrap| wrap.start(row).x)
-                                            + row_shift(row);
-                                        paint_text(
-                                            point(
-                                                text_origin.x + left,
-                                                text_origin.y
-                                                    + px(row as f32 * table_line_height)
-                                                    + script.top_offset,
-                                            ),
-                                            script.text.clone(),
-                                        );
-                                    }
-                                    for (span, width, height, media) in media_spans {
-                                        let display = projection
-                                            .as_ref()
-                                            .map_or(span.start, |p| p.display_index(span.start));
-                                        let row = wrap
-                                            .as_ref()
-                                            .map_or(0, |wrap| wrap.row_for_index(display));
-                                        let left = math.x_for_index(&full_shaped, display)
-                                            - wrap
-                                                .as_ref()
-                                                .map_or(px(0.), |wrap| wrap.start(row).x)
-                                            + row_shift(row);
-                                        let top = text_origin.y
-                                            + px(row as f32 * table_line_height)
-                                            + (px(table_line_height) - height) * 0.5;
-                                        let image_bounds = Bounds::new(
-                                            point(text_origin.x + left, top),
-                                            size(width, height),
-                                        );
-                                        images.push(NativeImageQuad {
-                                            bounds: image_bounds,
-                                            image: media.image.clone(),
-                                            clip,
-                                            corner_radius: px(0.),
-                                            selected: full_visual_selection,
-                                        });
-                                        let source_range = cell_range.start + span.start
-                                            ..cell_range.start + span.end;
-                                        if let Some(image) = line_block
-                                            .into_iter()
-                                            .flat_map(|parsed| parsed.inline_images.iter())
-                                            .find(|image| image.source_range == source_range)
-                                        {
-                                            inline_images.push(InlineImageHit {
-                                                range: image.source_range.clone(),
-                                                destination: image.image.destination.clone(),
-                                                bounds: image_bounds,
-                                                media: MediaBitmap {
-                                                    image: media.image.clone(),
-                                                    width: media.width,
-                                                    height: media.height,
-                                                },
-                                            });
-                                        }
-                                    }
-                                }
-                                if let Some(caret_x) = caret_x
-                                    && (band.left()..band.right())
-                                        .contains(&(text_origin.x + caret_x))
-                                {
-                                    table_caret_bounds = Some(Bounds::new(
-                                        point(text_origin.x + caret_x, text_origin.y),
-                                        size(px(2.), px(18.)),
-                                    ));
-                                }
-                                table_cells.push(TableCellHit {
-                                    block_id: block.block_id,
-                                    row: row_index,
-                                    column,
-                                    cell_range,
-                                    bounds: cell_bounds,
-                                    text_origin,
-                                    shaped: full_shaped,
-                                    inline_math,
-                                    wrap,
-                                    alignment,
-                                    text_width,
-                                    text_line_height: table_line_height,
-                                    projection,
-                                    shown_len,
-                                });
-                            }
-                        }
-                        if table_y > painted_top && !widths.is_empty() {
-                            let painted = Bounds::new(
-                                point(px(text_left), painted_top),
-                                size(px(body_width), table_y - painted_top),
-                            )
-                            .intersect(&table_clip);
-                            if painted.size.height > px(0.) {
-                                painted_tables.push(table_chrome::PaintedTable {
-                                    target,
-                                    bounds: painted,
-                                    scrollbar: strip.filter(|strip| strip.size.height > px(0.)),
-                                    widths,
-                                    scroll: horizontal,
-                                    can_resize: metadata.can_resize
-                                        && self.editable
-                                        && editor.composition.is_none(),
-                                });
-                            }
-                        }
-                        if !table_row_heights.is_empty() {
-                            table_height_updates.push((
-                                block.block_id,
-                                table.row_count(),
-                                table_row_heights,
-                            ));
-                        }
-                    }
-                    native_blocks::VisualKind::Image
-                    | native_blocks::VisualKind::Math
-                    | native_blocks::VisualKind::Mermaid
-                    | native_blocks::VisualKind::PlantUml
-                    | native_blocks::VisualKind::Markmap => {
-                        if let Some(media) = block.media() {
-                            let available_width = if block.kind.is_diagram() {
-                                body_width - 24.
-                            } else {
-                                body_width
-                            };
-                            let (draw_w, draw_h) = block
-                                .displayed_media_size(editor.typography.size, available_width)
-                                .unwrap_or((1., 1.));
-                            let is_image = block.kind == native_blocks::VisualKind::Image;
-                            let x = px(if is_image {
-                                text_left
-                            } else {
-                                text_left + (body_width - draw_w) * 0.5
-                            });
-                            let y = surface_top + (px(body_height) - px(draw_h)) * 0.5;
-                            let mut image_bounds =
-                                Bounds::new(point(x, y), size(px(draw_w), px(draw_h)));
-                            let mut resizing = false;
-                            if self.editable
-                                && editor.native_previews_enabled()
-                                && editor.composition.is_none()
-                                && let Some(indexed) = editor.blocks.block(block.block_id)
-                                && let blocks::BlockPayload::Image { image } = &indexed.payload
-                                && let Some(width_source) = &image.width_source
-                                && let Some((limit, aspect)) = block.image_resize_limits(body_width)
-                            {
-                                let max_width = limit
-                                    .min(f32::from(bounds.bottom() - y) / aspect)
-                                    .min(image_resize::MAX_WIDTH)
-                                    .floor();
-                                if max_width >= 1. {
-                                    let target = image_resize::Target {
-                                        block: block.block_id,
-                                        revision: editor.revision,
-                                        block_start: indexed.source_range.start,
-                                        width: width_source.clone(),
-                                    };
-                                    if let Some(width) = editor
-                                        .native_image_resize
-                                        .as_ref()
-                                        .filter(|resize| resize.target == target)
-                                        .and_then(|resize| resize.preview_width(max_width))
-                                    {
-                                        // Paint the bitmap already used by
-                                        // this block. The document and media
-                                        // layout stay fixed until release.
-                                        image_bounds = Bounds::new(
-                                            point(x, y),
-                                            size(px(width), px((width * aspect).max(1.))),
-                                        );
-                                        resizing = true;
-                                    }
-                                    image_grips.push(image_resize::Grip {
-                                        target,
-                                        image: image_bounds,
-                                        clip: bounds,
-                                        viewport: window.viewport_size(),
-                                        max_width,
-                                        aspect,
-                                    });
-                                }
-                            }
-                            if let Some(source) = block.image_source() {
-                                let mut range = block.source_range.clone();
-                                let markup = doc.text_between(
-                                    doc.pos_of_byte(range.start),
-                                    doc.pos_of_byte(range.end),
-                                );
-                                range.end =
-                                    range.start + markup.trim_end_matches(['\r', '\n']).len();
-                                if block.lines.len() == 1
-                                    && editor
-                                        .blocks
-                                        .block(block.block_id)
-                                        .is_some_and(|block| block.parent.is_some())
-                                    && let Some(start) = markup
-                                        .find("![")
-                                        .or_else(|| markup.to_ascii_lowercase().find("<img"))
-                                {
-                                    range.start += start;
-                                }
-                                block_images.push(NativeImageHit {
-                                    source: source.to_owned().into(),
-                                    range,
-                                    bounds: image_bounds,
-                                    media: Some(media.clone()),
-                                    block: true,
-                                });
-                            }
-                            if block.kind == native_blocks::VisualKind::Math {
-                                let raw = doc.text_between(
-                                    doc.pos_of_byte(block.source_range.start),
-                                    doc.pos_of_byte(block.source_range.end),
-                                );
-                                if let Some(open) = raw.find("$$")
-                                    && let Some(close) =
-                                        raw.rfind("$$").filter(|&close| close > open)
-                                {
-                                    inline_maths.push(InlineMathHit {
-                                        source_range: (block.source_range.start + open)
-                                            ..(block.source_range.start + close + 2),
-                                        bounds: image_bounds,
-                                    });
-                                }
-                            }
-                            let image_quad = NativeImageQuad {
-                                bounds: image_bounds,
-                                image: media.image.clone(),
-                                clip: None,
-                                corner_radius: px(if is_image {
-                                    prose::BLOCK_IMAGE_RADIUS
-                                } else {
-                                    0.
-                                }),
-                                selected: full_visual_selection,
-                            };
-                            if resizing {
-                                resize_preview = Some(image_quad);
-                            } else {
-                                images.push(image_quad);
-                            }
-                            if let Some((text, line_height)) = caption {
-                                image_captions.push(ImageCaption {
-                                    origin: point(
-                                        px(text_left) + (px(body_width) - text.width()) / 2.,
-                                        surface_top + px(body_height + 4.),
-                                    ),
-                                    line_height,
-                                    text,
-                                });
-                            }
-                        } else {
-                            let label = match block.kind {
-                                native_blocks::VisualKind::Mermaid
-                                | native_blocks::VisualKind::PlantUml
-                                | native_blocks::VisualKind::Markmap => {
-                                    trf!(
-                                        "正在绘制 {name}…",
-                                        "Rendering {name}…",
-                                        name = block.label
-                                    )
-                                }
-                                native_blocks::VisualKind::Math => {
-                                    tr!("正在排版公式…", "Typesetting formula…").into()
-                                }
-                                native_blocks::VisualKind::Image => {
-                                    trf!(
-                                        "正在载入图片：{name}",
-                                        "Loading image: {name}",
-                                        name = block.label
-                                    )
-                                }
-                                native_blocks::VisualKind::Table
-                                | native_blocks::VisualKind::Metadata => unreachable!(),
-                            };
-                            let run = TextRun {
-                                len: label.len(),
-                                font: base_font.clone(),
-                                color: palette.secondary,
-                                background_color: None,
-                                underline: None,
-                                strikethrough: None,
-                            };
-                            surface_text.push(PreviewText {
-                                clip: None,
-                                origin: point(px(text_left + 8.), surface_top + px(8.)),
-                                shaped: window.text_system().shape_line(
-                                    SharedString::from(label),
-                                    px((editor.typography.size * 0.82).max(10.)),
-                                    &[run],
-                                    None,
-                                ),
-                                line_height: px(20.),
-                                align: TextAlign::Left,
-                                align_width: None,
-                            });
-                        }
-                    }
-                }
+                let mut out = VisualSurfaceOutput::default();
+                paint_visual_surface(input, &mut out);
+                surfaces.extend(out.surfaces);
+                surface_text.extend(out.surface_text);
+                image_captions.extend(out.image_captions);
+                images.extend(out.images);
+                image_grips.extend(out.image_grips);
+                table_cells.extend(out.table_cells);
+                painted_tables.extend(out.painted_tables);
+                table_height_updates.extend(out.table_height_updates);
+                inline_maths.extend(out.inline_maths);
+                inline_images.extend(out.inline_images);
+                block_images.extend(out.block_images);
+                quads.extend(out.quads);
+                keep_last_some(&mut resize_preview, out.resize_preview);
+                keep_last_some(&mut table_caret_bounds, out.table_caret_bounds);
+                wrap_delta += out.wrap_delta;
+                viewport_wrap_delta += out.viewport_wrap_delta;
             }
-
             let row = ViewRow {
                 line,
                 top,
@@ -16811,6 +13080,14 @@ impl Element for SourceElement {
                 fold_marker,
                 list_marker,
                 collapsed_surface,
+                prose_links: prose_links
+                    .into_iter()
+                    .map(|link| MarkdownTarget {
+                        target: link.target,
+                        kind: link.kind,
+                        range: link.label,
+                    })
+                    .collect(),
             };
             if self.visual && !row.collapsed_surface {
                 // Inside the line loop, text_left already includes row_inset.
@@ -16819,14 +13096,7 @@ impl Element for SourceElement {
                     bounds.top() + px(PAD_Y + row.text_top),
                 );
                 let targets = editor.native_targets_on_line(line);
-                for target in targets
-                    .into_iter()
-                    .chain(prose_links.into_iter().map(|link| MarkdownTarget {
-                        target: link.target,
-                        kind: link.kind,
-                        range: link.label,
-                    }))
-                {
+                for target in targets.into_iter().chain(row.prose_links.iter().cloned()) {
                     let range = target.range.clone();
                     if native_markup::overlaps_revealed(&range, &revealed) {
                         continue;
@@ -16959,7 +13229,7 @@ impl Element for SourceElement {
         let visual_input =
             (self.mode == Mode::Rich && focused && rows.iter().any(|row| row.bidi_caret.is_some()))
                 .then_some((editor.revision, editor.anchor, cursor));
-        let _ = self.view.update(cx, |editor, cx| {
+        self.view.update(cx, |editor, cx| {
             editor.row_height = row_h;
             if !wrap_updates.is_empty() || !table_height_updates.is_empty() {
                 for (table, count, heights) in table_height_updates {
@@ -17035,7 +13305,7 @@ impl Element for SourceElement {
 
     fn paint(
         &mut self,
-        _id: Option<&GlobalElementId>,
+        id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         _state: &mut Self::RequestLayoutState,
@@ -17043,6 +13313,13 @@ impl Element for SourceElement {
         window: &mut Window,
         cx: &mut App,
     ) {
+        // `prepaint` has already materialized the AccessKit subtree and
+        // recorded the synthetic node ids. Attach the action listeners now so
+        // screen-reader selection, replacement and link/task activation reach
+        // the editor's shared transaction paths.
+        if let (Some(id), Some(snapshot)) = (id, prepaint.a11y.as_ref()) {
+            accessibility::register_actions(&self.view, accesskit_node_id(id), snapshot, window);
+        }
         for hitbox in &prepaint.pointer_controls {
             window.set_cursor_style(CursorStyle::PointingHand, hitbox);
         }
@@ -17095,7 +13372,7 @@ impl Element for SourceElement {
                 (editor.scroll_x, editor.content_metrics(bounds).0)
             };
             for marker in prepaint.folds.drain(..) {
-                zorite_editor::icon::paint_filled_disclosure(
+                icon::paint_filled_disclosure(
                     window,
                     marker.bounds,
                     !marker.folded,
@@ -17186,12 +13463,7 @@ impl Element for SourceElement {
                             .corner_radii(px(4.)),
                     );
                     if checkbox.checked {
-                        zorite_editor::icon::paint_check(
-                            window,
-                            checkbox.bounds,
-                            1.4,
-                            palette.checkbox_mark,
-                        );
+                        icon::paint_check(window, checkbox.bounds, 1.4, palette.checkbox_mark);
                     }
                 }
             }
@@ -17554,16 +13826,28 @@ struct RunStyle {
     background: Option<gpui::Hsla>,
 }
 
-fn visual_runs(
-    shown: &str,
+struct VisualRunInput<'a> {
+    shown: &'a str,
     font: gpui::Font,
     color: gpui::Hsla,
     palette: DocumentPalette,
     checked_task_body: Option<usize>,
     hidden_list_prefix: Option<Range<usize>>,
-    code_spans: Option<&[CodeSpan]>,
-    inline_styles: &[(Range<usize>, native_markup::InlineStyle)],
-) -> Vec<TextRun> {
+    code_spans: Option<&'a [CodeSpan]>,
+    inline_styles: &'a [(Range<usize>, native_markup::InlineStyle)],
+}
+
+fn visual_runs(input: VisualRunInput<'_>) -> Vec<TextRun> {
+    let VisualRunInput {
+        shown,
+        font,
+        color,
+        palette,
+        checked_task_body,
+        hidden_list_prefix,
+        code_spans,
+        inline_styles,
+    } = input;
     if shown.is_empty() {
         return vec![TextRun {
             len: 0,
@@ -17896,17 +14180,139 @@ fn text_color(mode: Mode, line: &str, base: gpui::Hsla, palette: DocumentPalette
     }
 }
 
-fn find_ranges(text: &str, query: &str) -> Vec<Range<usize>> {
+/// Options for the literal source find engine.
+///
+/// Regex search is deliberately absent: it would need a new dependency and a
+/// pattern compiler, so the engine only offers case and whole-word matching.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FindOptions {
+    /// Compare case-sensitively. Case-insensitive matching lowercases both
+    /// sides one character at a time (not full Unicode case folding) and always
+    /// reports ranges in the original byte offsets.
+    pub(crate) case_sensitive: bool,
+    /// Only report a match when the characters immediately before and after
+    /// it are not Unicode letters, digits, or underscores.
+    pub(crate) whole_word: bool,
+}
+
+impl Default for FindOptions {
+    /// Match the historical `find_ranges` behavior: case-sensitive and not
+    /// restricted to whole words.
+    fn default() -> Self {
+        Self {
+            case_sensitive: true,
+            whole_word: false,
+        }
+    }
+}
+
+pub(crate) fn find_ranges_with_options(
+    text: &str,
+    query: &str,
+    options: FindOptions,
+) -> Vec<Range<usize>> {
     if query.is_empty() {
         return Vec::new();
     }
-    text.match_indices(query)
-        .map(|(start, matched)| start..start + matched.len())
-        .collect()
+    let mut ranges = if options.case_sensitive {
+        text.match_indices(query)
+            .map(|(start, matched)| start..start + matched.len())
+            .collect()
+    } else {
+        case_insensitive_ranges(text, query)
+    };
+    if options.whole_word {
+        ranges.retain(|range| is_whole_word(text, range));
+    }
+    ranges
 }
 
-fn replace_all_text(text: &str, query: &str, replacement: &str) -> (String, usize) {
-    let ranges = find_ranges(text, query);
+/// Find `query` case-insensitively while mapping every folded match back to the
+/// original text's byte offsets.
+fn case_insensitive_ranges(text: &str, query: &str) -> Vec<Range<usize>> {
+    let folded_query = fold_for_search(query);
+    if folded_query.is_empty() {
+        return Vec::new();
+    }
+    let (folded_text, starts, ends) = fold_with_original_offsets(text);
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    for (start, matched) in folded_text.match_indices(&folded_query) {
+        let range = starts[start]..ends[start + matched.len()];
+        if range.is_empty() {
+            continue;
+        }
+        // Lowercasing one source character can expand to several folded
+        // characters, so distinct folded matches may collapse onto the same
+        // source range. Keep the result ordered and non-overlapping.
+        if ranges.last().is_some_and(|last| range.start < last.end) {
+            continue;
+        }
+        ranges.push(range);
+    }
+    ranges
+}
+
+/// Lowercase `text` the same way [`fold_with_original_offsets`] folds the
+/// haystack: one character at a time.
+///
+/// `str::to_lowercase` applies context-sensitive rules over the whole string
+/// (for example Greek final sigma), which would fold a query differently from
+/// the per-character haystack. Folding both sides the same way keeps matches
+/// consistent. This is lowercase folding, not full Unicode case folding, so
+/// expansions such as `ß`/`SS` and `İ`/`istanbul` still do not match.
+fn fold_for_search(text: &str) -> String {
+    text.chars().flat_map(char::to_lowercase).collect()
+}
+
+/// Lowercase `text` and return, for every folded byte boundary, the original
+/// byte offset to use as a match start and as a match end.
+///
+/// A folded boundary that falls inside one source character's lowercase
+/// expansion rounds down to that character's start for `starts` and up to its
+/// end for `ends`, so callers never slice the original text mid-character.
+fn fold_with_original_offsets(text: &str) -> (String, Vec<usize>, Vec<usize>) {
+    let mut folded = String::with_capacity(text.len());
+    let mut starts = Vec::with_capacity(text.len() + 1);
+    let mut ends = Vec::with_capacity(text.len() + 1);
+    starts.push(0);
+    ends.push(0);
+    for (offset, character) in text.char_indices() {
+        let character_end = offset + character.len_utf8();
+        let lowered: String = character.to_lowercase().collect();
+        if lowered.is_empty() {
+            continue;
+        }
+        folded.push_str(&lowered);
+        let bytes = lowered.len();
+        for boundary in 0..bytes {
+            if boundary + 1 == bytes {
+                starts.push(character_end);
+            } else {
+                starts.push(offset);
+            }
+            ends.push(character_end);
+        }
+    }
+    (folded, starts, ends)
+}
+
+fn is_word_character(character: char) -> bool {
+    character.is_alphanumeric() || character == '_'
+}
+
+fn is_whole_word(text: &str, range: &Range<usize>) -> bool {
+    let before = text[..range.start].chars().next_back();
+    let after = text[range.end..].chars().next();
+    !before.is_some_and(is_word_character) && !after.is_some_and(is_word_character)
+}
+
+fn replace_all_text(
+    text: &str,
+    query: &str,
+    replacement: &str,
+    options: FindOptions,
+) -> (String, usize) {
+    let ranges = find_ranges_with_options(text, query, options);
     if ranges.is_empty() {
         return (text.to_owned(), 0);
     }
@@ -18155,25 +14561,137 @@ fn table_range_at(text: &str, offset: usize) -> Option<Range<usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{ClipboardString, Entity, ExternalPaths, Modifiers, TestAppContext, VisualContext};
+    use gpui::{
+        ClipboardString, Entity, ExternalPaths, Modifiers, ScrollDelta, TestAppContext,
+        VisualContext,
+    };
 
     #[test]
     fn editor_labels_follow_the_ui_language() {
         crate::i18n::with_lang(crate::i18n::Lang::ZhHans, || {
             let labels = editor_labels();
-            assert_eq!(labels.cut.as_ref(), "剪切");
+            assert_eq!(labels.text.as_ref(), "正文");
             assert_eq!(labels.heading_2.as_ref(), "二级标题");
             assert_eq!(labels.math_block.as_ref(), "公式块");
+            assert_eq!(turn_into::Kind::Bullet.label(&labels).as_ref(), "无序列表");
         });
         crate::i18n::with_lang(crate::i18n::Lang::En, || {
             let labels = editor_labels();
-            assert_eq!(labels.cut.as_ref(), "Cut");
+            assert_eq!(labels.text.as_ref(), "Text");
             assert_eq!(labels.heading_2.as_ref(), "Heading 2");
             assert_eq!(labels.math_block.as_ref(), "Math Block");
+            // Headings 4-6 are not host-injectable labels; `Kind::label`
+            // derives them from `tr!` directly.
             assert_eq!(
-                labels.open_table_cell_editor.as_deref(),
-                Some("Open Table Editor…")
+                turn_into::Kind::Heading(4).label(&labels).as_ref(),
+                "Heading 4"
             );
+        });
+    }
+
+    #[test]
+    fn keep_last_some_preserves_the_latest_optional_surface_output() {
+        let mut resize_preview = None;
+        keep_last_some(&mut resize_preview, None);
+        assert_eq!(resize_preview, None);
+        keep_last_some(&mut resize_preview, Some(7u8));
+        keep_last_some(&mut resize_preview, None);
+        assert_eq!(resize_preview, Some(7));
+        keep_last_some(&mut resize_preview, Some(9u8));
+        assert_eq!(resize_preview, Some(9));
+
+        let mut table_caret_bounds = None;
+        keep_last_some(&mut table_caret_bounds, Some("active table"));
+        keep_last_some(&mut table_caret_bounds, None);
+        assert_eq!(table_caret_bounds, Some("active table"));
+    }
+
+    struct InsertTableRootProbe {
+        editor: Entity<Editor>,
+        inserts: Rc<Cell<usize>>,
+    }
+
+    impl Render for InsertTableRootProbe {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .key_context("Inkling")
+                .size_full()
+                .on_action(
+                    cx.listener(|this, _: &crate::actions::InsertTable, window, cx| {
+                        this.inserts.set(this.inserts.get() + 1);
+                        let editor = this.editor.clone();
+                        editor.update(cx, |editor, cx| editor.insert_table(1, 2, window, cx));
+                    }),
+                )
+                .child(self.editor.clone())
+        }
+    }
+
+    #[test]
+    fn root_insert_table_binding_is_not_shadowed_by_the_editor_context() {
+        let mut app = TestAppContext::single();
+        app.update(|cx| {
+            bind_keys(cx);
+            cx.bind_keys([gpui::KeyBinding::new(
+                "cmd-alt-t",
+                crate::actions::InsertTable,
+                Some("Inkling"),
+            )]);
+        });
+        let inserts = Rc::new(Cell::new(0));
+        let count = inserts.clone();
+        let (view, cx) = app.add_window_view(move |window, cx| {
+            let editor = cx.new(|cx| Editor::new(window, cx));
+            InsertTableRootProbe {
+                editor,
+                inserts: count,
+            }
+        });
+        cx.update_window_entity(&view, |probe, window, cx| {
+            window.activate_window();
+            let editor = probe.editor.clone();
+            editor.update(cx, |editor, cx| {
+                editor.load(String::new(), window, cx);
+            });
+            let focus = editor.read(cx).focus_handle.clone();
+            focus.focus(window, cx);
+        });
+        draw(cx);
+        cx.simulate_keystrokes("cmd-alt-t");
+        draw(cx);
+        assert_eq!(
+            inserts.get(),
+            1,
+            "the Inkling root must receive InsertTable"
+        );
+        view.read_with(&cx.cx, |probe, cx| {
+            assert_eq!(probe.editor.read(cx).text(cx), markdown_table(1, 2));
+        });
+    }
+
+    #[test]
+    fn legacy_editor_insert_table_action_matches_the_menu_dimensions() {
+        let mut app = TestAppContext::single();
+        app.update(|cx| {
+            bind_keys(cx);
+            bind_menu_action_keys(cx);
+            cx.bind_keys([gpui::KeyBinding::new(
+                "cmd-alt-t",
+                crate::actions::InsertTable,
+                Some("Inkling"),
+            )]);
+        });
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            window.activate_window();
+            editor.load(String::new(), window, cx);
+            editor.focus_handle.focus(window, cx);
+        });
+        draw(cx);
+        cx.simulate_keystrokes("cmd-alt-t");
+        draw(cx);
+        view.read_with(&cx.cx, |editor, cx| {
+            assert_eq!(editor.text(cx), markdown_table(1, 2));
         });
     }
 
@@ -18182,16 +14700,16 @@ mod tests {
         let source = "~过期 scenarioSet暂时下个周期清理（过期9.5KW，共1.6亿）~";
         let styles = native_markup::inline_projection(source, |_| false, None, false, false).styles;
         let palette = DocumentPalette::for_dark(true);
-        let runs = visual_runs(
-            source,
-            font("Helvetica"),
-            gpui::Hsla::default(),
+        let runs = visual_runs(VisualRunInput {
+            shown: source,
+            font: font("Helvetica"),
+            color: gpui::Hsla::default(),
             palette,
-            None,
-            None,
-            None,
-            &styles,
-        );
+            checked_task_body: None,
+            hidden_list_prefix: None,
+            code_spans: None,
+            inline_styles: &styles,
+        });
         let strike = runs
             .iter()
             .find_map(|run| run.strikethrough)
@@ -18205,16 +14723,16 @@ mod tests {
         let styles = native_markup::inline_projection(source, |_| false, None, false, false).styles;
         let palette = DocumentPalette::for_dark(true);
         let base_color = palette.body;
-        let runs = visual_runs(
-            source,
-            font("Helvetica"),
-            base_color,
+        let runs = visual_runs(VisualRunInput {
+            shown: source,
+            font: font("Helvetica"),
+            color: base_color,
             palette,
-            None,
-            None,
-            None,
-            &styles,
-        );
+            checked_task_body: None,
+            hidden_list_prefix: None,
+            code_spans: None,
+            inline_styles: &styles,
+        });
         let run = runs
             .iter()
             .find(|run| run.strikethrough.is_some())
@@ -18226,75 +14744,70 @@ mod tests {
     #[test]
     fn rich_strike_reveals_delimiters_and_allows_raw_deletion() {
         let source = "before ~~过期~~ and ~old~ after";
-        for surface in [RichSurface::Native, RichSurface::Zorite] {
-            let mut app = TestAppContext::single();
-            let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
+        let surface = RichSurface::Native;
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            bind_keys(cx);
+            window.activate_window();
+            editor.load(source.to_owned(), window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            assert_eq!(editor.rich_surface(), Some(surface));
+        });
+        let move_to = |offset: usize, cx: &mut gpui::VisualTestContext| {
             cx.update_window_entity(&view, |editor, window, cx| {
-                bind_keys(cx);
-                window.activate_window();
-                if surface == RichSurface::Zorite {
-                    editor.enable_zorite_comparison();
-                }
-                editor.load(source.to_owned(), window, cx);
-                editor.force_native_rich = surface == RichSurface::Native;
-                editor.set_mode(Mode::Rich, window, cx);
-                assert_eq!(editor.rich_surface(), Some(surface));
+                editor.select_source_range(offset..offset, window, cx);
             });
-            let move_to = |offset: usize, cx: &mut gpui::VisualTestContext| {
-                cx.update_window_entity(&view, |editor, window, cx| {
-                    editor.select_source_range(offset..offset, window, cx);
-                });
-                draw(cx);
-            };
-            let strike_count = |cx: &mut gpui::VisualTestContext| {
-                cx.update(|window, _| {
-                    let color = DocumentPalette::for_window(window)
-                        .strikethrough_style()
-                        .color;
-                    window
-                        .painted_underlines()
-                        .into_iter()
-                        .filter(|line| Some(line.color) == color)
-                        .count()
-                })
-            };
-            let body = source.find('过').unwrap();
-            move_to(0, &mut cx);
-            assert_eq!(strike_count(&mut cx), 2, "{surface:?}");
-            move_to(body + '过'.len_utf8(), &mut cx);
-            assert_eq!(strike_count(&mut cx), 1, "{surface:?}");
-            move_to(source.find("old").unwrap() + 1, &mut cx);
-            assert_eq!(strike_count(&mut cx), 1, "{surface:?}");
-            move_to(source.len(), &mut cx);
-            assert_eq!(strike_count(&mut cx), 2, "{surface:?}");
+            draw(cx);
+        };
+        let strike_count = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, _| {
+                let color = DocumentPalette::for_window(window)
+                    .strikethrough_style()
+                    .color;
+                window
+                    .painted_underlines()
+                    .into_iter()
+                    .filter(|line| Some(line.color) == color)
+                    .count()
+            })
+        };
+        let body = source.find('过').unwrap();
+        move_to(0, cx);
+        assert_eq!(strike_count(cx), 2, "{surface:?}");
+        move_to(body + '过'.len_utf8(), cx);
+        assert_eq!(strike_count(cx), 1, "{surface:?}");
+        move_to(source.find("old").unwrap() + 1, cx);
+        assert_eq!(strike_count(cx), 1, "{surface:?}");
+        move_to(source.len(), cx);
+        assert_eq!(strike_count(cx), 2, "{surface:?}");
 
-            move_to(body, &mut cx);
-            cx.simulate_keystrokes("left");
-            draw(&mut cx);
-            view.read_with(&cx.cx, |editor, cx| {
-                assert_eq!(
-                    editor.selection_range(cx),
-                    body - 1..body - 1,
-                    "{surface:?}"
-                );
-            });
-            cx.simulate_keystrokes("backspace delete");
-            draw(&mut cx);
-            view.read_with(&cx.cx, |editor, cx| {
-                assert_eq!(
-                    editor.text(cx),
-                    "before 过期~~ and ~old~ after",
-                    "{surface:?}"
-                );
-            });
-        }
+        move_to(body, cx);
+        cx.simulate_keystrokes("left");
+        draw(cx);
+        view.read_with(&cx.cx, |editor, cx| {
+            assert_eq!(
+                editor.selection_range(cx),
+                body - 1..body - 1,
+                "{surface:?}"
+            );
+        });
+        cx.simulate_keystrokes("backspace delete");
+        draw(cx);
+        view.read_with(&cx.cx, |editor, cx| {
+            assert_eq!(
+                editor.text(cx),
+                "before 过期~~ and ~old~ after",
+                "{surface:?}"
+            );
+        });
     }
 
     #[test]
     fn native_crossline_strike_reveals_both_rows_at_once() {
         let source = "before ~~first line\nsecond line~~ after";
         let mut app = TestAppContext::single();
-        let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
+        let (view, cx) = app.add_window_view(Editor::new);
         cx.update_window_entity(&view, |editor, window, cx| {
             window.activate_window();
             editor.load(source.to_owned(), window, cx);
@@ -18303,7 +14816,7 @@ mod tests {
             let inside = source.find("second").unwrap() + 1;
             editor.select_source_range(inside..inside, window, cx);
         });
-        draw(&mut cx);
+        draw(cx);
         view.read_with(&cx.cx, |editor, _| {
             assert_eq!(
                 editor.last_rows[0].shaped.text.as_ref(),
@@ -18317,7 +14830,7 @@ mod tests {
         cx.update_window_entity(&view, |editor, window, cx| {
             editor.select_source_range(0..0, window, cx);
         });
-        draw(&mut cx);
+        draw(cx);
         view.read_with(&cx.cx, |editor, cx| {
             assert_eq!(
                 editor.last_rows[0].shaped.text.as_ref(),
@@ -18368,23 +14881,19 @@ mod tests {
     fn cmd_v_keeps_text_paste_and_routes_images_from_all_editing_surfaces() {
         for (mode, surface) in [
             (Mode::Rich, RichSurface::Native),
-            (Mode::Rich, RichSurface::Zorite),
             (Mode::Source, RichSurface::Native),
         ] {
             let mut app = TestAppContext::single();
             app.update(|app| {
-                zorite_editor::bind_keys(app);
+                bind_keys(app);
                 super::bind_keys(app);
             });
-            let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
+            let (view, cx) = app.add_window_view(Editor::new);
             let image_events = std::rc::Rc::new(std::cell::Cell::new(0));
             let event_count = image_events.clone();
             let _events = cx.update_window_entity(&view, |editor, window, cx| {
                 window.activate_window();
                 editor.load("seed".to_owned(), window, cx);
-                if surface == RichSurface::Native {
-                    editor.force_native_rich = true;
-                }
                 editor.set_mode(mode, window, cx);
                 editor.focus(window, cx);
                 cx.subscribe(&cx.entity(), move |_, _, event: &EditorEvent, _| {
@@ -18393,11 +14902,11 @@ mod tests {
                     }
                 })
             });
-            draw(&mut cx);
+            draw(cx);
 
             cx.write_to_clipboard(ClipboardItem::new_string("plain text".to_owned()));
             cx.simulate_keystrokes("cmd-v");
-            draw(&mut cx);
+            draw(cx);
             let after_text = view.read_with(&cx.cx, |editor, cx| editor.text(cx));
             assert!(after_text.contains("plain text"), "{mode:?} / {surface:?}");
 
@@ -18407,7 +14916,7 @@ mod tests {
                 id: 1,
             }));
             cx.simulate_keystrokes("cmd-v");
-            draw(&mut cx);
+            draw(cx);
 
             view.read_with(&cx.cx, |editor, cx| {
                 assert_eq!(editor.text(cx), after_text, "{mode:?} / {surface:?}");
@@ -18481,7 +14990,7 @@ mod tests {
             "# `First heading`\n\nBody",
         ] {
             let mut app = TestAppContext::single();
-            let (editor, mut cx) = app.add_window_view(Editor::new);
+            let (editor, cx) = app.add_window_view(Editor::new);
             let viewport = size(px(760.), px(440.));
             cx.simulate_resize(viewport);
             let painted_top = |window: &Window, color| {
@@ -18507,7 +15016,7 @@ mod tests {
                     }
                 });
                 cx.run_until_parked();
-                draw(&mut cx);
+                draw(cx);
                 tops.push(cx.update_window_entity(&editor, |editor, window, _| {
                     let palette = DocumentPalette::for_window(window);
                     let color = if mode == Mode::Source {
@@ -18518,11 +15027,11 @@ mod tests {
                     painted_top(window, color) - f32::from(editor.last_text_bounds.unwrap().top())
                 }));
             }
-            let (_reader, mut cx) = app.add_window_view(|window, cx| {
+            let (_reader, cx) = app.add_window_view(|window, cx| {
                 crate::reader::Reader::new(source.to_owned(), None, Vec::new(), window, cx)
             });
             cx.simulate_resize(viewport);
-            draw(&mut cx);
+            draw(cx);
             tops.push(cx.update(|window, _| {
                 painted_top(window, DocumentPalette::for_window(window).code_inline_bg)
             }));
@@ -18546,14 +15055,14 @@ mod tests {
         );
         let mut app = TestAppContext::single();
         app.update(super::bind_keys);
-        let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
+        let (view, cx) = app.add_window_view(Editor::new);
         cx.simulate_resize(size(px(760.), px(690.)));
         cx.update_window_entity(&view, |editor, window, cx| {
             window.activate_window();
             editor.load(source.to_owned(), window, cx);
             editor.set_mode(Mode::Rich, window, cx);
         });
-        draw(&mut cx);
+        draw(cx);
         let marker = view.read_with(&cx.cx, |editor, _| {
             assert_eq!(editor.rich_surface(), Some(RichSurface::Native));
             let first = &editor.folds.disclosures[0];
@@ -18578,7 +15087,7 @@ mod tests {
         });
         cx.simulate_mouse_move(marker, None, Default::default());
         cx.simulate_click(marker, Default::default());
-        draw(&mut cx);
+        draw(cx);
         view.read_with(&cx.cx, |editor, cx| {
             let first = &editor.folds.disclosures[0];
             assert!(first.open);
@@ -18591,7 +15100,7 @@ mod tests {
             assert_eq!(editor.text(cx), source);
         });
         cx.simulate_click(marker, Default::default());
-        draw(&mut cx);
+        draw(cx);
         let revised = source.replace("Mac 上的快捷键", "Mac 上的快捷键！");
         cx.update_window_entity(&view, |editor, window, cx| {
             assert!(!editor.folds.disclosures[0].open);
@@ -18602,7 +15111,7 @@ mod tests {
         });
         cx.write_to_clipboard(ClipboardItem::new_string("！".to_owned()));
         cx.simulate_keystrokes("cmd-v");
-        draw(&mut cx);
+        draw(cx);
         cx.update_window_entity(&view, |editor, window, cx| {
             assert_eq!(editor.text(cx), revised);
             assert!(!editor.folds.disclosures[0].open);
@@ -18621,13 +15130,13 @@ mod tests {
             "<details>\n<summary>更多用法</summary>\n\n正文\n\n</details>\n",
         );
         let mut app = TestAppContext::single();
-        let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
+        let (view, cx) = app.add_window_view(Editor::new);
         cx.simulate_resize(size(px(760.), px(540.)));
         cx.update_window_entity(&view, |editor, window, cx| {
             editor.load(source.to_owned(), window, cx);
             editor.set_mode(Mode::Rich, window, cx);
         });
-        draw(&mut cx);
+        draw(cx);
         view.read_with(&cx.cx, |editor, cx| {
             assert_eq!(editor.rich_surface(), Some(RichSurface::Native));
             assert!(editor.native_blocks.layout().row_of_line(4).is_none());
@@ -18643,7 +15152,7 @@ mod tests {
         cx.update_window_entity(&view, |editor, window, cx| {
             editor.set_mode(Mode::Source, window, cx);
         });
-        draw(&mut cx);
+        draw(cx);
         view.read_with(&cx.cx, |editor, cx| {
             let marker = editor.last_rows.iter().find(|row| row.line == 4).unwrap();
             assert_eq!(
@@ -18664,15 +15173,14 @@ mod tests {
         );
         let mut app = TestAppContext::single();
         app.update(super::bind_keys);
-        let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
+        let (view, cx) = app.add_window_view(Editor::new);
         cx.simulate_resize(size(px(650.), px(440.)));
         cx.update_window_entity(&view, |editor, window, cx| {
             window.activate_window();
             editor.load(source.to_owned(), window, cx);
-            editor.force_native_rich = true;
             editor.set_mode(Mode::Rich, window, cx);
         });
-        draw(&mut cx);
+        draw(cx);
         let position = view.read_with(&cx.cx, |editor, _| {
             editor.table_cell_bounds(0, 0, 1).unwrap().center()
         });
@@ -18681,18 +15189,18 @@ mod tests {
         });
         cx.simulate_mouse_down(position, MouseButton::Right, Default::default());
         cx.simulate_mouse_up(position, MouseButton::Right, Default::default());
-        draw(&mut cx);
+        draw(cx);
 
         let parent = cx.debug_bounds("table-context-menu").expect("parent menu");
         assert!(cx.debug_bounds("table-context-submenu").is_none());
         let edge = root_menu_edge_point(parent);
         cx.simulate_click(edge, Default::default());
-        draw(&mut cx);
+        draw(cx);
         assert!(cx.debug_bounds("table-context-menu").is_none());
 
         cx.simulate_mouse_down(position, MouseButton::Right, Default::default());
         cx.simulate_mouse_up(position, MouseButton::Right, Default::default());
-        draw(&mut cx);
+        draw(cx);
         let parent = cx
             .debug_bounds("table-context-menu")
             .expect("reopened parent");
@@ -18700,7 +15208,7 @@ mod tests {
             .debug_bounds("table-context-row-group")
             .expect("rows group");
         cx.simulate_mouse_move(rows.center(), None, Default::default());
-        draw(&mut cx);
+        draw(cx);
         assert!(cx.debug_bounds("table-context-menu").is_some());
         assert!(cx.debug_bounds("table-context-submenu").is_some());
         let child = cx.debug_bounds("table-context-submenu").unwrap();
@@ -18711,32 +15219,32 @@ mod tests {
         );
 
         let seam = point(child.left() + px(3.), rows.center().y);
-        traverse_pointer(&mut cx, rows.center(), seam);
+        traverse_pointer(cx, rows.center(), seam);
         assert!(cx.debug_bounds("table-context-menu").is_some());
         assert!(cx.debug_bounds("table-context-submenu").is_some());
 
         let insert_above = cx.debug_bounds("table-context-insert-row-above").unwrap();
         traverse_pointer(
-            &mut cx,
+            cx,
             point(child.left() + px(3.), rows.center().y),
             insert_above.center(),
         );
         cx.simulate_click(insert_above.center(), Default::default());
-        draw(&mut cx);
+        draw(cx);
         assert!(cx.debug_bounds("table-context-menu").is_none());
         assert!(
             view.read_with(&cx.cx, |editor, app| editor.persistable_text(app))
                 .contains("|  |  |")
         );
         cx.update_window_entity(&view, |editor, window, cx| editor.undo(&Undo, window, cx));
-        draw(&mut cx);
+        draw(cx);
 
         cx.simulate_mouse_down(right_position, MouseButton::Right, Default::default());
         cx.simulate_mouse_up(right_position, MouseButton::Right, Default::default());
-        draw(&mut cx);
+        draw(cx);
         let options = cx.debug_bounds("table-context-options-group").unwrap();
         cx.simulate_mouse_move(options.center(), None, Default::default());
-        draw(&mut cx);
+        draw(cx);
         assert!(cx.debug_bounds("table-context-menu").is_some());
         assert!(cx.debug_bounds("table-context-submenu").is_some());
         let child = cx.debug_bounds("table-context-submenu").unwrap();
@@ -18747,18 +15255,18 @@ mod tests {
             "a right-edge group should flip the flyout left: parent {parent:?}, child {child:?}"
         );
         let seam = point(child.right() - px(3.), options.center().y);
-        traverse_pointer(&mut cx, options.center(), seam);
+        traverse_pointer(cx, options.center(), seam);
         assert!(cx.debug_bounds("table-context-submenu").is_some());
 
         let ordinary = cx.debug_bounds("table-context-insert-row-below").unwrap();
         cx.simulate_mouse_move(ordinary.center(), None, Default::default());
-        draw(&mut cx);
+        draw(cx);
         assert!(cx.debug_bounds("table-context-menu").is_some());
         assert!(cx.debug_bounds("table-context-submenu").is_none());
 
         let columns = cx.debug_bounds("table-context-column-group").unwrap();
         cx.simulate_mouse_move(columns.center(), None, Default::default());
-        draw(&mut cx);
+        draw(cx);
         assert!(cx.debug_bounds("table-context-menu").is_some());
         assert!(
             cx.debug_bounds("table-context-insert-column-left")
@@ -18768,42 +15276,170 @@ mod tests {
         let child = cx.debug_bounds("table-context-submenu").unwrap();
         let blank = blank_flyout_union_point(parent, child);
         cx.simulate_click(blank, Default::default());
-        draw(&mut cx);
+        draw(cx);
         assert!(cx.debug_bounds("table-context-menu").is_none());
         assert!(cx.debug_bounds("table-context-submenu").is_none());
 
         cx.simulate_mouse_down(right_position, MouseButton::Right, Default::default());
         cx.simulate_mouse_up(right_position, MouseButton::Right, Default::default());
-        draw(&mut cx);
+        draw(cx);
         cx.simulate_keystrokes("escape");
-        draw(&mut cx);
+        draw(cx);
         assert!(cx.debug_bounds("table-context-menu").is_none());
         assert!(cx.debug_bounds("table-context-submenu").is_none());
+    }
+
+    fn table_menu_for_test(
+        editor: &Editor,
+        source: &str,
+        offset: usize,
+        column: Option<usize>,
+        native_target: Option<table_chrome::Target>,
+    ) -> TableContextMenu {
+        let table = crate::tables::find_table(source, offset).expect("table at tested offset");
+        editor.table_context_menu_state(
+            point(px(0.), px(0.)),
+            offset,
+            column,
+            &table,
+            native_target,
+            None,
+        )
     }
 
     #[test]
     fn table_menu_keeps_compact_rows_and_header_delete_row_inert() {
         let header_only = "| A | B |\n|---|---|\n";
-        #[cfg(debug_assertions)]
         let with_body = "| A | B |\n|---|---|\n| one | two |\n";
-        #[cfg(debug_assertions)]
-        let prose = "alpha beta gamma\n";
         let mut app = TestAppContext::single();
         app.update(super::bind_keys);
-        let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
+        let (view, cx) = app.add_window_view(Editor::new);
         cx.simulate_resize(size(px(650.), px(460.)));
         let actions = Rc::new(RefCell::new(Vec::new()));
         let received = actions.clone();
         let _events = cx.update_window_entity(&view, |editor, window, cx| {
             window.activate_window();
             editor.load(header_only.to_owned(), window, cx);
-            editor.force_native_rich = true;
             editor.set_mode(Mode::Rich, window, cx);
             cx.subscribe(&cx.entity(), move |_, _, event: &EditorEvent, _| {
                 received.borrow_mut().push(event.clone());
             })
         });
-        draw(&mut cx);
+        draw(cx);
+
+        let header_menu = view.read_with(&cx.cx, |editor, app| {
+            assert!(editor.table_context_menu.is_none());
+            assert_eq!(editor.persistable_text(app), header_only);
+            table_menu_for_test(editor, header_only, 0, Some(0), None)
+        });
+        assert!(!header_menu.can_delete_row);
+        assert!(header_menu.can_delete_column);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.apply_table_menu_action(
+                header_menu,
+                TableMenuAction::Operation(crate::tables::TableOp::DeleteColumn),
+                window,
+                cx,
+            );
+        });
+        {
+            let events = actions.borrow();
+            let [EditorEvent::ApplyTableOperation { operation, offset }] = &events[..] else {
+                panic!("expected one enabled column action, got {events:?}");
+            };
+            assert_eq!(*operation, crate::tables::TableOp::DeleteColumn);
+            assert_eq!(*offset, header_menu.column_offset);
+        }
+        actions.borrow_mut().clear();
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.apply_table_menu_action(header_menu, TableMenuAction::DeleteTable, window, cx);
+        });
+        assert!(
+            actions.borrow().is_empty(),
+            "Delete Table requires a validated painted Native target"
+        );
+        assert_eq!(
+            view.read_with(&cx.cx, |editor, app| editor.persistable_text(app)),
+            header_only
+        );
+
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.load(with_body.to_owned(), window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+        });
+        draw(cx);
+        let body_offset = with_body.find("one").unwrap();
+        let body_menu = view.read_with(&cx.cx, |editor, _| {
+            table_menu_for_test(editor, with_body, body_offset, Some(0), None)
+        });
+        assert!(body_menu.can_delete_row);
+        actions.borrow_mut().clear();
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.apply_table_menu_action(
+                body_menu,
+                TableMenuAction::Operation(crate::tables::TableOp::DeleteRow),
+                window,
+                cx,
+            );
+        });
+        {
+            let events = actions.borrow();
+            let [EditorEvent::ApplyTableOperation { operation, offset }] = &events[..] else {
+                panic!("expected one valid body row action, got {events:?}");
+            };
+            assert_eq!(*operation, crate::tables::TableOp::DeleteRow);
+            assert_eq!(*offset, body_offset);
+            let (range, replacement) =
+                crate::tables::apply(with_body, *offset, operation.clone()).unwrap();
+            let mut result = with_body.to_owned();
+            result.replace_range(range, &replacement);
+            assert_eq!(result, "| A | B |\n|---|---|\n");
+        }
+
+        // Delete Table is the editor-owned command; prove its text and undo
+        // path through the same dispatcher with a real painted Native target.
+        let target = view.read_with(&cx.cx, |editor, _| editor.last_painted_tables[0].target);
+        let delete_menu = view.read_with(&cx.cx, |editor, _| {
+            table_menu_for_test(editor, with_body, body_offset, Some(0), Some(target))
+        });
+        actions.borrow_mut().clear();
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.apply_table_menu_action(delete_menu, TableMenuAction::DeleteTable, window, cx);
+        });
+        draw(cx);
+        view.read_with(&cx.cx, |editor, app| {
+            assert_eq!(editor.persistable_text(app), "");
+        });
+        cx.update_window_entity(&view, |editor, window, cx| {
+            assert!(editor.undo_command(window, cx));
+        });
+        draw(cx);
+        view.read_with(&cx.cx, |editor, app| {
+            assert_eq!(editor.persistable_text(app), with_body);
+        });
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn table_menu_compact_rows_and_header_geometry() {
+        let header_only = "| A | B |\n|---|---|\n";
+        let with_body = "| A | B |\n|---|---|\n| one | two |\n";
+        let prose = "alpha beta gamma\n";
+        let mut app = TestAppContext::single();
+        app.update(super::bind_keys);
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.simulate_resize(size(px(650.), px(460.)));
+        let actions = Rc::new(RefCell::new(Vec::new()));
+        let received = actions.clone();
+        let _events = cx.update_window_entity(&view, |editor, window, cx| {
+            window.activate_window();
+            editor.load(header_only.to_owned(), window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            cx.subscribe(&cx.entity(), move |_, _, event: &EditorEvent, _| {
+                received.borrow_mut().push(event.clone());
+            })
+        });
+        draw(cx);
 
         let header = view.read_with(&cx.cx, |editor, _| {
             assert!(!editor.table_context_menu.is_some());
@@ -18811,104 +15447,94 @@ mod tests {
         });
         cx.simulate_mouse_down(header, MouseButton::Right, Default::default());
         cx.simulate_mouse_up(header, MouseButton::Right, Default::default());
-        draw(&mut cx);
+        draw(cx);
         view.read_with(&cx.cx, |editor, app| {
             let menu = editor.table_context_menu.expect("header context menu");
             assert!(!menu.can_delete_row);
             assert!(menu.can_delete_column);
             assert_eq!(editor.persistable_text(app), header_only);
         });
-        #[cfg(debug_assertions)]
-        {
-            let parent = cx.debug_bounds("table-context-menu").unwrap();
-            let delete_row = cx.debug_bounds("table-context-delete-row").unwrap();
-            let delete_column = cx.debug_bounds("table-context-delete-column").unwrap();
-            let row_height = px(CONTEXT_MENU_ROW_HEIGHT);
-            assert_eq!(delete_row.size.height, row_height);
-            assert_eq!(delete_column.size.height, row_height);
-            assert_eq!(delete_column.top() - delete_row.bottom(), px(0.));
-            assert_eq!(
-                delete_row.top() - parent.top(),
-                px(CONTEXT_MENU_PANEL_INSET + 2. * CONTEXT_MENU_ROW_HEIGHT)
-            );
-            view.read_with(&cx.cx, |editor, _| {
-                let menu = editor.table_context_menu.unwrap();
-                assert!(!menu.can_delete_row);
-                assert!(menu.can_delete_column);
-            });
+        let parent = cx.debug_bounds("table-context-menu").unwrap();
+        let delete_row = cx.debug_bounds("table-context-delete-row").unwrap();
+        let delete_column = cx.debug_bounds("table-context-delete-column").unwrap();
+        let row_height = px(CONTEXT_MENU_ROW_HEIGHT);
+        assert_eq!(delete_row.size.height, row_height);
+        assert_eq!(delete_column.size.height, row_height);
+        assert_eq!(delete_column.top() - delete_row.bottom(), px(0.));
+        assert_eq!(
+            delete_row.top() - parent.top(),
+            px(CONTEXT_MENU_PANEL_INSET + 2. * CONTEXT_MENU_ROW_HEIGHT)
+        );
 
-            let before = view.read_with(&cx.cx, |editor, app| editor.persistable_text(app));
-            cx.simulate_click(delete_row.center(), Default::default());
-            draw(&mut cx);
-            assert!(actions.borrow().is_empty());
-            assert_eq!(
-                view.read_with(&cx.cx, |editor, app| editor.persistable_text(app)),
-                before
-            );
-            assert!(cx.debug_bounds("table-context-menu").is_some());
+        let before = view.read_with(&cx.cx, |editor, app| editor.persistable_text(app));
+        cx.simulate_click(delete_row.center(), Default::default());
+        draw(cx);
+        assert!(actions.borrow().is_empty());
+        assert_eq!(
+            view.read_with(&cx.cx, |editor, app| editor.persistable_text(app)),
+            before
+        );
+        assert!(cx.debug_bounds("table-context-menu").is_some());
 
-            cx.simulate_click(delete_column.center(), Default::default());
-            draw(&mut cx);
-            let operation = {
-                let events = actions.borrow();
-                let [EditorEvent::ApplyTableOperation { operation, .. }] = &events[..] else {
-                    panic!("expected one adjacent enabled action, got {events:?}");
-                };
-                operation.clone()
+        cx.simulate_click(delete_column.center(), Default::default());
+        draw(cx);
+        let operation = {
+            let events = actions.borrow();
+            let [EditorEvent::ApplyTableOperation { operation, .. }] = &events[..] else {
+                panic!("expected one adjacent enabled action, got {events:?}");
             };
-            assert_eq!(operation, crate::tables::TableOp::DeleteColumn);
+            operation.clone()
+        };
+        assert_eq!(operation, crate::tables::TableOp::DeleteColumn);
 
-            actions.borrow_mut().clear();
-            cx.simulate_mouse_down(header, MouseButton::Right, Default::default());
-            cx.simulate_mouse_up(header, MouseButton::Right, Default::default());
-            draw(&mut cx);
-            cx.simulate_keystrokes("escape");
-            draw(&mut cx);
-            cx.update_window_entity(&view, |editor, window, cx| {
-                editor.load(prose.to_owned(), window, cx);
-                editor.force_native_rich = true;
-                editor.set_mode(Mode::Rich, window, cx);
-            });
-            draw(&mut cx);
-            let context = view.read_with(&cx.cx, |editor, _| {
-                editor.last_text_bounds.unwrap().origin + point(px(30.), px(12.))
-            });
-            cx.simulate_mouse_down(context, MouseButton::Right, Default::default());
-            cx.simulate_mouse_up(context, MouseButton::Right, Default::default());
-            draw(&mut cx);
-            let prose_row = cx.debug_bounds("native-menu-paste").unwrap();
-            assert_eq!(prose_row.size.height, row_height);
-            assert_eq!(delete_row.size.height, prose_row.size.height);
-            cx.simulate_keystrokes("escape");
-            draw(&mut cx);
+        actions.borrow_mut().clear();
+        cx.simulate_mouse_down(header, MouseButton::Right, Default::default());
+        cx.simulate_mouse_up(header, MouseButton::Right, Default::default());
+        draw(cx);
+        cx.simulate_keystrokes("escape");
+        draw(cx);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.load(prose.to_owned(), window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+        });
+        draw(cx);
+        let context = view.read_with(&cx.cx, |editor, _| {
+            editor.last_text_bounds.unwrap().origin + point(px(30.), px(12.))
+        });
+        cx.simulate_mouse_down(context, MouseButton::Right, Default::default());
+        cx.simulate_mouse_up(context, MouseButton::Right, Default::default());
+        draw(cx);
+        let prose_row = cx.debug_bounds("native-menu-paste").unwrap();
+        assert_eq!(prose_row.size.height, row_height);
+        assert_eq!(delete_row.size.height, prose_row.size.height);
+        cx.simulate_keystrokes("escape");
+        draw(cx);
 
-            cx.update_window_entity(&view, |editor, window, cx| {
-                editor.load(with_body.to_owned(), window, cx);
-                editor.force_native_rich = true;
-                editor.set_mode(Mode::Rich, window, cx);
-            });
-            draw(&mut cx);
-            let body = view.read_with(&cx.cx, |editor, _| {
-                editor.table_cell_bounds(0, 1, 0).unwrap().center()
-            });
-            cx.simulate_mouse_down(body, MouseButton::Right, Default::default());
-            cx.simulate_mouse_up(body, MouseButton::Right, Default::default());
-            draw(&mut cx);
-            view.read_with(&cx.cx, |editor, _| {
-                assert!(editor.table_context_menu.unwrap().can_delete_row);
-            });
-            let delete_body = cx.debug_bounds("table-context-delete-row").unwrap();
-            cx.simulate_click(delete_body.center(), Default::default());
-            draw(&mut cx);
-            let operation = {
-                let events = actions.borrow();
-                let [EditorEvent::ApplyTableOperation { operation, .. }] = &events[..] else {
-                    panic!("expected one valid body row action, got {events:?}");
-                };
-                operation.clone()
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.load(with_body.to_owned(), window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+        });
+        draw(cx);
+        let body = view.read_with(&cx.cx, |editor, _| {
+            editor.table_cell_bounds(0, 1, 0).unwrap().center()
+        });
+        cx.simulate_mouse_down(body, MouseButton::Right, Default::default());
+        cx.simulate_mouse_up(body, MouseButton::Right, Default::default());
+        draw(cx);
+        view.read_with(&cx.cx, |editor, _| {
+            assert!(editor.table_context_menu.unwrap().can_delete_row);
+        });
+        let delete_body = cx.debug_bounds("table-context-delete-row").unwrap();
+        cx.simulate_click(delete_body.center(), Default::default());
+        draw(cx);
+        let operation = {
+            let events = actions.borrow();
+            let [EditorEvent::ApplyTableOperation { operation, .. }] = &events[..] else {
+                panic!("expected one valid body row action, got {events:?}");
             };
-            assert_eq!(operation, crate::tables::TableOp::DeleteRow);
-        }
+            operation.clone()
+        };
+        assert_eq!(operation, crate::tables::TableOp::DeleteRow);
     }
 
     #[test]
@@ -18917,15 +15543,14 @@ mod tests {
         let source = "alpha beta gamma\n";
         let mut app = TestAppContext::single();
         app.update(super::bind_keys);
-        let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
+        let (view, cx) = app.add_window_view(Editor::new);
         cx.simulate_resize(size(px(650.), px(560.)));
         cx.update_window_entity(&view, |editor, window, cx| {
             window.activate_window();
             editor.load(source.to_owned(), window, cx);
-            editor.force_native_rich = true;
             editor.set_mode(Mode::Rich, window, cx);
         });
-        draw(&mut cx);
+        draw(cx);
         let point_at = |offset: usize, cx: &gpui::VisualTestContext| {
             view.read_with(&cx.cx, |editor, _| {
                 let row = editor.last_rows.iter().find(|row| row.line == 0).unwrap();
@@ -18938,17 +15563,17 @@ mod tests {
                 )
             })
         };
-        let start = point_at("alpha ".len(), &cx);
-        let end = point_at("alpha beta".len(), &cx);
+        let start = point_at("alpha ".len(), cx);
+        let end = point_at("alpha beta".len(), cx);
         cx.simulate_mouse_move(start, None, Modifiers::default());
         cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
         cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::default());
         cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
-        draw(&mut cx);
-        let context = point_at("alpha b".len(), &cx);
+        draw(cx);
+        let context = point_at("alpha b".len(), cx);
         cx.simulate_mouse_down(context, MouseButton::Right, Default::default());
         cx.simulate_mouse_up(context, MouseButton::Right, Default::default());
-        draw(&mut cx);
+        draw(cx);
 
         let parent = cx
             .debug_bounds("native-format-context-menu")
@@ -18960,7 +15585,7 @@ mod tests {
             .debug_bounds("native-turn-into")
             .expect("turn into group");
         cx.simulate_mouse_move(turn_into.center(), None, Default::default());
-        draw(&mut cx);
+        draw(cx);
         let selected_parent = cx.debug_bounds("native-format-context-menu").unwrap();
         let turn_into_child = cx.debug_bounds("native-turn-into-menu").unwrap();
         assert_flyout_starts_at_row(
@@ -18975,22 +15600,26 @@ mod tests {
         );
         assert_eq!(
             turn_into_child.size.height,
-            px(format_submenu_height(FormatMenuView::TurnInto, false)),
+            px(format_submenu_height(
+                FormatMenuView::TurnInto,
+                false,
+                turn_into::Kind::MENU.len(),
+            )),
             "the taller fixture should show all fourteen rows without clamping"
         );
         cx.simulate_mouse_move(inline.center(), None, Default::default());
-        draw(&mut cx);
+        draw(cx);
         assert!(cx.debug_bounds("native-format-context-menu").is_some());
         assert!(cx.debug_bounds("native-inline-format-menu").is_some());
         let child = cx.debug_bounds("native-inline-format-menu").unwrap();
         assert_flyout_starts_at_row(parent, inline, child, size(px(650.), px(560.)));
         let bold = cx.debug_bounds("native-format-bold").unwrap();
         let seam = point(child.left() + px(3.), inline.center().y);
-        traverse_pointer(&mut cx, inline.center(), seam);
+        traverse_pointer(cx, inline.center(), seam);
         assert!(cx.debug_bounds("native-inline-format-menu").is_some());
-        traverse_pointer(&mut cx, seam, bold.center());
+        traverse_pointer(cx, seam, bold.center());
         cx.simulate_click(bold.center(), Default::default());
-        draw(&mut cx);
+        draw(cx);
         assert!(
             view.read_with(&cx.cx, |editor, app| editor.persistable_text(app))
                 .contains("alpha **beta** gamma")
@@ -18999,21 +15628,20 @@ mod tests {
 
         cx.update_window_entity(&view, |editor, window, cx| {
             editor.load(source.to_owned(), window, cx);
-            editor.force_native_rich = true;
             editor.set_mode(Mode::Rich, window, cx);
         });
-        draw(&mut cx);
+        draw(cx);
         let context = view.read_with(&cx.cx, |editor, _| {
             editor.last_text_bounds.unwrap().origin + point(px(30.), px(12.))
         });
         cx.simulate_mouse_down(context, MouseButton::Right, Default::default());
         cx.simulate_mouse_up(context, MouseButton::Right, Default::default());
-        draw(&mut cx);
+        draw(cx);
         let turn_into = cx
             .debug_bounds("native-turn-into")
             .expect("turn into group");
         cx.simulate_click(turn_into.center(), Default::default());
-        draw(&mut cx);
+        draw(cx);
         assert!(cx.debug_bounds("native-format-context-menu").is_some());
         assert!(cx.debug_bounds("native-turn-into-menu").is_some());
         let unselected_parent = cx.debug_bounds("native-format-context-menu").unwrap();
@@ -19034,7 +15662,7 @@ mod tests {
         );
         let heading = cx.debug_bounds("native-turn-kind-1").unwrap();
         cx.simulate_click(heading.center(), Default::default());
-        draw(&mut cx);
+        draw(cx);
         assert!(cx.debug_bounds("native-format-context-menu").is_none());
         assert!(cx.debug_bounds("native-turn-into-menu").is_none());
         assert!(
@@ -19047,13 +15675,13 @@ mod tests {
         });
         cx.simulate_mouse_down(context, MouseButton::Right, Default::default());
         cx.simulate_mouse_up(context, MouseButton::Right, Default::default());
-        draw(&mut cx);
+        draw(cx);
         let root = cx.debug_bounds("native-format-context-menu").unwrap();
         let edge = root_menu_edge_point(root);
         let expected_caret =
             cx.update_window_entity(&view, |editor, _, _| editor.pos_for_point(edge));
         cx.simulate_click(edge, Default::default());
-        draw(&mut cx);
+        draw(cx);
         assert!(cx.debug_bounds("native-format-context-menu").is_none());
         view.read_with(&cx.cx, |editor, _| {
             assert_eq!(editor.cursor, expected_caret)
@@ -19061,19 +15689,19 @@ mod tests {
 
         cx.simulate_mouse_down(context, MouseButton::Right, Default::default());
         cx.simulate_mouse_up(context, MouseButton::Right, Default::default());
-        draw(&mut cx);
+        draw(cx);
         let turn_into = cx
             .debug_bounds("native-turn-into")
             .expect("turn into group");
         cx.simulate_mouse_move(turn_into.center(), None, Default::default());
-        draw(&mut cx);
+        draw(cx);
         let parent = cx.debug_bounds("native-format-context-menu").unwrap();
         let child = cx.debug_bounds("native-turn-into-menu").unwrap();
         let blank = blank_flyout_union_point(parent, child);
         let expected_caret =
             cx.update_window_entity(&view, |editor, _, _| editor.pos_for_point(blank));
         cx.simulate_click(blank, Default::default());
-        draw(&mut cx);
+        draw(cx);
         assert!(cx.debug_bounds("native-format-context-menu").is_none());
         assert!(cx.debug_bounds("native-turn-into-menu").is_none());
         view.read_with(&cx.cx, |editor, _| {
@@ -19082,15 +15710,15 @@ mod tests {
 
         cx.simulate_mouse_down(context, MouseButton::Right, Default::default());
         cx.simulate_mouse_up(context, MouseButton::Right, Default::default());
-        draw(&mut cx);
+        draw(cx);
         let turn_into = cx
             .debug_bounds("native-turn-into")
             .expect("turn into group");
         cx.simulate_mouse_move(turn_into.center(), None, Default::default());
-        draw(&mut cx);
+        draw(cx);
         let outside = point(px(12.), px(430.));
         cx.simulate_click(outside, Default::default());
-        draw(&mut cx);
+        draw(cx);
         assert!(cx.debug_bounds("native-format-context-menu").is_none());
         assert!(cx.debug_bounds("native-turn-into-menu").is_none());
     }
@@ -19149,24 +15777,23 @@ mod tests {
     fn prose_flyout_stays_inside_a_short_narrow_viewport() {
         let mut app = TestAppContext::single();
         app.update(super::bind_keys);
-        let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
+        let (view, cx) = app.add_window_view(Editor::new);
         cx.simulate_resize(size(px(300.), px(190.)));
         cx.update_window_entity(&view, |editor, window, cx| {
             window.activate_window();
             editor.load("alpha beta gamma\n".to_owned(), window, cx);
-            editor.force_native_rich = true;
             editor.set_mode(Mode::Rich, window, cx);
         });
-        draw(&mut cx);
+        draw(cx);
         let context = view.read_with(&cx.cx, |editor, _| {
             editor.last_text_bounds.unwrap().origin + point(px(20.), px(10.))
         });
         cx.simulate_mouse_down(context, MouseButton::Right, Default::default());
         cx.simulate_mouse_up(context, MouseButton::Right, Default::default());
-        draw(&mut cx);
+        draw(cx);
         let turn_into = cx.debug_bounds("native-turn-into").unwrap();
         cx.simulate_mouse_move(turn_into.center(), None, Default::default());
-        draw(&mut cx);
+        draw(cx);
         let parent = cx.debug_bounds("native-format-context-menu").unwrap();
         let child = cx.debug_bounds("native-turn-into-menu").unwrap();
         assert!(parent.left() >= px(8.) && parent.right() <= px(292.));
@@ -19182,7 +15809,7 @@ mod tests {
             touch_phase: gpui::TouchPhase::Moved,
             source: gpui::ScrollSource::Pointer,
         });
-        draw(&mut cx);
+        draw(cx);
         let after = view.read_with(&cx.cx, |editor, _| editor.submenu_scroll.offset());
         assert_ne!(
             after, before,
@@ -19197,21 +15824,113 @@ mod tests {
         let source = "开头\n\n|名称|备注|\n|---|---|\n|甲|乙|\n";
         let mut app = TestAppContext::single();
         app.update(super::bind_keys);
-        let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
+        let (view, cx) = app.add_window_view(Editor::new);
         cx.simulate_resize(size(px(650.), px(460.)));
         let actions = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let received = actions.clone();
         let _events = cx.update_window_entity(&view, |editor, window, cx| {
             window.activate_window();
             editor.load(source.to_owned(), window, cx);
-            editor.force_native_rich = true;
             editor.set_mode(Mode::Rich, window, cx);
             cx.subscribe(&cx.entity(), move |_, _, event: &EditorEvent, _| {
                 received.borrow_mut().push(event.clone());
             })
         });
-        draw(&mut cx);
-        #[cfg(debug_assertions)]
+        draw(cx);
+
+        let (menu, body_range, header_start) = view.read_with(&cx.cx, |editor, _| {
+            let clicked_cell = source.find("乙").expect("clicked body cell");
+            let table = crate::tables::find_table(source, clicked_cell).unwrap();
+            let header = table.source_row_for_data_row(0).unwrap();
+            let body = table.source_row_for_data_row(1).unwrap();
+            let offset = body.cells[1].range.start;
+            (
+                table_menu_for_test(editor, source, offset, Some(1), None),
+                body.cells[1].range.clone(),
+                header.cells[1].range.start,
+            )
+        });
+        assert!(menu.can_delete_column);
+        assert_eq!(menu.column_offset, header_start);
+        assert!(
+            body_range.contains(&menu.offset) || body_range.end == menu.offset,
+            "the menu must keep the clicked body row for row actions"
+        );
+
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.apply_table_menu_action(
+                menu,
+                TableMenuAction::Operation(crate::tables::TableOp::DeleteColumn),
+                window,
+                cx,
+            );
+        });
+        let (operation, offset) = {
+            let events = actions.borrow();
+            let [EditorEvent::ApplyTableOperation { operation, offset }] = &events[..] else {
+                panic!("expected one table operation, got {events:?}");
+            };
+            (operation.clone(), *offset)
+        };
+        assert_eq!(operation, crate::tables::TableOp::DeleteColumn);
+        assert_eq!(offset, header_start);
+        let (range, replacement) = crate::tables::apply(source, offset, operation).unwrap();
+        let mut result = source.to_owned();
+        result.replace_range(range, &replacement);
+        assert!(result.contains("|名称|"));
+        assert!(result.contains("|甲|"));
+        assert!(!result.contains("备注"));
+        assert!(!result.contains("乙"));
+
+        // A stale Native target must stay on the exact-dispatch path and never
+        // fall back to App's whole-text table replacement.
+        let target = view.read_with(&cx.cx, |editor, _| editor.last_painted_tables[0].target);
+        let stale = table_chrome::Target {
+            revision: target.revision + 1,
+            ..target
+        };
+        let stale_menu = view.read_with(&cx.cx, |editor, _| {
+            table_menu_for_test(editor, source, menu.offset, Some(1), Some(stale))
+        });
+        actions.borrow_mut().clear();
+        let before_stale_guard = view.read_with(&cx.cx, |editor, app| editor.persistable_text(app));
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.apply_table_menu_action(
+                stale_menu,
+                TableMenuAction::Operation(crate::tables::TableOp::DuplicateRow),
+                window,
+                cx,
+            );
+        });
+        assert!(
+            actions.borrow().is_empty(),
+            "a stale Native target must not emit an operation"
+        );
+        assert_eq!(
+            view.read_with(&cx.cx, |editor, app| editor.persistable_text(app)),
+            before_stale_guard
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn native_table_context_menu_cell_hit_and_flyouts() {
+        let source = "开头\n\n|名称|备注|\n|---|---|\n|甲|乙|\n";
+        let mut app = TestAppContext::single();
+        app.update(super::bind_keys);
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.simulate_resize(size(px(650.), px(460.)));
+        let actions = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let received = actions.clone();
+        let _events = cx.update_window_entity(&view, |editor, window, cx| {
+            window.activate_window();
+            editor.load(source.to_owned(), window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            cx.subscribe(&cx.entity(), move |_, _, event: &EditorEvent, _| {
+                received.borrow_mut().push(event.clone());
+            })
+        });
+        draw(cx);
         let next_action = || {
             let mut events = actions.borrow_mut();
             assert_eq!(events.len(), 1, "unexpected actions: {events:?}");
@@ -19229,131 +15948,69 @@ mod tests {
         cx.simulate_mouse_move(position, None, Default::default());
         cx.simulate_mouse_down(position, MouseButton::Right, Default::default());
         cx.simulate_mouse_up(position, MouseButton::Right, Default::default());
-        draw(&mut cx);
-        view.read_with(&cx.cx, |editor, _| {
-            assert!(editor.table_context_menu.is_some())
-        });
+        draw(cx);
         view.read_with(&cx.cx, |editor, _| {
             let menu = editor.table_context_menu.expect("cell context menu");
             assert_eq!(menu.native_target.expect("native cell target").header, 2);
-            let clicked_cell = source.find("乙").expect("clicked body cell");
-            let table = crate::tables::find_table(source, clicked_cell).unwrap();
-            let header = table.source_row_for_data_row(0).unwrap();
-            let body = table.source_row_for_data_row(1).unwrap();
-            assert_eq!(menu.column_offset, header.cells[1].range.start);
-            assert!(
-                body.cells[1].range.contains(&menu.offset)
-                    || body.cells[1].range.end == menu.offset
-            );
             assert!(menu.can_delete_column);
         });
-        #[cfg(debug_assertions)]
-        {
-            assert!(cx.debug_bounds("table-context-delete-table").is_some());
-            cx.simulate_keystrokes("escape");
-            draw(&mut cx);
-            view.read_with(&cx.cx, |editor, _| {
-                assert!(editor.table_context_menu.is_none())
-            });
+        assert!(cx.debug_bounds("table-context-delete-table").is_some());
+        cx.simulate_keystrokes("escape");
+        draw(cx);
+        view.read_with(&cx.cx, |editor, _| {
+            assert!(editor.table_context_menu.is_none())
+        });
 
-            cx.simulate_mouse_down(position, MouseButton::Right, Default::default());
-            cx.simulate_mouse_up(position, MouseButton::Right, Default::default());
-            draw(&mut cx);
-            let delete_column = cx.debug_bounds("table-context-delete-column").unwrap();
-            cx.simulate_click(delete_column.center(), Default::default());
-            draw(&mut cx);
-            let (operation, offset) = next_action();
-            assert_eq!(operation, crate::tables::TableOp::DeleteColumn);
-            let (range, replacement) =
-                crate::tables::apply(source, offset, operation.clone()).unwrap();
-            let mut result = source.to_owned();
-            result.replace_range(range, &replacement);
-            assert!(result.contains("|名称|"));
-            assert!(result.contains("|甲|"));
-            assert!(!result.contains("备注"));
-            assert!(!result.contains("乙"));
+        cx.simulate_mouse_down(position, MouseButton::Right, Default::default());
+        cx.simulate_mouse_up(position, MouseButton::Right, Default::default());
+        draw(cx);
+        let delete_column = cx.debug_bounds("table-context-delete-column").unwrap();
+        cx.simulate_click(delete_column.center(), Default::default());
+        draw(cx);
+        let (operation, _) = next_action();
+        assert_eq!(operation, crate::tables::TableOp::DeleteColumn);
 
-            actions.borrow_mut().clear();
-            cx.simulate_mouse_down(position, MouseButton::Right, Default::default());
-            cx.simulate_mouse_up(position, MouseButton::Right, Default::default());
-            draw(&mut cx);
-            let row_group = cx.debug_bounds("table-context-row-group").unwrap();
-            cx.simulate_click(row_group.center(), Default::default());
-            draw(&mut cx);
-            assert!(cx.debug_bounds("table-context-insert-row-above").is_some());
-            assert!(cx.debug_bounds("table-context-duplicate-row").is_some());
-            let insert_above = cx.debug_bounds("table-context-insert-row-above").unwrap();
-            cx.simulate_click(insert_above.center(), Default::default());
-            draw(&mut cx);
-            assert!(actions.borrow().is_empty());
-            assert!(
-                view.read_with(&cx.cx, |editor, app| editor.persistable_text(app))
-                    .contains("|  |  |"),
-                "the row subview edits the bound native table"
+        actions.borrow_mut().clear();
+        cx.simulate_mouse_down(position, MouseButton::Right, Default::default());
+        cx.simulate_mouse_up(position, MouseButton::Right, Default::default());
+        draw(cx);
+        let row_group = cx.debug_bounds("table-context-row-group").unwrap();
+        cx.simulate_click(row_group.center(), Default::default());
+        draw(cx);
+        assert!(cx.debug_bounds("table-context-insert-row-above").is_some());
+        assert!(cx.debug_bounds("table-context-duplicate-row").is_some());
+        let insert_above = cx.debug_bounds("table-context-insert-row-above").unwrap();
+        cx.simulate_click(insert_above.center(), Default::default());
+        draw(cx);
+        assert!(actions.borrow().is_empty());
+        assert!(
+            view.read_with(&cx.cx, |editor, app| editor.persistable_text(app))
+                .contains("|  |  |"),
+            "the row subview edits the bound native table"
+        );
+        cx.update_window_entity(&view, |editor, window, cx| editor.undo(&Undo, window, cx));
+        draw(cx);
+
+        actions.borrow_mut().clear();
+        cx.simulate_mouse_down(position, MouseButton::Right, Default::default());
+        cx.simulate_mouse_up(position, MouseButton::Right, Default::default());
+        draw(cx);
+        let options_group = cx.debug_bounds("table-context-options-group").unwrap();
+        cx.simulate_click(options_group.center(), Default::default());
+        draw(cx);
+        assert!(cx.debug_bounds("table-context-copy-markdown").is_some());
+        assert!(cx.debug_bounds("table-context-open-cell-editor").is_some());
+        let align_right = cx.debug_bounds("table-context-align-right").unwrap();
+        cx.simulate_click(align_right.center(), Default::default());
+        draw(cx);
+        let [EditorEvent::ApplyTableOperation { operation, offset }] = &actions.borrow()[..] else {
+            panic!(
+                "expected one alignment operation, got {:?}",
+                actions.borrow()
             );
-            cx.update_window_entity(&view, |editor, window, cx| editor.undo(&Undo, window, cx));
-            draw(&mut cx);
-
-            actions.borrow_mut().clear();
-            let before_stale_guard =
-                view.read_with(&cx.cx, |editor, app| editor.persistable_text(app));
-            cx.update_window_entity(&view, |editor, window, cx| {
-                let revision = editor.revision;
-                let offset = source.find("甲").unwrap();
-                let target = editor.last_painted_tables[0].target;
-                let stale = table_chrome::Target {
-                    revision: target.revision + 1,
-                    ..target
-                };
-                editor.apply_table_menu_action(
-                    TableContextMenu {
-                        position: point(px(0.), px(0.)),
-                        revision,
-                        offset,
-                        column_offset: offset,
-                        can_delete_row: true,
-                        can_delete_column: true,
-                        native_target: Some(stale),
-                        native_style: None,
-                        view: TableMenuView::Main,
-                    },
-                    TableMenuAction::Operation(crate::tables::TableOp::DuplicateRow),
-                    window,
-                    cx,
-                );
-            });
-            draw(&mut cx);
-            assert!(
-                actions.borrow().is_empty(),
-                "a stale Native target must not fall back to App's whole-text path"
-            );
-            assert_eq!(
-                view.read_with(&cx.cx, |editor, app| editor.persistable_text(app)),
-                before_stale_guard
-            );
-
-            actions.borrow_mut().clear();
-            cx.simulate_mouse_down(position, MouseButton::Right, Default::default());
-            cx.simulate_mouse_up(position, MouseButton::Right, Default::default());
-            draw(&mut cx);
-            let options_group = cx.debug_bounds("table-context-options-group").unwrap();
-            cx.simulate_click(options_group.center(), Default::default());
-            draw(&mut cx);
-            assert!(cx.debug_bounds("table-context-copy-markdown").is_some());
-            assert!(cx.debug_bounds("table-context-open-cell-editor").is_some());
-            let align_right = cx.debug_bounds("table-context-align-right").unwrap();
-            cx.simulate_click(align_right.center(), Default::default());
-            draw(&mut cx);
-            let [EditorEvent::ApplyTableOperation { operation, offset }] = &actions.borrow()[..]
-            else {
-                panic!(
-                    "expected one alignment operation, got {:?}",
-                    actions.borrow()
-                );
-            };
-            assert_eq!(*operation, crate::tables::TableOp::AlignRight);
-            assert_eq!(*offset, source.find("备注").unwrap());
-        }
+        };
+        assert_eq!(*operation, crate::tables::TableOp::AlignRight);
+        assert_eq!(*offset, source.find("备注").unwrap());
     }
 
     #[test]
@@ -19361,7 +16018,7 @@ mod tests {
         let source = "| A | B | C |\n|---|---|---|\n|one|";
         let mut app = TestAppContext::single();
         app.update(super::bind_keys);
-        let (view, mut cx) = app.add_window_view(Editor::new);
+        let (view, cx) = app.add_window_view(Editor::new);
         cx.simulate_resize(size(px(680.), px(480.)));
         let actions = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let captured = actions.clone();
@@ -19373,13 +16030,69 @@ mod tests {
                 captured.borrow_mut().push(event.clone());
             })
         });
-        draw(&mut cx);
+        draw(cx);
+
+        let menu = view.read_with(&cx.cx, |editor, _| {
+            let table = crate::tables::find_table(source, 0).unwrap();
+            let header = table.source_row_for_data_row(0).unwrap();
+            let menu = table_menu_for_test(editor, source, 0, Some(2), None);
+            assert_eq!(menu.column_offset, header.cells[2].range.start);
+            assert!(menu.can_delete_column);
+            menu
+        });
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.apply_table_menu_action(
+                menu,
+                TableMenuAction::Operation(crate::tables::TableOp::DeleteColumn),
+                window,
+                cx,
+            );
+        });
+        let (operation, offset) = {
+            let events = actions.borrow();
+            let [EditorEvent::ApplyTableOperation { operation, offset }] = &events[..] else {
+                panic!("expected one table operation, got {events:?}");
+            };
+            (operation.clone(), *offset)
+        };
+        assert_eq!(operation, crate::tables::TableOp::DeleteColumn);
+        assert_eq!(offset, menu.column_offset);
+        let (range, replacement) = crate::tables::apply(source, offset, operation).unwrap();
+        let mut result = source.to_owned();
+        result.replace_range(range, &replacement);
+        let table = crate::tables::find_table(&result, 0).unwrap();
+        let header = table.source_row_for_data_row(0).unwrap();
+        assert_eq!(table.columns, 2);
+        assert_eq!(&result[header.cells[0].range.clone()], "A");
+        assert_eq!(&result[header.cells[1].range.clone()], "B");
+        assert!(result.ends_with("|one|"));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn native_table_context_menu_virtual_column_hit_and_flyout() {
+        let source = "| A | B | C |\n|---|---|---|\n|one|";
+        let mut app = TestAppContext::single();
+        app.update(super::bind_keys);
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.simulate_resize(size(px(680.), px(480.)));
+        let actions = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let captured = actions.clone();
+        let _events = cx.update_window_entity(&view, |editor, window, cx| {
+            window.activate_window();
+            editor.load(source.to_owned(), window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            cx.subscribe(&cx.entity(), move |_, _, event: &EditorEvent, _| {
+                captured.borrow_mut().push(event.clone());
+            })
+        });
+        draw(cx);
         let position = view.read_with(&cx.cx, |editor, _| {
             editor.table_cell_bounds(0, 1, 2).unwrap().center()
         });
         cx.simulate_mouse_down(position, MouseButton::Right, Default::default());
         cx.simulate_mouse_up(position, MouseButton::Right, Default::default());
-        draw(&mut cx);
+        draw(cx);
         view.read_with(&cx.cx, |editor, _| {
             let menu = editor
                 .table_context_menu
@@ -19390,26 +16103,13 @@ mod tests {
             assert_eq!(menu.column_offset, header.cells[2].range.start);
             assert!(menu.can_delete_column);
         });
-        #[cfg(debug_assertions)]
-        {
-            let delete_column = cx.debug_bounds("table-context-delete-column").unwrap();
-            cx.simulate_click(delete_column.center(), Default::default());
-            let [EditorEvent::ApplyTableOperation { operation, offset }] = &actions.borrow()[..]
-            else {
-                panic!("expected one table operation, got {:?}", actions.borrow());
-            };
-            assert_eq!(*operation, crate::tables::TableOp::DeleteColumn);
-            let (range, replacement) =
-                crate::tables::apply(source, *offset, operation.clone()).unwrap();
-            let mut result = source.to_owned();
-            result.replace_range(range, &replacement);
-            let table = crate::tables::find_table(&result, 0).unwrap();
-            let header = table.source_row_for_data_row(0).unwrap();
-            assert_eq!(table.columns, 2);
-            assert_eq!(&result[header.cells[0].range.clone()], "A");
-            assert_eq!(&result[header.cells[1].range.clone()], "B");
-            assert!(result.ends_with("|one|"));
-        }
+        let delete_column = cx.debug_bounds("table-context-delete-column").unwrap();
+        cx.simulate_click(delete_column.center(), Default::default());
+        let [EditorEvent::ApplyTableOperation { operation, offset }] = &actions.borrow()[..] else {
+            panic!("expected one table operation, got {:?}", actions.borrow());
+        };
+        assert_eq!(*operation, crate::tables::TableOp::DeleteColumn);
+        assert_eq!(*offset, source.find("C").unwrap());
     }
 
     #[test]
@@ -19417,7 +16117,7 @@ mod tests {
         let source = "| A | B |\n|---|---|\n| one | two |\n# Keep | this heading\n";
         let mut app = TestAppContext::single();
         app.update(super::bind_keys);
-        let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
+        let (view, cx) = app.add_window_view(Editor::new);
         cx.simulate_resize(size(px(640.), px(440.)));
         let actions = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let captured = actions.clone();
@@ -19430,14 +16130,134 @@ mod tests {
                 captured.borrow_mut().push(event.clone());
             })
         });
-        draw(&mut cx);
-        view.read_with(&cx.cx, |editor, _| {
+        draw(cx);
+        let offset = source.find("one").unwrap();
+        let menu = view.read_with(&cx.cx, |editor, _| {
             assert!(
                 editor.native_index_is_dirty(),
                 "the Source table menu resolves its syntax from the line model"
             );
+            let menu = table_menu_for_test(editor, source, offset, None, None);
+            assert_eq!(menu.view, TableMenuView::Main);
+            assert!(menu.can_delete_row);
+            assert!(menu.can_delete_column);
+            menu
         });
-        #[cfg(debug_assertions)]
+
+        let dispatch = |editor: &mut Editor,
+                        window: &mut Window,
+                        cx: &mut Context<Editor>,
+                        action: TableMenuAction| {
+            editor.apply_table_menu_action(menu, action, window, cx);
+        };
+        let next_action = || {
+            let mut events = actions.borrow_mut();
+            assert_eq!(events.len(), 1, "unexpected actions: {events:?}");
+            match events.pop().unwrap() {
+                EditorEvent::ApplyTableOperation { operation, offset } => (operation, offset),
+                event => panic!("expected one table operation, got {event:?}"),
+            }
+        };
+
+        cx.update_window_entity(&view, |editor, window, cx| {
+            dispatch(
+                editor,
+                window,
+                cx,
+                TableMenuAction::Operation(crate::tables::TableOp::InsertRow),
+            );
+        });
+        let (operation, clicked_offset) = next_action();
+        assert_eq!(operation, crate::tables::TableOp::InsertRow);
+        let clicked = crate::tables::find_table(source, clicked_offset).unwrap();
+        assert!(
+            clicked
+                .body_rows()
+                .any(|row| row.range.contains(&clicked_offset))
+        );
+
+        actions.borrow_mut().clear();
+        cx.update_window_entity(&view, |editor, window, cx| {
+            dispatch(
+                editor,
+                window,
+                cx,
+                TableMenuAction::Operation(crate::tables::TableOp::AlignCenter),
+            );
+        });
+        let (operation, clicked_offset) = next_action();
+        assert_eq!(operation, crate::tables::TableOp::AlignCenter);
+        let table = crate::tables::find_table(source, clicked_offset).unwrap();
+        assert_eq!(table.columns, 2);
+
+        actions.borrow_mut().clear();
+        cx.update_window_entity(&view, |editor, window, cx| {
+            dispatch(
+                editor,
+                window,
+                cx,
+                TableMenuAction::Operation(crate::tables::TableOp::InsertRowAbove),
+            );
+        });
+        let (operation, _) = next_action();
+        assert_eq!(operation, crate::tables::TableOp::InsertRowAbove);
+
+        actions.borrow_mut().clear();
+        cx.update_window_entity(&view, |editor, window, cx| {
+            dispatch(
+                editor,
+                window,
+                cx,
+                TableMenuAction::Operation(crate::tables::TableOp::InsertColumnLeft),
+            );
+        });
+        let (operation, clicked_offset) = next_action();
+        assert_eq!(operation, crate::tables::TableOp::InsertColumnLeft);
+        let (range, replacement) = crate::tables::apply(source, clicked_offset, operation).unwrap();
+        let mut result = source.to_owned();
+        result.replace_range(range, &replacement);
+        assert_eq!(
+            result,
+            concat!(
+                "|  | A | B |\n",
+                "| --- |---|---|\n",
+                "|  | one | two |\n",
+                "# Keep | this heading\n",
+            )
+        );
+
+        actions.borrow_mut().clear();
+        cx.update_window_entity(&view, |editor, window, cx| {
+            dispatch(editor, window, cx, TableMenuAction::DeleteTable);
+        });
+        assert!(actions.borrow().is_empty());
+        assert_eq!(
+            view.read_with(&cx.cx, |editor, app| editor.persistable_text(app)),
+            source,
+            "Delete Table must stay inert without a validated Native target"
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn table_context_menu_source_mode_hit_groups_and_disablement() {
+        let source = "| A | B |\n|---|---|\n| one | two |\n# Keep | this heading\n";
+        let mut app = TestAppContext::single();
+        app.update(super::bind_keys);
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.simulate_resize(size(px(640.), px(440.)));
+        let actions = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let captured = actions.clone();
+        let _events = cx.update_window_entity(&view, |editor, window, cx| {
+            window.activate_window();
+            editor.load_for_mode(source.to_owned(), Mode::Source, window, cx);
+            editor.set_mode(Mode::Source, window, cx);
+            assert!(editor.native_index_is_dirty());
+            cx.subscribe(&cx.entity(), move |_, _, event: &EditorEvent, _| {
+                captured.borrow_mut().push(event.clone());
+            })
+        });
+        draw(cx);
         let next_action = || {
             let mut events = actions.borrow_mut();
             assert_eq!(events.len(), 1, "unexpected actions: {events:?}");
@@ -19458,7 +16278,7 @@ mod tests {
         });
         cx.simulate_mouse_down(position, MouseButton::Right, Default::default());
         cx.simulate_mouse_up(position, MouseButton::Right, Default::default());
-        draw(&mut cx);
+        draw(cx);
         view.read_with(&cx.cx, |editor, _| {
             let menu = editor
                 .table_context_menu
@@ -19467,82 +16287,67 @@ mod tests {
             assert!(menu.can_delete_row);
             assert!(menu.can_delete_column);
         });
-        #[cfg(debug_assertions)]
-        {
-            assert!(cx.debug_bounds("table-context-insert-row-below").is_some());
-            assert!(cx.debug_bounds("table-context-delete-row").is_some());
-            assert!(cx.debug_bounds("table-context-options-group").is_some());
-            assert!(
-                cx.debug_bounds("table-context-delete-table").is_none(),
-                "Delete Table requires a validated painted Native target"
-            );
-            let insert_row = cx.debug_bounds("table-context-insert-row-below").unwrap();
-            cx.simulate_click(insert_row.center(), Default::default());
-            draw(&mut cx);
-            let (operation, offset) = next_action();
-            assert_eq!(operation, crate::tables::TableOp::InsertRow);
-            let clicked = crate::tables::find_table(source, offset).unwrap();
-            assert!(clicked.body_rows().any(|row| row.range.contains(&offset)));
+        assert!(cx.debug_bounds("table-context-insert-row-below").is_some());
+        assert!(cx.debug_bounds("table-context-delete-row").is_some());
+        assert!(cx.debug_bounds("table-context-options-group").is_some());
+        assert!(
+            cx.debug_bounds("table-context-delete-table").is_none(),
+            "Delete Table requires a validated painted Native target"
+        );
+        let insert_row = cx.debug_bounds("table-context-insert-row-below").unwrap();
+        cx.simulate_click(insert_row.center(), Default::default());
+        draw(cx);
+        let (operation, offset) = next_action();
+        assert_eq!(operation, crate::tables::TableOp::InsertRow);
+        let clicked = crate::tables::find_table(source, offset).unwrap();
+        assert!(clicked.body_rows().any(|row| row.range.contains(&offset)));
 
-            actions.borrow_mut().clear();
-            cx.simulate_mouse_down(position, MouseButton::Right, Default::default());
-            cx.simulate_mouse_up(position, MouseButton::Right, Default::default());
-            draw(&mut cx);
-            let options = cx.debug_bounds("table-context-options-group").unwrap();
-            cx.simulate_click(options.center(), Default::default());
-            draw(&mut cx);
-            assert!(cx.debug_bounds("native-table-style-0").is_none());
-            assert!(
-                cx.debug_bounds("table-context-copy-markdown").is_none(),
-                "Copy as Markdown requires a validated painted Native target"
-            );
-            assert!(cx.debug_bounds("table-context-open-cell-editor").is_some());
-            let align_center = cx.debug_bounds("table-context-align-center").unwrap();
-            cx.simulate_click(align_center.center(), Default::default());
-            draw(&mut cx);
-            let (operation, offset) = next_action();
-            assert_eq!(operation, crate::tables::TableOp::AlignCenter);
-            let table = crate::tables::find_table(source, offset).unwrap();
-            assert_eq!(table.columns, 2);
+        actions.borrow_mut().clear();
+        cx.simulate_mouse_down(position, MouseButton::Right, Default::default());
+        cx.simulate_mouse_up(position, MouseButton::Right, Default::default());
+        draw(cx);
+        let options = cx.debug_bounds("table-context-options-group").unwrap();
+        cx.simulate_click(options.center(), Default::default());
+        draw(cx);
+        assert!(cx.debug_bounds("native-table-style-0").is_none());
+        assert!(
+            cx.debug_bounds("table-context-copy-markdown").is_none(),
+            "Copy as Markdown requires a validated painted Native target"
+        );
+        assert!(cx.debug_bounds("table-context-open-cell-editor").is_some());
+        let align_center = cx.debug_bounds("table-context-align-center").unwrap();
+        cx.simulate_click(align_center.center(), Default::default());
+        draw(cx);
+        let (operation, offset) = next_action();
+        assert_eq!(operation, crate::tables::TableOp::AlignCenter);
+        let table = crate::tables::find_table(source, offset).unwrap();
+        assert_eq!(table.columns, 2);
 
-            actions.borrow_mut().clear();
-            cx.simulate_mouse_down(position, MouseButton::Right, Default::default());
-            cx.simulate_mouse_up(position, MouseButton::Right, Default::default());
-            draw(&mut cx);
-            let rows = cx.debug_bounds("table-context-row-group").unwrap();
-            cx.simulate_click(rows.center(), Default::default());
-            draw(&mut cx);
-            let insert_above = cx.debug_bounds("table-context-insert-row-above").unwrap();
-            cx.simulate_click(insert_above.center(), Default::default());
-            draw(&mut cx);
-            let (operation, _) = next_action();
-            assert_eq!(operation, crate::tables::TableOp::InsertRowAbove);
+        actions.borrow_mut().clear();
+        cx.simulate_mouse_down(position, MouseButton::Right, Default::default());
+        cx.simulate_mouse_up(position, MouseButton::Right, Default::default());
+        draw(cx);
+        let rows = cx.debug_bounds("table-context-row-group").unwrap();
+        cx.simulate_click(rows.center(), Default::default());
+        draw(cx);
+        let insert_above = cx.debug_bounds("table-context-insert-row-above").unwrap();
+        cx.simulate_click(insert_above.center(), Default::default());
+        draw(cx);
+        let (operation, _) = next_action();
+        assert_eq!(operation, crate::tables::TableOp::InsertRowAbove);
 
-            actions.borrow_mut().clear();
-            cx.simulate_mouse_down(position, MouseButton::Right, Default::default());
-            cx.simulate_mouse_up(position, MouseButton::Right, Default::default());
-            draw(&mut cx);
-            let columns = cx.debug_bounds("table-context-column-group").unwrap();
-            cx.simulate_click(columns.center(), Default::default());
-            draw(&mut cx);
-            let insert_left = cx.debug_bounds("table-context-insert-column-left").unwrap();
-            cx.simulate_click(insert_left.center(), Default::default());
-            draw(&mut cx);
-            let (operation, offset) = next_action();
-            assert_eq!(operation, crate::tables::TableOp::InsertColumnLeft);
-            let (range, replacement) = crate::tables::apply(source, offset, operation).unwrap();
-            let mut result = source.to_owned();
-            result.replace_range(range, &replacement);
-            assert_eq!(
-                result,
-                concat!(
-                    "|  | A | B |\n",
-                    "| --- |---|---|\n",
-                    "|  | one | two |\n",
-                    "# Keep | this heading\n",
-                )
-            );
-        }
+        actions.borrow_mut().clear();
+        cx.simulate_mouse_down(position, MouseButton::Right, Default::default());
+        cx.simulate_mouse_up(position, MouseButton::Right, Default::default());
+        draw(cx);
+        let columns = cx.debug_bounds("table-context-column-group").unwrap();
+        cx.simulate_click(columns.center(), Default::default());
+        draw(cx);
+        let insert_left = cx.debug_bounds("table-context-insert-column-left").unwrap();
+        cx.simulate_click(insert_left.center(), Default::default());
+        draw(cx);
+        let (operation, _) = next_action();
+        assert_eq!(operation, crate::tables::TableOp::InsertColumnLeft);
     }
 
     #[test]
@@ -19551,15 +16356,14 @@ mod tests {
         let original = format!("{table}# Keep | this heading\n");
         let mut app = TestAppContext::single();
         app.update(super::bind_keys);
-        let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
+        let (view, cx) = app.add_window_view(Editor::new);
         cx.simulate_resize(size(px(640.), px(460.)));
         cx.update_window_entity(&view, |editor, window, cx| {
             window.activate_window();
             editor.load(original.clone(), window, cx);
-            editor.force_native_rich = true;
             editor.set_mode(Mode::Rich, window, cx);
         });
-        draw(&mut cx);
+        draw(cx);
         let target = view.read_with(&cx.cx, |editor, _| editor.last_painted_tables[0].target);
         let offset = original.find("one").unwrap();
         let revision = view.read_with(&cx.cx, |editor, _| editor.revision);
@@ -19589,7 +16393,7 @@ mod tests {
         cx.update_window_entity(&view, |editor, window, cx| {
             editor.set_mode(Mode::Source, window, cx);
         });
-        draw(&mut cx);
+        draw(cx);
         view.read_with(&cx.cx, |editor, _| {
             assert_eq!(
                 editor.table_menu_source_bounds(menu(None)),
@@ -19600,18 +16404,35 @@ mod tests {
     }
 
     #[test]
+    fn format_flyout_without_text_bounds_skips_instead_of_panicking() {
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.simulate_resize(size(px(640.), px(460.)));
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.last_text_bounds = None;
+            let palette = DocumentPalette::for_window(window);
+            let viewport = window.viewport_size();
+            assert!(
+                editor
+                    .render_turn_into_flyout(turn_into::Kind::Text, viewport, palette, cx)
+                    .is_none(),
+                "a programmatically opened menu must wait for the first frame"
+            );
+        });
+    }
+
+    #[test]
     fn native_text_context_menu_offers_editing_actions_and_dismisses() {
         let mut app = TestAppContext::single();
         app.update(super::bind_keys);
-        let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
+        let (view, cx) = app.add_window_view(Editor::new);
         cx.simulate_resize(size(px(650.), px(460.)));
         cx.update_window_entity(&view, |editor, window, cx| {
             window.activate_window();
             editor.load("hello world".into(), window, cx);
-            editor.force_native_rich = true;
             editor.set_mode(Mode::Rich, window, cx);
         });
-        draw(&mut cx);
+        draw(cx);
         let position = view.read_with(&cx.cx, |editor, _| {
             let bounds = editor.last_text_bounds.expect("text bounds");
             bounds.origin + point(px(30.), px(12.))
@@ -19619,13 +16440,13 @@ mod tests {
         cx.simulate_mouse_move(position, None, Default::default());
         cx.simulate_mouse_down(position, MouseButton::Right, Default::default());
         cx.simulate_mouse_up(position, MouseButton::Right, Default::default());
-        draw(&mut cx);
+        draw(cx);
         view.read_with(&cx.cx, |editor, _| {
             assert!(editor.format_context_menu.is_some());
         });
 
         cx.simulate_keystrokes("escape");
-        draw(&mut cx);
+        draw(cx);
         view.read_with(&cx.cx, |editor, _| {
             assert!(editor.format_context_menu.is_none());
         });
@@ -19644,71 +16465,59 @@ mod tests {
         let before = "Opening\n\n![first](same.png)\n\n![second](same.png){width=85}\n\nEnd";
         let after = "Opening\n\n![first](same.png)\n\n\nEnd";
         let mut app = TestAppContext::single();
-        for native in [false, true] {
-            let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
-            cx.simulate_resize(size(px(680.), px(500.)));
-            let received = Rc::new(std::cell::RefCell::new(Vec::new()));
-            let events = received.clone();
-            let _sub = cx.update_window_entity(&view, |editor, window, cx| {
-                if !native {
-                    editor.enable_zorite_comparison();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.simulate_resize(size(px(680.), px(500.)));
+        let received = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let events = received.clone();
+        let _sub = cx.update_window_entity(&view, |editor, window, cx| {
+            editor.load(before.into(), window, cx);
+            editor.set_media_provider(Picture, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            cx.subscribe(&cx.entity(), move |_, _, event: &EditorEvent, _| {
+                if let EditorEvent::ImageDeleted(source) = event {
+                    events.borrow_mut().push(source.clone());
                 }
-                editor.load(before.into(), window, cx);
-                editor.set_media_provider(Picture, cx);
-                editor.force_native_rich = native;
-                editor.set_mode(Mode::Rich, window, cx);
-                cx.subscribe(&cx.entity(), move |_, _, event: &EditorEvent, _| {
-                    if let EditorEvent::ImageDeleted(source) = event {
-                        events.borrow_mut().push(source.clone());
-                    }
+            })
+        });
+        draw(cx);
+        draw(cx);
+        let position = view.read_with(&cx.cx, |editor, _cx| {
+            editor.last_block_images[1].bounds.center()
+        });
+        cx.simulate_mouse_move(position, None, Modifiers::default());
+        cx.simulate_mouse_down(position, MouseButton::Right, Modifiers::default());
+        cx.simulate_mouse_up(position, MouseButton::Right, Modifiers::default());
+        draw(cx);
+        let (menu_origin, menu_height) = cx.update(|window, _| {
+            let background = DocumentPalette::for_window(window).code_block_bg;
+            let scale = window.scale_factor();
+            let bounds = window
+                .painted_quads()
+                .into_iter()
+                .find(|quad| {
+                    quad.background.as_solid() == Some(background)
+                        && quad.bounds.size.height.0 > 35. * scale
                 })
-            });
-            draw(&mut cx);
-            draw(&mut cx);
-            let position = view.read_with(&cx.cx, |editor, cx| {
-                if native {
-                    editor.last_block_images[1].bounds.center()
-                } else {
-                    let bounds = editor.last_zorite_text_bounds.unwrap();
-                    let (top, bottom) = editor.rich.read(cx).row_band(4).unwrap();
-                    point(bounds.left() + px(12.), bounds.top() + (top + bottom) / 2.)
-                }
-            });
-            cx.simulate_mouse_move(position, None, Modifiers::default());
-            cx.simulate_mouse_down(position, MouseButton::Right, Modifiers::default());
-            cx.simulate_mouse_up(position, MouseButton::Right, Modifiers::default());
-            draw(&mut cx);
-            let (menu_origin, menu_height) = cx.update(|window, _| {
-                let background = DocumentPalette::for_window(window).code_block_bg;
-                let scale = window.scale_factor();
-                let bounds = window
-                    .painted_quads()
-                    .into_iter()
-                    .find(|quad| {
-                        quad.background.as_solid() == Some(background)
-                            && quad.bounds.size.height.0 > 35. * scale
-                    })
-                    .expect("image context menu")
-                    .bounds;
-                (
-                    point(px(bounds.left().0 / scale), px(bounds.top().0 / scale)),
-                    bounds.size.height.0 / scale,
-                )
-            });
-            // The destructive action is the final row.
-            let action = menu_origin + point(px(24.), px(menu_height - 10.));
-            cx.simulate_mouse_move(action, None, Modifiers::default());
-            cx.simulate_click(action, Modifiers::default());
-            view.read_with(&cx.cx, |editor, cx| assert_eq!(editor.text(cx), after));
-            assert_eq!(
-                received.borrow().as_slice(),
-                &[SharedString::from("same.png")]
-            );
+                .expect("image context menu")
+                .bounds;
+            (
+                point(px(bounds.left().0 / scale), px(bounds.top().0 / scale)),
+                bounds.size.height.0 / scale,
+            )
+        });
+        // The destructive action is the final row.
+        let action = menu_origin + point(px(24.), px(menu_height - 10.));
+        cx.simulate_mouse_move(action, None, Modifiers::default());
+        cx.simulate_click(action, Modifiers::default());
+        view.read_with(&cx.cx, |editor, cx| assert_eq!(editor.text(cx), after));
+        assert_eq!(
+            received.borrow().as_slice(),
+            &[SharedString::from("same.png")]
+        );
 
-            cx.update_window_entity(&view, |editor, window, cx| editor.undo(&Undo, window, cx));
-            view.read_with(&cx.cx, |editor, cx| assert_eq!(editor.text(cx), before));
-            assert_eq!(received.borrow().len(), 1);
-        }
+        cx.update_window_entity(&view, |editor, window, cx| editor.undo(&Undo, window, cx));
+        view.read_with(&cx.cx, |editor, cx| assert_eq!(editor.text(cx), before));
+        assert_eq!(received.borrow().len(), 1);
     }
 
     #[test]
@@ -19720,20 +16529,19 @@ mod tests {
             "- [ ] 看完把这份指南收起来\n"
         );
         let mut app = TestAppContext::single();
-        let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
+        let (view, cx) = app.add_window_view(Editor::new);
         cx.simulate_resize(size(px(700.), px(520.)));
         cx.update_window_entity(&view, |editor, window, cx| {
             window.activate_window();
             editor.load(source.to_owned(), window, cx);
-            editor.force_native_rich = true;
             editor.set_mode(Mode::Rich, window, cx);
             editor.focus(window, cx);
             let task = 8;
             let pos = Pos::new(task, 3);
             editor.set_selection(pos, pos, window, cx);
         });
-        draw(&mut cx);
-        draw(&mut cx);
+        draw(cx);
+        draw(cx);
         let checkbox = cx.update_window_entity(&view, |editor, window, _| {
             let checkbox = editor.task_checkbox_bounds(8).expect("task checkbox");
             let first = editor
@@ -19775,7 +16583,7 @@ mod tests {
             checkbox.center()
         });
         cx.simulate_click(checkbox, Default::default());
-        draw(&mut cx);
+        draw(cx);
         view.read_with(&cx.cx, |editor, cx| {
             assert_eq!(editor.persistable_text(cx), source.replace("[ ]", "[x]"));
         });
@@ -19788,25 +16596,24 @@ mod tests {
         let source = format!("{lead}{spacer}- [ ] 测试任务\n\nNext visible block.\n\n{spacer}");
         let task_line = lead.matches('\n').count() + spacer.matches('\n').count();
         let mut app = TestAppContext::single();
-        let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
+        let (view, cx) = app.add_window_view(Editor::new);
         cx.simulate_resize(size(px(400.), px(420.)));
         cx.update_window_entity(&view, |editor, window, cx| {
             editor.load(source.clone(), window, cx);
-            editor.force_native_rich = true;
             editor.set_mode(Mode::Rich, window, cx);
             editor.set_typewriter(true, window, cx);
         });
         // First measure a long wrapped paragraph, then scroll far enough that
         // it cannot be measured again while the task changes.
-        draw(&mut cx);
-        draw(&mut cx);
+        draw(cx);
+        draw(cx);
         cx.update_window_entity(&view, |editor, _, cx| {
             assert!(editor.native_blocks.wrap_height(2) > 0.);
             let top = editor.native_top_of_line(task_line).unwrap();
             editor.set_native_scroll_offset(top - 95., cx);
         });
-        draw(&mut cx);
-        draw(&mut cx);
+        draw(cx);
+        draw(cx);
         let geometry = |cx: &gpui::VisualTestContext| {
             view.read_with(&cx.cx, |editor, _| {
                 let bounds = editor.task_checkbox_bounds(task_line).unwrap();
@@ -19825,7 +16632,7 @@ mod tests {
                 )
             })
         };
-        let before = geometry(&cx);
+        let before = geometry(cx);
         let position = before.0.center();
         cx.simulate_mouse_move(position, None, Modifiers::default());
         for click_count in 1..=6 {
@@ -19841,8 +16648,8 @@ mod tests {
                 click_count,
                 ..Default::default()
             });
-            draw(&mut cx);
-            assert_eq!(geometry(&cx), before, "click {click_count} moved the view");
+            draw(cx);
+            assert_eq!(geometry(cx), before, "click {click_count} moved the view");
             assert_eq!(
                 view.read_with(&cx.cx, Editor::persistable_text),
                 if click_count % 2 == 1 {
@@ -19868,16 +16675,15 @@ mod tests {
             + "## 结束";
         let mut app = TestAppContext::single();
         app.update(super::bind_keys);
-        let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
+        let (view, cx) = app.add_window_view(Editor::new);
         cx.simulate_resize(size(px(650.), px(550.)));
         cx.update_window_entity(&view, |editor, window, cx| {
             window.activate_window();
             editor.load(source.clone(), window, cx);
-            editor.force_native_rich = true;
             editor.set_mode(Mode::Rich, window, cx);
             editor.focus(window, cx);
         });
-        draw(&mut cx);
+        draw(cx);
         let before = view.read_with(&cx.cx, |editor, _| {
             assert_eq!(editor.rich_surface(), Some(RichSurface::Native));
             assert!(editor.last_rows.iter().any(|row| row.shaped.text == "标题"));
@@ -19893,7 +16699,7 @@ mod tests {
         });
 
         cx.simulate_keystrokes("cmd-a");
-        draw(&mut cx);
+        draw(cx);
         cx.update_window_entity(&view, |editor, window, cx| {
             assert_eq!(editor.selection_range(cx), 0..source.len());
             assert_eq!(editor.scroll_y, 0.);
@@ -19943,90 +16749,62 @@ mod tests {
     fn image_drop_caret_uses_pointer_column_in_each_editor_surface() {
         let source = "caret line\n\n> quote first\n> quote target\n";
         let target_line = 3;
-        for surface in [RichSurface::Native, RichSurface::Zorite] {
-            for mode in [Mode::Source, Mode::Rich] {
-                if mode == Mode::Source && surface == RichSurface::Zorite {
-                    continue;
+        for mode in [Mode::Source, Mode::Rich] {
+            let mut app = TestAppContext::single();
+            let (view, cx) = app.add_window_view(Editor::new);
+            cx.simulate_resize(size(px(520.), px(420.)));
+            cx.update_window_entity(&view, |editor, window, cx| {
+                window.activate_window();
+                editor.load(source.to_owned(), window, cx);
+                editor.set_mode(mode, window, cx);
+            });
+            draw(cx);
+
+            let position = cx.update_window_entity(&view, |editor, _, _app| {
+                if mode == Mode::Source {
+                    let bounds = editor.last_text_bounds.unwrap();
+                    let y = editor.source_rows.heights.prefix(target_line) as f32
+                        * editor.row_height
+                        + PAD_Y
+                        - editor.scroll_y
+                        + editor.row_height * 0.5;
+                    point(bounds.left() + px(10.), bounds.top() + px(y))
+                } else {
+                    let bounds = editor.last_text_bounds.unwrap();
+                    let y = editor.native_top_of_line(target_line).unwrap()
+                        + editor.native_height_of_line(target_line) * 0.5
+                        + PAD_Y
+                        - editor.scroll_y;
+                    point(bounds.left() + px(10.), bounds.top() + px(y))
                 }
-                let mut app = TestAppContext::single();
-                let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
-                cx.simulate_resize(size(px(520.), px(420.)));
-                cx.update_window_entity(&view, |editor, window, cx| {
-                    window.activate_window();
-                    if surface == RichSurface::Zorite {
-                        editor.enable_zorite_comparison();
-                    }
-                    editor.load(source.to_owned(), window, cx);
-                    if surface == RichSurface::Native {
-                        editor.force_native_rich = true;
-                    }
-                    editor.set_mode(mode, window, cx);
-                });
-                draw(&mut cx);
+            });
+            cx.update_window_entity(&view, |editor, _, cx| {
+                let bounds = editor.last_text_bounds.unwrap();
+                let before = point(bounds.left(), bounds.top() + px(1.));
+                let after = point(position.x, bounds.top() + px(250.));
+                let mut resolve = |point| editor.image_drop_target_at(point, cx).unwrap();
+                assert_eq!(resolve(before).0, 0);
+                assert_eq!(resolve(after).0, source.len());
+                let (quote, _) = resolve(position);
+                assert!(quote == source.find('>').unwrap() || quote == source.len());
 
-                let position = cx.update_window_entity(&view, |editor, _, app| {
-                    if mode == Mode::Rich && surface == RichSurface::Zorite {
-                        let bounds = editor.last_zorite_text_bounds.unwrap();
-                        let (top, height) = editor.rich.read(app).row_layout()[target_line];
+                for offset in [2, 7] {
+                    let row = editor.last_rows.iter().find(|row| row.line == 0).unwrap();
+                    let (left, _) = editor.content_metrics(bounds);
+                    let p = row.caret_position(offset);
+                    let caret = Bounds::new(
                         point(
-                            bounds.left() + px(10.),
-                            bounds.top() + px(f32::from(top) + f32::from(height) / 2.),
-                        )
-                    } else if mode == Mode::Source {
-                        let bounds = editor.last_text_bounds.unwrap();
-                        let y = editor.source_rows.heights.prefix(target_line) as f32
-                            * editor.row_height
-                            + PAD_Y
-                            - editor.scroll_y
-                            + editor.row_height * 0.5;
-                        point(bounds.left() + px(10.), bounds.top() + px(y))
-                    } else {
-                        let bounds = editor.last_text_bounds.unwrap();
-                        let y = editor.native_top_of_line(target_line).unwrap()
-                            + editor.native_height_of_line(target_line) * 0.5
-                            + PAD_Y
-                            - editor.scroll_y;
-                        point(bounds.left() + px(10.), bounds.top() + px(y))
-                    }
-                });
-                cx.update_window_entity(&view, |editor, _, cx| {
-                    let zorite = mode == Mode::Rich && surface == RichSurface::Zorite;
-                    let bounds = if zorite {
-                        editor.last_zorite_text_bounds.unwrap()
-                    } else {
-                        editor.last_text_bounds.unwrap()
-                    };
-                    let before = point(bounds.left(), bounds.top() + px(1.));
-                    let after = point(position.x, bounds.top() + px(250.));
-                    let mut resolve = |point| editor.image_drop_target_at(point, cx).unwrap();
-                    assert_eq!(resolve(before).0, 0);
-                    assert_eq!(resolve(after).0, source.len());
-                    let (quote, _) = resolve(position);
-                    assert!(quote == source.find('>').unwrap() || quote == source.len());
-
-                    for offset in [2, 7] {
-                        let caret = if zorite {
-                            editor.rich.read(cx).bounds_for_offset(offset).unwrap()
-                        } else {
-                            let row = editor.last_rows.iter().find(|row| row.line == 0).unwrap();
-                            let (left, _) = editor.content_metrics(bounds);
-                            let p = row.caret_position(offset);
-                            Bounds::new(
-                                point(
-                                    px(left + row.inset) + p.x,
-                                    bounds.top() + px(PAD_Y + row.text_top) + p.y,
-                                ),
-                                size(px(0.), px(row.text_height)),
-                            )
-                        };
-                        let (actual, marker) =
-                            editor.image_drop_target_at(caret.center(), cx).unwrap();
-                        assert_eq!(actual, offset, "{mode:?} / {surface:?}");
-                        assert_eq!(marker.origin, caret.origin);
-                        assert!(marker.size.height > marker.size.width);
-                    }
-                });
-            }
+                            px(left + row.inset) + p.x,
+                            bounds.top() + px(PAD_Y + row.text_top) + p.y,
+                        ),
+                        size(px(0.), px(row.text_height)),
+                    );
+                    let (actual, marker) = editor.image_drop_target_at(caret.center(), cx).unwrap();
+                    assert_eq!(actual, offset, "{mode:?}");
+                    assert_eq!(marker.origin, caret.origin);
+                    assert!(marker.size.height > marker.size.width);
+                }
+            });
         }
     }
 
@@ -20044,7 +16822,7 @@ mod tests {
             "[web]: https://example.test\n",
         );
         let mut app = TestAppContext::single();
-        let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
+        let (view, cx) = app.add_window_view(Editor::new);
         let link_activated = std::rc::Rc::new(std::cell::Cell::new(false));
         let activated = link_activated.clone();
         let events = cx.update_window_entity(&view, |editor, window, cx| {
@@ -20063,7 +16841,7 @@ mod tests {
                 }
             })
         });
-        draw(&mut cx);
+        draw(cx);
         view.read_with(&cx.cx, |editor, cx| {
             let row = |line| {
                 editor
@@ -20110,7 +16888,7 @@ mod tests {
             )
         });
         cx.simulate_click(position, modifier);
-        draw(&mut cx);
+        draw(cx);
         view.read_with(&cx.cx, |editor, cx| {
             assert_eq!(
                 editor.cursor,
@@ -20124,7 +16902,7 @@ mod tests {
             let footnote = source.find("[^beta]").unwrap();
             editor.set_caret(Pos::new(4, footnote + 2), false, window, cx);
         });
-        draw(&mut cx);
+        draw(cx);
         view.read_with(&cx.cx, |editor, cx| {
             let row = editor.last_rows.iter().find(|row| row.line == 4).unwrap();
             assert!(row.shaped.text.contains("footnote[^beta]"));
@@ -20140,16 +16918,15 @@ mod tests {
         let fence = "```";
         let note = format!("Before.\n\n{fence}mermaid\n{malformed}\n{fence}\n\nAfter.");
         let mut app = TestAppContext::single();
-        let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
+        let (view, cx) = app.add_window_view(Editor::new);
         cx.update_window_entity(&view, |editor, window, cx| {
             let provider = crate::media::new(cx.entity().downgrade(), cx);
             editor.set_media_provider(provider, cx);
             editor.load(note.clone(), window, cx);
-            editor.force_native_rich = true;
             editor.set_mode(Mode::Rich, window, cx);
         });
         for _ in 0..4 {
-            draw(&mut cx);
+            draw(cx);
             cx.run_until_parked();
         }
         let point = cx.update_window_entity(&view, |editor, _window, _cx| {
@@ -20172,13 +16949,13 @@ mod tests {
             let selection = editor.selection_range(cx);
             assert_eq!(&note[selection], malformed);
         });
-        draw(&mut cx);
+        draw(cx);
         cx.simulate_input(valid);
         cx.update_window_entity(&view, |editor, window, cx| {
             editor.set_caret(Pos::default(), false, window, cx);
         });
         for _ in 0..4 {
-            draw(&mut cx);
+            draw(cx);
             cx.run_until_parked();
         }
         view.read_with(&cx.cx, |editor, cx| {
@@ -20204,14 +16981,13 @@ mod tests {
             "lazy continuation\n",
         );
         let mut app = TestAppContext::single();
-        let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
+        let (view, cx) = app.add_window_view(Editor::new);
         cx.update_window_entity(&view, |editor, window, cx| {
             window.activate_window();
             editor.load(source.to_owned(), window, cx);
-            editor.force_native_rich = true;
             editor.set_mode(Mode::Rich, window, cx);
         });
-        draw(&mut cx);
+        draw(cx);
         let hit = view.read_with(&cx.cx, |editor, app| {
             assert_eq!(editor.rich_surface, RichSurface::Native);
             let row = |line| {
@@ -20243,7 +17019,7 @@ mod tests {
             assert_eq!(pos, Pos::new(2, "> #### Quot".len()));
             editor.set_caret(Pos::new(2, 4), false, window, cx);
         });
-        draw(&mut cx);
+        draw(cx);
         view.read_with(&cx.cx, |editor, _| {
             let row = editor.last_rows.iter().find(|row| row.line == 2).unwrap();
             assert_eq!(row.shaped.text, "> #### Quoted **heading** ####");
@@ -20263,20 +17039,17 @@ mod tests {
         );
         let source = format!("{initial}{quoted}");
         let mut app = TestAppContext::single();
-        let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
-        let rich = cx.update_window_entity(&view, |editor, window, cx| {
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.update_window_entity(&view, |editor, window, cx| {
             window.activate_window();
-            editor.enable_zorite_comparison();
             editor.load(initial.to_owned(), window, cx);
             editor.set_mode(Mode::Rich, window, cx);
-            assert_eq!(editor.rich_surface(), Some(RichSurface::Zorite));
-            editor.rich.clone()
-        });
-        cx.update_window_entity(&rich, |editor, window, cx| {
-            editor.set_cursor(initial.len(), cx);
+            assert_eq!(editor.rich_surface(), Some(RichSurface::Native));
+            let caret = editor.doc.pos_of_byte(initial.len());
+            editor.set_caret(caret, false, window, cx);
             EntityInputHandler::replace_text_in_range(editor, None, quoted, window, cx);
         });
-        draw(&mut cx);
+        draw(cx);
         view.read_with(&cx.cx, |editor, cx| {
             assert_eq!(editor.rich_surface(), Some(RichSurface::Native));
             assert_eq!(editor.persistable_text(cx), source);
@@ -20294,7 +17067,7 @@ mod tests {
                 }
             }));
         });
-        draw(&mut cx);
+        draw(cx);
         let second = view.read_with(&cx.cx, |editor, cx| {
             let row = |line| {
                 editor
@@ -20324,7 +17097,7 @@ mod tests {
             assert_eq!(pos, Pos::new(3, "延".len()));
             editor.set_caret(pos, false, window, cx);
         });
-        draw(&mut cx);
+        draw(cx);
         assert_eq!(activated.borrow().as_deref(), Some("https://example.test"));
         view.read_with(&cx.cx, |editor, cx| {
             let row = |line| {
@@ -20341,106 +17114,18 @@ mod tests {
     }
 
     #[test]
-    fn zorite_wide_inline_math_fits_and_keeps_its_original_source_range() {
-        struct LocalMath;
-        impl MediaProvider for LocalMath {
-            fn display_math(&self, latex: &str, _: Option<&Path>) -> Option<MediaBitmap> {
-                let asset = crate::rendering::render_asset(
-                    latex,
-                    AssetKind::Math,
-                    None,
-                    crate::rendering::AssetFormat::Png,
-                )
-                .ok()?;
-                let pixels = image::load_from_memory(&asset.bytes).ok()?.to_rgba8();
-                Some(MediaBitmap {
-                    image: Arc::new(RenderImage::new(vec![image::Frame::new(pixels)])),
-                    width: asset.width as f32 / asset.pixel_scale,
-                    height: asset.height as f32 / asset.pixel_scale,
-                })
-            }
-        }
-        let source = "Preface before entering the inline equation.\n\n";
-        let pasted = "The measured expansion equals $a_0+a_1x+a_2x^2+a_3x^3+a_4x^4+a_5x^5+a_6x^6+a_7x^7+a_8x^8+a_9x^9+a_{10}x^{10}$ plus the measured remainder.";
-        let mut app = TestAppContext::single();
-        let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
-        cx.simulate_resize(size(px(290.), px(490.)));
-        let rich = cx.update_window_entity(&view, |editor, window, cx| {
-            window.activate_window();
-            editor.enable_zorite_comparison();
-            editor.load(source.to_owned(), window, cx);
-            editor.set_media_provider(LocalMath, cx);
-            editor.set_mode(Mode::Rich, window, cx);
-            editor.rich.clone()
-        });
-        cx.update_window_entity(&rich, |editor, window, cx| {
-            editor.set_cursor(source.len(), cx);
-            EntityInputHandler::replace_text_in_range(editor, None, pasted, window, cx);
-        });
-        draw(&mut cx);
-        let start = source.len() + pasted.find('$').unwrap();
-        let end = source.len() + pasted.rfind('$').unwrap() + 1;
-        let inspect = |editor: &zorite_editor::EditorState, window: &Window| {
-            let bounds = editor
-                .inline_math_bounds(start + 1)
-                .expect("formula is rendered");
-            assert!(
-                bounds.right() <= window.viewport_size().width,
-                "formula is clipped: {bounds:?}"
-            );
-            let before = editor.bounds_for_offset(start - 3).unwrap();
-            let after = editor.bounds_for_offset(end + 2).unwrap();
-            assert!(
-                bounds.top() > before.top(),
-                "wide formula moves below adjacent prose: {before:?} {bounds:?}"
-            );
-            assert!(
-                after.top() > bounds.bottom() || after.left() >= bounds.right(),
-                "following text must not overlap the raster: {bounds:?} {after:?}"
-            );
-            assert!(editor.inline_math_bounds(end).is_none());
-            assert_eq!(editor.text(), format!("{source}{pasted}"));
-            bounds
-        };
-        let initial_width = cx.update_window_entity(&rich, |editor, window, _| {
-            inspect(editor, window).size.width
-        });
-        cx.simulate_resize(size(px(252.), px(490.)));
-        draw(&mut cx);
-        let math_center = cx.update_window_entity(&rich, |editor, window, _| {
-            let bounds = inspect(editor, window);
-            assert!(
-                bounds.size.width < initial_width,
-                "resizing refits the raster"
-            );
-            bounds.center()
-        });
-        let clicked = Rc::new(std::cell::RefCell::new(None));
-        let _listener = cx.update(|_, cx| {
-            let clicked = clicked.clone();
-            cx.subscribe(&rich, move |_, event: &ZoriteEvent, _| {
-                if let ZoriteEvent::EditMath { range, .. } = event {
-                    *clicked.borrow_mut() = Some(range.clone());
-                }
-            })
-        });
-        cx.simulate_click(math_center, Modifiers::default());
-        assert_eq!(*clicked.borrow(), Some(start..end));
-    }
-
-    #[test]
     fn native_rich_projects_and_paints_highlights_across_wrapped_rows() {
         let fixture = "Preface.\n\nText ***combined*** and [link](#target) before ==one highlighted phrase which wraps at a narrow viewport== and a == b == c.\n";
         let source = fixture.to_owned() + &"\nAppendix.\n".repeat(1800);
         let mut app = TestAppContext::single();
-        let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
+        let (view, cx) = app.add_window_view(Editor::new);
         cx.simulate_resize(size(px(300.), px(420.)));
         cx.update_window_entity(&view, |editor, window, cx| {
             window.activate_window();
             editor.load(source.clone(), window, cx);
             editor.set_mode(Mode::Rich, window, cx);
         });
-        draw(&mut cx);
+        draw(cx);
         cx.update_window_entity(&view, |editor, window, cx| {
             assert_eq!(editor.rich_surface(), Some(RichSurface::Native));
             let row = editor.last_rows.iter().find(|row| row.line == 2).unwrap();
@@ -20469,7 +17154,7 @@ mod tests {
             let source_col = editor.doc.line(2).find("highlighted").unwrap() + 2;
             editor.set_selection(Pos::new(2, source_col), Pos::new(2, source_col), window, cx);
         });
-        draw(&mut cx);
+        draw(cx);
         view.read_with(&cx.cx, |editor, cx| {
             let row = editor.last_rows.iter().find(|row| row.line == 2).unwrap();
             assert!(
@@ -20486,14 +17171,14 @@ mod tests {
         let fixture = "Prelude.\n\n---\n\nHeading\n---\n\n    #### indented literal\n    * literal code\n\n~~~rust\nlet marker = \"***\";\n~~~\n\nDouble escaped \\*text\\*.\n";
         let source = fixture.to_owned() + &"\nAdditional note content.\n".repeat(1600);
         let mut app = TestAppContext::single();
-        let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
+        let (view, cx) = app.add_window_view(Editor::new);
         cx.simulate_resize(size(px(580.), px(660.)));
         cx.update_window_entity(&view, |editor, window, cx| {
             window.activate_window();
             editor.load(source.clone(), window, cx);
             editor.set_mode(Mode::Rich, window, cx);
         });
-        draw(&mut cx);
+        draw(cx);
 
         let inspect_rule = |cx: &mut gpui::VisualTestContext| {
             cx.update(|window, _| {
@@ -20515,7 +17200,7 @@ mod tests {
                     })
             })
         };
-        let rule_center = inspect_rule(&mut cx).expect("actual horizontal divider painted");
+        let rule_center = inspect_rule(cx).expect("actual horizontal divider painted");
         cx.update_window_entity(&view, |editor, window, _| {
             assert_eq!(editor.rich_surface(), Some(RichSurface::Native));
             let row = |line| {
@@ -20553,8 +17238,8 @@ mod tests {
         });
 
         cx.simulate_click(rule_center, Modifiers::default());
-        draw(&mut cx);
-        assert!(inspect_rule(&mut cx).is_none());
+        draw(cx);
+        assert!(inspect_rule(cx).is_none());
         cx.update_window_entity(&view, |editor, window, cx| {
             assert_eq!(editor.cursor.line, 2);
             assert!(
@@ -20575,8 +17260,8 @@ mod tests {
             ));
             editor.set_selection(Pos::default(), Pos::default(), window, cx);
         });
-        draw(&mut cx);
-        assert!(inspect_rule(&mut cx).is_none());
+        draw(cx);
+        assert!(inspect_rule(cx).is_none());
         cx.update_window_entity(&view, |editor, window, cx| {
             let end = editor.doc.line_byte_start(2) + 2;
             assert!(editor.apply_source_transaction(
@@ -20591,8 +17276,8 @@ mod tests {
             editor.set_selection(Pos::default(), Pos::default(), window, cx);
             assert_eq!(editor.persistable_text(cx), source);
         });
-        draw(&mut cx);
-        assert!(inspect_rule(&mut cx).is_some());
+        draw(cx);
+        assert!(inspect_rule(cx).is_some());
     }
 
     #[test]
@@ -20602,16 +17287,15 @@ mod tests {
             "Lead in\n\n| Header column | Second column |\n| --- | ---: |\n| {paragraph} | Cell |\n| Next row | Last cell |\n\nAfter\n"
         );
         let mut app = TestAppContext::single();
-        let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
+        let (view, cx) = app.add_window_view(Editor::new);
         cx.simulate_resize(size(px(350.), px(560.)));
         cx.update_window_entity(&view, |editor, window, cx| {
             window.activate_window();
             editor.load(source.clone(), window, cx);
-            editor.force_native_rich = true;
             editor.set_mode(Mode::Rich, window, cx);
         });
-        draw(&mut cx);
-        draw(&mut cx);
+        draw(cx);
+        draw(cx);
         let (target, expected) = view.read_with(&cx.cx, |editor, _| {
             let cell = editor
                 .last_table_cells
@@ -20642,13 +17326,13 @@ mod tests {
             )
         });
         cx.simulate_click(target, Modifiers::default());
-        draw(&mut cx);
+        draw(cx);
         view.read_with(&cx.cx, |editor, cx| {
             assert_eq!(editor.doc.byte_of(editor.cursor), expected);
             assert_eq!(editor.persistable_text(cx), source);
         });
         cx.simulate_keystrokes("tab enter");
-        draw(&mut cx);
+        draw(cx);
         view.read_with(&cx.cx, |editor, cx| {
             let active = editor.active_table.as_ref().unwrap();
             assert_eq!((active.selected_row, active.selected_column), (2, 1));
@@ -20680,22 +17364,21 @@ mod tests {
             }
             source.push_str("\nAfter");
             let mut app = TestAppContext::single();
-            let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
+            let (view, cx) = app.add_window_view(Editor::new);
             cx.simulate_resize(size(px(500.), px(420.)));
             cx.update_window_entity(&view, |editor, window, cx| {
                 window.activate_window();
                 editor.load(source.clone(), window, cx);
-                editor.force_native_rich = true;
                 editor.set_mode(Mode::Rich, window, cx);
             });
-            draw(&mut cx);
+            draw(cx);
             cx.update_window_entity(&view, |editor, _, _| {
                 editor.scroll_y = editor.native_top_of_line(2).unwrap()
                     + target_row as f32 * native_blocks::table_row_height(editor.typography.size)
                     - 25.;
             });
-            draw(&mut cx);
-            draw(&mut cx);
+            draw(cx);
+            draw(cx);
             let (click, byte) = view.read_with(&cx.cx, |editor, _| {
                 let cell = editor
                     .last_table_cells
@@ -20735,13 +17418,13 @@ mod tests {
                 )
             });
             cx.simulate_click(click, Modifiers::default());
-            draw(&mut cx);
+            draw(cx);
             view.read_with(&cx.cx, |editor, cx| {
                 assert_eq!(editor.doc.byte_of(editor.cursor), byte);
                 assert_eq!(editor.persistable_text(cx), source);
             });
             cx.simulate_keystrokes("x");
-            draw(&mut cx);
+            draw(cx);
             view.read_with(&cx.cx, |editor, cx| {
                 let mut edited = source.clone();
                 edited.insert(byte, 'x');
@@ -20766,15 +17449,14 @@ mod tests {
             source.push_str(&row(values));
         }
         let mut app = TestAppContext::single();
-        let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
+        let (view, cx) = app.add_window_view(Editor::new);
         cx.simulate_resize(size(px(500.), px(420.)));
         cx.update_window_entity(&view, |editor, window, cx| {
             window.activate_window();
             editor.load(source, window, cx);
-            editor.force_native_rich = true;
             editor.set_mode(Mode::Rich, window, cx);
         });
-        draw(&mut cx);
+        draw(cx);
         cx.update_window_entity(&view, |editor, _, _| {
             let id = editor.blocks.block_at_line(2).unwrap().id;
             editor.native_blocks.set_table_row_heights(
@@ -20787,8 +17469,8 @@ mod tests {
                 + editor.native_blocks.table_row_heights(id).unwrap().top(150)
                 - 25.;
         });
-        draw(&mut cx);
-        draw(&mut cx);
+        draw(cx);
+        draw(cx);
         let first_visible_row = view.read_with(&cx.cx, |editor, _| {
             let viewport_top = editor.last_text_bounds.unwrap().top();
             editor
@@ -20802,8 +17484,8 @@ mod tests {
                 .expect("a table row crosses the viewport top")
         });
         cx.simulate_resize(size(px(350.), px(420.)));
-        draw(&mut cx);
-        draw(&mut cx);
+        draw(cx);
+        draw(cx);
         view.read_with(&cx.cx, |editor, _| {
             let viewport_top = editor.last_text_bounds.unwrap().top();
             let row_after_resize = editor
@@ -20817,161 +17499,6 @@ mod tests {
                 .expect("a table row crosses the viewport top after resize");
             assert_eq!(row_after_resize, first_visible_row);
         });
-    }
-
-    #[test]
-    fn zorite_picture_activation_uses_the_clicked_occurrence_and_provider() {
-        struct Picture(Arc<RenderImage>);
-        impl MediaProvider for Picture {
-            fn image(&self, source: &str, _: Option<&Path>) -> Option<Arc<RenderImage>> {
-                (source == "shared.png").then(|| self.0.clone())
-            }
-        }
-
-        let source = "Intro\n\n![first](shared.png)\n\n![second](shared.png)\n\nEnd";
-        let bitmap = Arc::new(RenderImage::new(vec![image::Frame::new(
-            image::RgbaImage::from_pixel(80, 40, image::Rgba([255, 0, 0, 255])),
-        )]));
-        let events = Rc::new(RefCell::new(Vec::new()));
-        let captured = events.clone();
-        let mut app = TestAppContext::single();
-        let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
-        cx.simulate_resize(size(px(600.), px(420.)));
-        let _subscription = cx.update_window_entity(&view, |editor, window, cx| {
-            window.activate_window();
-            editor.enable_zorite_comparison();
-            editor.load(source.to_owned(), window, cx);
-            editor.set_media_provider(Picture(bitmap.clone()), cx);
-            editor.set_mode(Mode::Rich, window, cx);
-            cx.subscribe(&cx.entity(), move |_, _, event: &EditorEvent, _| {
-                if let EditorEvent::ImageActivated { .. } = event {
-                    captured.borrow_mut().push(event.clone());
-                }
-            })
-        });
-        draw(&mut cx);
-        let hit = view.read_with(&cx.cx, |editor, cx| {
-            assert_eq!(editor.rich_surface(), Some(RichSurface::Zorite));
-            let bounds = editor.last_zorite_text_bounds.unwrap();
-            let (top, _) = editor.rich.read(cx).row_layout()[4];
-            point(bounds.left() + px(12.), bounds.top() + top + px(12.))
-        });
-        cx.simulate_click(hit, Modifiers::default());
-        assert!(matches!(
-            events.borrow().as_slice(),
-            [EditorEvent::ImageActivated {
-                source: target,
-                source_range: Some(range),
-                media: Some(media),
-                ..
-            }] if target.as_ref() == "shared.png"
-                && source.get(range.clone()) == Some("![second](shared.png)")
-                && Arc::ptr_eq(&media.image, &bitmap)
-        ));
-        view.read_with(&cx.cx, |editor, cx| assert_eq!(editor.text(cx), source));
-    }
-
-    #[test]
-    fn rich_image_body_click_and_drag_have_distinct_effects_on_both_surfaces() {
-        struct LocalPicture;
-        impl MediaProvider for LocalPicture {
-            fn image(&self, _: &str, _: Option<&Path>) -> Option<Arc<RenderImage>> {
-                let pixels = image::RgbaImage::from_pixel(120, 50, image::Rgba([100, 0, 0, 255]));
-                Some(Arc::new(RenderImage::new(vec![image::Frame::new(pixels)])))
-            }
-        }
-
-        const IMAGE: &str = "![说明](test.png){width=80}";
-        let source = format!("第一段\n\n{IMAGE}\n\n最后一段");
-        let expected = format!("第一段\n\n\n最后一段\n\n{IMAGE}");
-        for (force_native, surface) in [(false, RichSurface::Zorite), (true, RichSurface::Native)] {
-            let mut app = TestAppContext::single();
-            let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
-            cx.simulate_resize(size(px(680.), px(500.)));
-            let previews = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-            let captured = previews.clone();
-            let _subscription = cx.update_window_entity(&view, |editor, window, cx| {
-                if !force_native {
-                    editor.enable_zorite_comparison();
-                }
-                editor.load(source.clone(), window, cx);
-                editor.set_media_provider(LocalPicture, cx);
-                editor.force_native_rich = force_native;
-                editor.set_mode(Mode::Rich, window, cx);
-                cx.subscribe(&cx.entity(), move |_, _, event: &EditorEvent, _| {
-                    if let EditorEvent::ImageActivated {
-                        source,
-                        source_range,
-                        ..
-                    } = event
-                    {
-                        captured
-                            .borrow_mut()
-                            .push((source.clone(), source_range.clone()));
-                    }
-                })
-            });
-            draw(&mut cx);
-            draw(&mut cx);
-            let (image, below_text) = cx.update_window_entity(&view, |editor, _, cx| {
-                assert_eq!(editor.rich_surface(), Some(surface));
-                if force_native {
-                    let image = editor.last_block_images[0].bounds;
-                    let bounds = editor.last_text_bounds.unwrap();
-                    let y = editor.native_top_of_line(4).unwrap() + editor.native_height_of_line(4)
-                        - 2.;
-                    (
-                        image.center(),
-                        point(
-                            image.center().x,
-                            bounds.top() + px(PAD_Y + y - editor.scroll_y),
-                        ),
-                    )
-                } else {
-                    let bounds = editor.last_zorite_text_bounds.unwrap();
-                    let rich = editor.rich.read(cx);
-                    let (image_top, image_bottom) = rich.row_band(2).unwrap();
-                    let (_, last_bottom) = rich.row_band(4).unwrap();
-                    (
-                        point(
-                            bounds.left() + px(18.),
-                            bounds.top() + (image_top + image_bottom) / 2.,
-                        ),
-                        point(bounds.left() + px(18.), bounds.top() + last_bottom - px(2.)),
-                    )
-                }
-            });
-            let modifiers = Modifiers::default();
-            cx.simulate_mouse_move(image, None, modifiers);
-            cx.simulate_mouse_down(image, MouseButton::Left, modifiers);
-            assert!(previews.borrow().is_empty());
-            cx.simulate_mouse_move(below_text, MouseButton::Left, modifiers);
-            draw(&mut cx);
-            view.read_with(&cx.cx, |editor, cx| {
-                assert_eq!(editor.persistable_text(cx), source)
-            });
-            cx.simulate_mouse_up(below_text, MouseButton::Left, modifiers);
-            draw(&mut cx);
-            view.read_with(&cx.cx, |editor, cx| {
-                assert_eq!(editor.persistable_text(cx), expected)
-            });
-            assert!(previews.borrow().is_empty());
-
-            cx.update_window_entity(&view, |editor, window, cx| editor.undo(&Undo, window, cx));
-            draw(&mut cx);
-            view.read_with(&cx.cx, |editor, cx| {
-                assert_eq!(editor.persistable_text(cx), source)
-            });
-            cx.simulate_click(image, modifiers);
-            let start = source.find(IMAGE).unwrap();
-            assert_eq!(
-                &*previews.borrow(),
-                &[(
-                    SharedString::from("test.png"),
-                    Some(start..start + IMAGE.len())
-                )]
-            );
-        }
     }
 
     #[test]
@@ -20991,7 +17518,7 @@ mod tests {
             "87654321|76543210|65432109|5432109|4321098|321098|210987\n\nAfter."
         );
         let mut app = TestAppContext::single();
-        let (view, mut cx) = app.add_window_view(Editor::new);
+        let (view, cx) = app.add_window_view(Editor::new);
         cx.update_window_entity(&view, |editor, window, cx| {
             window.activate_window();
             editor.set_typography(16., 760., cx);
@@ -21004,8 +17531,8 @@ mod tests {
         });
         let viewport = size(px(900.), px(620.));
         cx.simulate_resize(viewport);
-        draw(&mut cx);
-        draw(&mut cx);
+        draw(cx);
+        draw(cx);
         view.read_with(&cx.cx, |editor, cx| {
             let rich_image = editor.last_block_images.first().unwrap().bounds;
             let prose = editor.last_rows.iter().find(|row| row.line == 3).unwrap();
@@ -21035,17 +17562,16 @@ mod tests {
             "Prelude.\n\n![{alt}](test.png)\n\n<img src=\"test.png\" alt=\"HTML caption\" width=\"120\">\n\n![](test.png)\n\nAfter."
         );
         let mut app = TestAppContext::single();
-        let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
+        let (view, cx) = app.add_window_view(Editor::new);
         cx.simulate_resize(size(px(240.), px(560.)));
         cx.update_window_entity(&view, |editor, window, cx| {
             window.activate_window();
             editor.load(source.clone(), window, cx);
             editor.set_media_provider(LocalPicture, cx);
-            editor.force_native_rich = true;
             editor.set_mode(Mode::Rich, window, cx);
         });
-        draw(&mut cx);
-        draw(&mut cx);
+        draw(cx);
+        draw(cx);
         let click = cx.update_window_entity(&view, |editor, window, cx| {
             let visual = |line| {
                 editor
@@ -21098,7 +17624,7 @@ mod tests {
             )
         });
         cx.simulate_click(click, Modifiers::default());
-        draw(&mut cx);
+        draw(cx);
         view.read_with(&cx.cx, |editor, cx| {
             let row = editor.last_rows.iter().find(|row| row.line == 2).unwrap();
             assert!(
@@ -21124,7 +17650,7 @@ mod tests {
         write(&temp.path().join("other.png"), 5, [82, 56, 12, 255]);
         let note = "Text before ![picture](picture.png) and after.\n";
         let mut app = TestAppContext::single();
-        let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
+        let (view, cx) = app.add_window_view(Editor::new);
         let provider = cx.update_window_entity(&view, |editor, window, cx| {
             let provider = crate::media::new_with_limits(
                 cx.entity().downgrade(),
@@ -21137,7 +17663,6 @@ mod tests {
             editor.set_media_provider(provider.clone(), cx);
             editor.set_document_path(Some(note_path.clone()), window, cx);
             editor.load(note.into(), window, cx);
-            editor.force_native_rich = true;
             editor.set_mode(Mode::Rich, window, cx);
             provider
         });
@@ -21152,8 +17677,8 @@ mod tests {
                 editor.native_blocks.inline_image("picture.png").cloned()
             })
         };
-        settle(&mut cx);
-        let first = native_image(&cx).expect("initial image in Native Rich");
+        settle(cx);
+        let first = native_image(cx).expect("initial image in Native Rich");
         assert_eq!(first.width, 3.);
         let _ = provider.image("other.png", Some(&note_path));
         cx.run_until_parked();
@@ -21161,7 +17686,7 @@ mod tests {
             provider.image("other.png", Some(&note_path)).is_some(),
             "the one-entry provider now holds the other image"
         );
-        assert!(Arc::ptr_eq(&first.image, &native_image(&cx).unwrap().image));
+        assert!(Arc::ptr_eq(&first.image, &native_image(cx).unwrap().image));
         drop(first);
 
         write(&picture, 8, [115, 24, 9, 255]);
@@ -21171,8 +17696,8 @@ mod tests {
             &crate::media::LocalImageSource::new("picture.png", Some(&note_path)).unwrap()
         ));
         provider.apply_local_image_versions(&crate::media::poll_local_images(images));
-        settle(&mut cx);
-        let second = native_image(&cx).expect("updated image in Native Rich");
+        settle(cx);
+        let second = native_image(cx).expect("updated image in Native Rich");
         assert_eq!(second.width, 8.);
         assert_eq!(&second.image.as_bytes(0).unwrap()[..4], &[9, 24, 115, 255]);
         assert_eq!(view.read_with(&cx.cx, |editor, cx| editor.text(cx)), note);
@@ -21210,7 +17735,7 @@ mod tests {
             "`![literal](wide.png)`\n",
         );
         let mut app = TestAppContext::single();
-        let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
+        let (view, cx) = app.add_window_view(Editor::new);
         cx.simulate_resize(size(px(700.), px(500.)));
         let image_events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let captured_image_events = image_events.clone();
@@ -21225,7 +17750,7 @@ mod tests {
                 }
             })
         });
-        draw(&mut cx);
+        draw(cx);
         let (prose_click, image_click, image_range, table_image_range) =
             view.read_with(&cx.cx, |editor, _| {
                 assert_eq!(editor.rich_surface(), Some(RichSurface::Native));
@@ -21263,13 +17788,13 @@ mod tests {
                 )
             });
         cx.simulate_click(prose_click, Modifiers::default());
-        draw(&mut cx);
+        draw(cx);
         view.read_with(&cx.cx, |editor, _| {
             assert!(editor.doc.byte_of(editor.cursor) < image_range.start);
             assert_eq!(editor.last_inline_images.len(), 3);
         });
         cx.simulate_click(image_click, Modifiers::default());
-        draw(&mut cx);
+        draw(cx);
         assert!(matches!(
             image_events.borrow().last(),
             Some(EditorEvent::ImageActivated {
@@ -21294,7 +17819,7 @@ mod tests {
                 .center()
         });
         cx.simulate_click(table_image_click, Modifiers::default());
-        draw(&mut cx);
+        draw(cx);
         assert!(matches!(
             image_events.borrow().last(),
             Some(EditorEvent::ImageActivated {
@@ -21348,7 +17873,7 @@ mod tests {
             | Head $u$ | Second |\n| --- | --- |\n| Body $v$ | $$w$$ |\n",
         );
         let mut app = TestAppContext::single();
-        let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
+        let (view, cx) = app.add_window_view(Editor::new);
         cx.simulate_resize(size(px(365.), px(900.)));
         cx.update_window_entity(&view, |editor, window, cx| {
             window.activate_window();
@@ -21357,7 +17882,7 @@ mod tests {
             editor.set_mode(Mode::Rich, window, cx);
         });
         for _ in 0..3 {
-            draw(&mut cx);
+            draw(cx);
         }
 
         let formula = |editor: &Editor, exact: &str| {
@@ -21437,7 +17962,7 @@ mod tests {
             )
         });
         cx.simulate_click(click, Modifiers::default());
-        draw(&mut cx);
+        draw(cx);
         view.read_with(&cx.cx, |editor, _| {
             let start = source.find("$v$").unwrap();
             assert!((start + 1..start + 3).contains(&editor.doc.byte_of(editor.cursor)));
@@ -21448,7 +17973,7 @@ mod tests {
         });
         let block = view.read_with(&cx.cx, |editor, _| formula(editor, "$$\n\\frac{1}{2}\n$$"));
         cx.simulate_click(block.bounds.center(), Modifiers::default());
-        draw(&mut cx);
+        draw(cx);
         view.read_with(&cx.cx, |editor, _| {
             assert!(
                 block
@@ -21466,117 +17991,56 @@ mod tests {
     }
 
     #[test]
-    fn crossline_formula_live_edit_switches_rich_surface_and_preserves_input() {
-        struct LocalMath;
-        impl MediaProvider for LocalMath {
-            fn display_math(&self, latex: &str, _: Option<&Path>) -> Option<MediaBitmap> {
-                let asset = crate::rendering::render_asset(
-                    latex,
-                    AssetKind::Math,
-                    None,
-                    crate::rendering::AssetFormat::Png,
-                )
-                .ok()?;
-                let pixels = image::load_from_memory(&asset.bytes).ok()?.to_rgba8();
-                Some(MediaBitmap {
-                    image: Arc::new(RenderImage::new(vec![image::Frame::new(pixels)])),
-                    width: asset.width as f32 / asset.pixel_scale,
-                    height: asset.height as f32 / asset.pixel_scale,
-                })
-            }
-        }
+    fn paste_ime_and_replacement_normalize_crlf_before_line_doc() {
+        let initial = "first\n";
+        let pasted = "a\r\nb\rc";
+        let after_paste = "first\na\nb\nc";
         let mut app = TestAppContext::single();
         app.update(|app| {
-            zorite_editor::bind_keys(app);
+            bind_keys(app);
             super::bind_keys(app);
         });
-        let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
-        let preface = "前文.\n\n";
-        let rich = cx.update_window_entity(&view, |editor, window, cx| {
-            window.activate_window();
-            editor.enable_zorite_comparison();
-            editor.load(preface.to_owned(), window, cx);
-            editor.set_media_provider(LocalMath, cx);
-            editor.set_mode(Mode::Rich, window, cx);
-            editor.rich.clone()
-        });
-        draw(&mut cx);
-        assert_eq!(
-            view.read_with(&cx.cx, |editor, _| editor.rich_surface()),
-            Some(RichSurface::Zorite)
-        );
-        cx.update_window_entity(&rich, |editor, _, cx| editor.set_cursor(preface.len(), cx));
-        cx.update_window_entity(&rich, |editor, window, cx| {
-            EntityInputHandler::replace_text_in_range(editor, None, "Before $a+", window, cx);
-        });
-        draw(&mut cx);
-        assert_eq!(
-            view.read_with(&cx.cx, |editor, _| editor.rich_surface()),
-            Some(RichSurface::Zorite)
-        );
-        cx.simulate_keystrokes("enter");
-        draw(&mut cx);
-        assert_eq!(
-            view.read_with(&cx.cx, |editor, cx| editor.persistable_text(cx)),
-            format!("{preface}Before $a+\n")
-        );
-        cx.update_window_entity(&rich, |editor, window, cx| {
-            EntityInputHandler::replace_and_mark_text_in_range(
-                editor,
-                None,
-                "b$",
-                Some(2..2),
-                window,
-                cx,
-            );
-        });
-        draw(&mut cx);
-        view.read_with(&cx.cx, |editor, cx| {
-            assert!(editor.is_composing(cx));
-            assert_eq!(editor.rich_surface(), Some(RichSurface::Zorite));
-            assert_eq!(
-                editor.persistable_text(cx),
-                format!("{preface}Before $a+\n")
-            );
-        });
-        cx.update_window_entity(&rich, |editor, window, cx| {
-            EntityInputHandler::replace_text_in_range(editor, None, "b$", window, cx);
-        });
-        draw(&mut cx);
-        let committed = format!("{preface}Before $a+\nb$");
-        view.read_with(&cx.cx, |editor, cx| {
-            assert!(!editor.is_composing(cx));
-            assert_eq!(editor.rich_surface(), Some(RichSurface::Native));
-            assert_eq!(editor.persistable_text(cx), committed);
-            assert_eq!(
-                editor.active_source_range(),
-                committed.len()..committed.len()
-            );
-            assert_eq!(editor.last_inline_maths.len(), 1);
-        });
-        cx.simulate_keystrokes("left");
-        draw(&mut cx);
-        view.read_with(&cx.cx, |editor, _| {
-            assert!(editor.last_inline_maths.is_empty());
-        });
-        cx.simulate_keystrokes("right");
-        draw(&mut cx);
-        assert_eq!(
-            view.read_with(&cx.cx, |editor, _| editor.last_inline_maths.len()),
-            1
-        );
+        app.write_to_clipboard(ClipboardItem::new_string(pasted.to_owned()));
+        let (view, cx) = app.add_window_view(Editor::new);
         cx.update_window_entity(&view, |editor, window, cx| {
-            EntityInputHandler::replace_text_in_range(editor, None, " after.", window, cx);
+            window.activate_window();
+            editor.load(initial.to_owned(), window, cx);
+            editor.focus(window, cx);
+            let end = editor.doc.pos_of_byte(editor.doc.total_bytes());
+            editor.set_caret(end, false, window, cx);
         });
-        draw(&mut cx);
-        assert_eq!(
-            view.read_with(&cx.cx, |editor, cx| editor.persistable_text(cx)),
-            format!("{committed} after.")
-        );
-        assert_eq!(
-            view.read_with(&cx.cx, |editor, _| editor.last_inline_maths.len()),
-            1
-        );
+        draw(cx);
+        cx.simulate_keystrokes("cmd-v");
+        draw(cx);
+        view.read_with(&cx.cx, |editor, app| {
+            assert_eq!(editor.doc.text(), after_paste);
+            assert!(!editor.doc.text().contains('\r'));
+            assert_eq!(editor.persistable_text(app), after_paste);
+        });
+        cx.update_window_entity(&view, |editor, window, cx| {
+            assert!(editor.undo_command(window, cx));
+        });
+        view.read_with(&cx.cx, |editor, app| {
+            assert_eq!(editor.persistable_text(app), initial);
+        });
+        cx.update_window_entity(&view, |editor, window, cx| {
+            assert!(editor.redo_command(window, cx));
+            assert_eq!(editor.persistable_text(cx), after_paste);
+
+            // IME commits and programmatic replacements share the same write
+            // entry, so neither may smuggle a CR into LF-only `LineDoc`.
+            let end = editor.doc.pos_of_byte(editor.doc.total_bytes());
+            editor.set_caret(end, false, window, cx);
+            EntityInputHandler::replace_text_in_range(editor, None, "d\r\ne", window, cx);
+            assert_eq!(editor.doc.text(), "first\na\nb\ncd\ne");
+            assert!(!editor.doc.text().contains('\r'));
+
+            let end = editor.doc.total_bytes();
+            editor.replace_bytes(end..end, "f\rg\r\nh", window, cx);
+            assert_eq!(editor.doc.text(), "first\na\nb\ncd\nef\ng\nh");
+            assert!(!editor.doc.text().contains('\r'));
+            assert_eq!(editor.persistable_text(cx), editor.doc.text());
+        });
     }
 
     #[test]
@@ -21602,7 +18066,7 @@ mod tests {
 
         let mut app = TestAppContext::single();
         app.update(|app| {
-            zorite_editor::bind_keys(app);
+            bind_keys(app);
             super::bind_keys(app);
         });
         let initial = "before after";
@@ -21610,26 +18074,23 @@ mod tests {
         let pasted = "$$\nx^2 + y\n$$";
         let expected = format!("before {pasted}after");
         app.write_to_clipboard(ClipboardItem::new_string(pasted.to_owned()));
-        let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
-        let rich = cx.update_window_entity(&view, |editor, window, cx| {
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.update_window_entity(&view, |editor, window, cx| {
             window.activate_window();
-            editor.enable_zorite_comparison();
             editor.load(initial.to_owned(), window, cx);
             editor.set_media_provider(LocalMath, cx);
             editor.set_mode(Mode::Rich, window, cx);
-            editor.rich.clone()
-        });
-        draw(&mut cx);
-        assert_eq!(
-            view.read_with(&cx.cx, |editor, _| editor.rich_surface()),
-            Some(RichSurface::Zorite)
-        );
-        cx.update_window_entity(&rich, |editor, window, cx| {
-            editor.set_cursor(insertion, cx);
+            let caret = editor.doc.pos_of_byte(insertion);
+            editor.set_caret(caret, false, window, cx);
             editor.focus(window, cx);
         });
+        draw(cx);
+        assert_eq!(
+            view.read_with(&cx.cx, |editor, _| editor.rich_surface()),
+            Some(RichSurface::Native)
+        );
         cx.simulate_keystrokes("cmd-v");
-        draw(&mut cx);
+        draw(cx);
 
         view.read_with(&cx.cx, |editor, cx| {
             assert_eq!(editor.rich_surface(), Some(RichSurface::Native));
@@ -21644,7 +18105,7 @@ mod tests {
         cx.update_window_entity(&view, |editor, window, cx| {
             assert!(editor.undo_command(window, cx));
         });
-        draw(&mut cx);
+        draw(cx);
         view.read_with(&cx.cx, |editor, cx| {
             assert_eq!(editor.persistable_text(cx), initial);
             assert_eq!(editor.active_source_range(), insertion..insertion);
@@ -21654,11 +18115,11 @@ mod tests {
         cx.update_window_entity(&view, |editor, window, cx| {
             assert!(editor.redo_command(window, cx));
         });
-        draw(&mut cx);
+        draw(cx);
         cx.update_window_entity(&view, |editor, window, cx| {
             editor.set_mode(Mode::Source, window, cx);
         });
-        draw(&mut cx);
+        draw(cx);
         view.read_with(&cx.cx, |editor, cx| {
             assert_eq!(editor.mode(), Mode::Source);
             assert_eq!(editor.persistable_text(cx), expected);
@@ -21670,7 +18131,7 @@ mod tests {
         cx.update_window_entity(&view, |editor, window, cx| {
             editor.set_mode(Mode::Rich, window, cx);
         });
-        draw(&mut cx);
+        draw(cx);
         view.read_with(&cx.cx, |editor, cx| {
             assert_eq!(editor.rich_surface(), Some(RichSurface::Native));
             assert_eq!(editor.persistable_text(cx), expected);
@@ -21709,7 +18170,7 @@ mod tests {
             "> Quoted before $u +\n> v$ quoted after.\n",
         );
         let mut app = TestAppContext::single();
-        let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
+        let (view, cx) = app.add_window_view(Editor::new);
         cx.simulate_resize(size(px(480.), px(600.)));
         cx.update_window_entity(&view, |editor, window, cx| {
             window.activate_window();
@@ -21717,7 +18178,7 @@ mod tests {
             editor.set_media_provider(LocalMath, cx);
             editor.set_mode(Mode::Rich, window, cx);
         });
-        draw(&mut cx);
+        draw(cx);
         let click = view.read_with(&cx.cx, |editor, _| {
             assert_eq!(editor.rich_surface(), Some(RichSurface::Native));
             let text = |line| {
@@ -21747,7 +18208,7 @@ mod tests {
             editor.last_inline_maths[0].bounds.center()
         });
         cx.simulate_click(click, Modifiers::default());
-        draw(&mut cx);
+        draw(cx);
         view.read_with(&cx.cx, |editor, _| {
             assert!(
                 editor
@@ -21777,11 +18238,11 @@ mod tests {
     #[test]
     fn source_soft_wraps_without_horizontal_scroll() {
         let mut app = TestAppContext::single();
-        let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
+        let (view, cx) = app.add_window_view(Editor::new);
         let fixture = "# Finder drop check\n\nInkling native audit Finder fixture R4.\n";
-        load_ime_editor(&view, &mut cx, fixture);
+        load_ime_editor(&view, cx, fixture);
         cx.simulate_resize(size(px(650.), px(440.)));
-        draw(&mut cx);
+        draw(cx);
         let scroll = |cx: &mut gpui::VisualTestContext, delta, modifiers| {
             let position = cx.update(|window, _| window.viewport_size().center());
             cx.simulate_event(ScrollEvent {
@@ -21801,8 +18262,8 @@ mod tests {
             shift: true,
             ..mods
         };
-        let trackpad_offset = scroll(&mut cx, horizontal, mods);
-        let shift_offset = scroll(&mut cx, shift_wheel, shifted);
+        let trackpad_offset = scroll(cx, horizontal, mods);
+        let shift_offset = scroll(cx, shift_wheel, shifted);
         assert_eq!(
             (trackpad_offset, shift_offset),
             (0., 0.),
@@ -21811,23 +18272,23 @@ mod tests {
 
         let line = format!("let name = {};", "混合🚀long_token".repeat(35));
         let source = format!("```rust\n{line}\n```\n{fixture}");
-        load_ime_editor(&view, &mut cx, &source);
+        load_ime_editor(&view, cx, &source);
         let row_count = |cx: &gpui::VisualTestContext| {
             view.read_with(&cx.cx, |editor, _| {
                 let row = editor.last_rows.iter().find(|row| row.line == 1).unwrap();
                 row.wrap.as_ref().map_or(1, |wrap| wrap.len())
             })
         };
-        let wide = row_count(&cx);
+        let wide = row_count(cx);
         assert!(wide > 4, "long tokens inside a fence must wrap");
         cx.simulate_resize(size(px(350.), px(440.)));
-        draw(&mut cx);
+        draw(cx);
         assert!(
-            row_count(&cx) > wide,
+            row_count(cx) > wide,
             "narrowing the pane reflows the same text"
         );
-        assert_eq!(scroll(&mut cx, horizontal, mods), 0.);
-        assert_eq!(scroll(&mut cx, shift_wheel, shifted), 0.);
+        assert_eq!(scroll(cx, horizontal, mods), 0.);
+        assert_eq!(scroll(cx, shift_wheel, shifted), 0.);
         view.read_with(&cx.cx, |editor, app| {
             assert_eq!(editor.text(app), source);
             assert_eq!(editor.persistable_text(app), source);
@@ -21836,13 +18297,13 @@ mod tests {
         cx.update_window_entity(&view, |editor, window, cx| {
             editor.set_caret(Pos::new(1, 4), false, window, cx);
         });
-        draw(&mut cx);
+        draw(cx);
         cx.update_window_entity(&view, |editor, window, cx| {
             editor.move_vertical(1, true, window, cx);
             assert_eq!(editor.cursor.line, 1);
             assert!(editor.cursor.col > 4);
         });
-        draw(&mut cx);
+        draw(cx);
         cx.update_window_entity(&view, |editor, window, cx| {
             let canvas = editor.last_text_bounds.unwrap();
             let row = editor.last_rows.iter().find(|row| row.line == 1).unwrap();
@@ -21857,221 +18318,6 @@ mod tests {
                 editor.character_index_for_point(rect.origin + point(px(0.), px(3.)), window, cx);
             assert_eq!(hit, Some(offset));
         });
-    }
-
-    fn assert_rich_code_scroll(surface: RichSurface) {
-        let mut app = TestAppContext::single();
-        let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
-        let line = format!(
-            "    result = compute(\"{}\")",
-            "长代码🚀long_token".repeat(15)
-        );
-        let source = format!(
-            "Lead in\n\n```python\ndef demo():\n{line}\n```\n\n{}",
-            "A paragraph below the code.\n\n".repeat(30)
-        );
-        let start = source.find(&line).unwrap();
-        let end = start + line.len();
-        let code_geometry = |cx: &mut gpui::VisualTestContext, byte: usize| {
-            cx.update_window_entity(&view, |editor, window, cx| {
-                if surface == RichSurface::Zorite {
-                    editor.rich.read(cx).bounds_for_offset(byte).unwrap()
-                } else {
-                    let canvas = editor.last_text_bounds.unwrap();
-                    let utf16 = editor.doc.utf16_of(editor.doc.pos_of_byte(byte));
-                    editor
-                        .bounds_for_range(utf16..utf16, canvas, window, cx)
-                        .unwrap()
-                }
-            })
-        };
-        let offsets = |cx: &gpui::VisualTestContext| {
-            view.read_with(&cx.cx, |editor, _| match surface {
-                RichSurface::Zorite => editor.rich_scroll.offset().map(f32::from),
-                RichSurface::Native => point(editor.scroll_x, -editor.scroll_y),
-            })
-        };
-        let selection = |cx: &mut gpui::VisualTestContext| {
-            cx.update_window_entity(&view, |editor, window, cx| {
-                if surface == RichSurface::Zorite {
-                    editor.rich.update(cx, |rich, cx| {
-                        EntityInputHandler::selected_text_range(rich, false, window, cx)
-                            .unwrap()
-                            .range
-                    })
-                } else {
-                    let range = editor.selection_range(cx);
-                    source[..range.start].encode_utf16().count()
-                        ..source[..range.end].encode_utf16().count()
-                }
-            })
-        };
-        cx.update_window_entity(&view, |editor, window, cx| {
-            window.activate_window();
-            if surface == RichSurface::Zorite {
-                editor.enable_zorite_comparison();
-            }
-            editor.load(source.clone(), window, cx);
-            editor.force_native_rich = surface == RichSurface::Native;
-            editor.set_mode(Mode::Rich, window, cx);
-            assert_eq!(editor.rich_surface, surface);
-        });
-        cx.simulate_resize(size(px(540.), px(450.)));
-        draw(&mut cx);
-        let wide = code_geometry(&mut cx, end).top() - code_geometry(&mut cx, start).top();
-        cx.simulate_resize(size(px(375.), px(450.)));
-        draw(&mut cx);
-        let first = code_geometry(&mut cx, start);
-        let last = code_geometry(&mut cx, end);
-        let short = code_geometry(&mut cx, source.find("demo").unwrap());
-        let narrow = last.top() - first.top();
-        let target = short.center();
-        let mods = Modifiers::default();
-        let shifted = Modifiers {
-            shift: true,
-            ..mods
-        };
-        let scroll = |cx: &mut gpui::VisualTestContext, delta, modifiers| {
-            cx.simulate_event(ScrollEvent {
-                position: target,
-                delta,
-                modifiers,
-                touch_phase: gpui::TouchPhase::Moved,
-                source: gpui::ScrollSource::Pointer,
-            });
-            draw(cx);
-        };
-        let initial = offsets(&cx);
-        scroll(
-            &mut cx,
-            gpui::ScrollDelta::Pixels(point(-px(65.), px(0.))),
-            mods,
-        );
-        let after_trackpad = offsets(&cx);
-        let after_trackpad_origin = code_geometry(&mut cx, start).origin;
-        scroll(&mut cx, gpui::ScrollDelta::Lines(point(-4., 0.)), mods);
-        let after_horizontal_wheel = offsets(&cx);
-        scroll(&mut cx, gpui::ScrollDelta::Lines(point(0., -4.)), shifted);
-        let after_shift_wheel = offsets(&cx);
-        eprintln!(
-            "{surface:?}: code height delta wide={wide:?}, narrow={narrow:?}; code origin {:?} → {after_trackpad_origin:?}; offsets {initial:?} → {after_trackpad:?} → {after_horizontal_wheel:?} → {after_shift_wheel:?}",
-            first.origin,
-        );
-        assert_eq!(initial, point(0., 0.));
-        assert_eq!(after_trackpad, initial, "horizontal trackpad motion");
-        assert_eq!(after_trackpad_origin, first.origin);
-        assert_eq!(code_geometry(&mut cx, source.find("demo").unwrap()), short);
-        assert_eq!(after_horizontal_wheel, initial, "horizontal wheel motion");
-        assert_eq!(after_shift_wheel, initial, "Shift+wheel motion");
-        assert!(
-            wide > px(0.) && narrow > wide,
-            "resizing must reflow the code"
-        );
-        assert!(last.left() < px(375.));
-
-        let select_start = start + 4;
-        let select_end = line
-            .match_indices("long_token")
-            .map(|(at, _)| start + at + 3)
-            .find(|&byte| {
-                let before = code_geometry(&mut cx, byte - 1);
-                let after = code_geometry(&mut cx, byte + 1);
-                before.top() > first.top() && before.top() == after.top()
-            })
-            .expect("ASCII caret inside a continuation row");
-        let a = code_geometry(&mut cx, select_start).center();
-        let b = code_geometry(&mut cx, select_end).center();
-        let select_start_utf16 = source[..select_start].encode_utf16().count();
-        let select_end_utf16 = source[..select_end].encode_utf16().count();
-        assert!(b.y > a.y, "drag must cross a visual row boundary");
-        cx.simulate_mouse_move(a, None, mods);
-        cx.simulate_mouse_down(a, MouseButton::Left, mods);
-        draw(&mut cx);
-        assert_eq!(selection(&mut cx), select_start_utf16..select_start_utf16);
-        cx.simulate_mouse_move(b, MouseButton::Left, mods);
-        cx.simulate_mouse_up(b, MouseButton::Left, mods);
-        draw(&mut cx);
-        assert_eq!(selection(&mut cx), select_start_utf16..select_end_utf16);
-        assert_eq!(view.read_with(&cx.cx, Editor::persistable_text), source);
-
-        scroll(
-            &mut cx,
-            gpui::ScrollDelta::Pixels(point(px(0.), -px(48.))),
-            mods,
-        );
-        let wheel = offsets(&cx);
-        assert_eq!(wheel, point(0., -48.));
-        let track = point(px(369.), px(420.));
-        cx.simulate_mouse_move(track, None, mods);
-        draw(&mut cx);
-        cx.simulate_click(track, mods);
-        draw(&mut cx);
-        let bar = offsets(&cx);
-        assert_eq!(bar.x, 0.);
-        assert!(bar.y < wheel.y, "scrollbar must move the viewport");
-    }
-
-    #[test]
-    fn native_rich_code_wraps_without_horizontal_scroll() {
-        assert_rich_code_scroll(RichSurface::Native);
-    }
-
-    #[test]
-    fn zorite_rich_code_wraps_without_horizontal_scroll() {
-        assert_rich_code_scroll(RichSurface::Zorite);
-    }
-
-    #[test]
-    fn zorite_code_urls_place_the_caret_without_opening_a_link() {
-        let source = concat!(
-            "```json\n{\"url\": \"https://example.org/fenced\"}\n```\n\n",
-            "    http://example.org/indented\n\n",
-            "> ~~~text\n> https://example.org/quoted\n> ~~~\n\n",
-            "- ```text\n  https://example.org/list\n  ```\n\n",
-            "[Help](https://example.org/help)\n",
-        );
-        let mut app = TestAppContext::single();
-        let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
-        cx.simulate_resize(size(px(680.), px(500.)));
-        let opened = Rc::new(RefCell::new(Vec::new()));
-        let captured = opened.clone();
-        let _subscription = cx.update_window_entity(&view, |editor, window, cx| {
-            window.activate_window();
-            editor.enable_zorite_comparison();
-            editor.load(source.to_owned(), window, cx);
-            editor.set_mode(Mode::Rich, window, cx);
-            assert_eq!(editor.rich_surface(), Some(RichSurface::Zorite));
-            cx.subscribe(&cx.entity(), move |_, _, event: &EditorEvent, _| {
-                if let EditorEvent::LinkActivated { target, .. } = event {
-                    captured.borrow_mut().push(target.clone());
-                }
-            })
-        });
-        let click_at = |cx: &mut gpui::VisualTestContext, offset| {
-            draw(cx);
-            let click = view.read_with(&cx.cx, |editor, cx| {
-                editor
-                    .rich
-                    .read(cx)
-                    .bounds_for_offset(offset)
-                    .unwrap()
-                    .center()
-            });
-            cx.simulate_click(click, Modifiers::default());
-        };
-        for sample in ["/fenced", "/indented", "/quoted", "/list"] {
-            let offset = source.find(sample).unwrap() + 2;
-            click_at(&mut cx, offset);
-            assert!(opened.borrow().is_empty(), "code opened a link: {sample}");
-            assert_eq!(
-                view.read_with(&cx.cx, |editor, cx| editor.selection_range(cx)),
-                offset..offset,
-                "click should place the caret inside code: {sample}"
-            );
-        }
-        click_at(&mut cx, source.find("Help").unwrap() + 2);
-        assert_eq!(opened.borrow().as_slice(), ["https://example.org/help"]);
-        assert_eq!(view.read_with(&cx.cx, Editor::persistable_text), source);
     }
 
     fn tail_click(view: &Entity<Editor>, cx: &mut gpui::VisualTestContext, source: &str) -> f32 {
@@ -22103,7 +18349,7 @@ mod tests {
         use blocks::BlockKind;
         let mut app = TestAppContext::single();
         app.update(super::bind_keys);
-        let (view, mut cx) = app.add_window_view(Editor::new);
+        let (view, cx) = app.add_window_view(Editor::new);
         cx.simulate_resize(size(px(550.), px(460.)));
         for (source, separator, kind) in [
             ("# Heading", "\n\n", BlockKind::Heading(1)),
@@ -22117,7 +18363,7 @@ mod tests {
             ("![preview](asset.png){width=100}", "\n\n", BlockKind::Image),
             ("```text\ncode\n```", "\n\n", BlockKind::FencedCode),
         ] {
-            let content_bottom = tail_click(&view, &mut cx, source);
+            let content_bottom = tail_click(&view, cx, source);
             cx.update_window_entity(&view, |editor, window, cx| {
                 assert_eq!(editor.persistable_text(cx), source);
                 assert!(!editor.can_undo());
@@ -22180,10 +18426,10 @@ mod tests {
     fn native_tail_composition_preserves_committed_bytes_and_undo() {
         let mut app = TestAppContext::single();
         app.update(super::bind_keys);
-        let (view, mut cx) = app.add_window_view(Editor::new);
+        let (view, cx) = app.add_window_view(Editor::new);
         cx.simulate_resize(size(px(550.), px(460.)));
         let source = "Intro\r\n\r\n## Heading";
-        tail_click(&view, &mut cx, source);
+        tail_click(&view, cx, source);
         cx.simulate_keystrokes("cmd-a");
         assert_eq!(
             view.read_with(&cx.cx, |editor, cx| editor.selection_range(cx)),
@@ -22220,7 +18466,7 @@ mod tests {
     fn native_tail_preserves_plain_and_open_block_editing() {
         let mut app = TestAppContext::single();
         app.update(super::bind_keys);
-        let (view, mut cx) = app.add_window_view(Editor::new);
+        let (view, cx) = app.add_window_view(Editor::new);
         cx.simulate_resize(size(px(550.), px(460.)));
         for source in [
             "",
@@ -22230,7 +18476,7 @@ mod tests {
             "```\ncode",
             "<div>\nRaw text",
         ] {
-            tail_click(&view, &mut cx, source);
+            tail_click(&view, cx, source);
             cx.simulate_input("next");
             assert_eq!(
                 view.read_with(&cx.cx, Editor::persistable_text),
@@ -22241,17 +18487,13 @@ mod tests {
 
     #[test]
     fn caret_bottom_scroll_reveals_clicks_and_keyboard_in_all_editors() {
-        for (mode, surface) in [
-            (Mode::Source, RichSurface::Native),
-            (Mode::Rich, RichSurface::Native),
-            (Mode::Rich, RichSurface::Zorite),
-        ] {
+        for mode in [Mode::Source, Mode::Rich] {
             let mut app = TestAppContext::single();
             app.update(|app| {
-                zorite_editor::bind_keys(app);
+                bind_keys(app);
                 super::bind_keys(app);
             });
-            let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
+            let (view, cx) = app.add_window_view(Editor::new);
             cx.simulate_resize(size(px(550.), px(420.)));
             let source: String = (0..34).map(|i| format!("Paragraph {i:02}\n\n")).collect();
             let source = source.trim_end().to_owned();
@@ -22263,14 +18505,9 @@ mod tests {
                     });
                 }
             };
-            let is_zorite = surface == RichSurface::Zorite;
             let set_scroll = |cx: &mut gpui::VisualTestContext, top| {
                 cx.update_window_entity(&view, |editor, _, cx| {
-                    if is_zorite {
-                        editor.set_zorite_scroll_offset(top, cx);
-                    } else {
-                        editor.set_native_scroll_offset(top, cx);
-                    }
+                    editor.set_native_scroll_offset(top, cx);
                 });
                 settle(cx);
             };
@@ -22280,108 +18517,81 @@ mod tests {
             let target_byte = source.rfind("Paragraph").unwrap() + 4;
             let geometry = |cx: &mut gpui::VisualTestContext| {
                 cx.update_window_entity(&view, |editor, window, cx| {
-                    let bounds = if is_zorite {
-                        editor.rich_scroll.bounds()
-                    } else {
-                        editor.last_text_bounds.unwrap()
-                    };
-                    let target = if is_zorite {
-                        editor.rich.read(cx).bounds_for_offset(target_byte).unwrap()
-                    } else {
-                        editor
-                            .bounds_for_range(target_byte..target_byte, bounds, window, cx)
-                            .unwrap()
-                    };
+                    let bounds = editor.last_text_bounds.unwrap();
+                    let target = editor
+                        .bounds_for_range(target_byte..target_byte, bounds, window, cx)
+                        .unwrap();
                     (bounds, target)
                 })
             };
             cx.update_window_entity(&view, |editor, window, cx| {
                 window.activate_window();
-                if is_zorite {
-                    editor.enable_zorite_comparison();
-                }
                 editor.load(source.clone(), window, cx);
-                editor.force_native_rich = !is_zorite;
                 editor.set_mode(mode, window, cx);
             });
-            settle(&mut cx);
+            settle(cx);
 
-            set_scroll(&mut cx, f32::MAX);
-            let max = top(&cx);
-            let (viewport, last) = geometry(&mut cx);
+            set_scroll(cx, f32::MAX);
+            let max = top(cx);
+            let (viewport, last) = geometry(cx);
             let free = f32::from(viewport.bottom() - last.bottom());
             assert!(
                 (100. ..200.).contains(&free),
-                "{mode:?} {surface:?}: last line at max scroll had {free}px below it"
+                "{mode:?}: last line at max scroll had {free}px below it"
             );
-            set_scroll(&mut cx, max - free + 20.);
-            let start = top(&cx);
-            let (_, target) = geometry(&mut cx);
+            set_scroll(cx, max - free + 20.);
+            let start = top(cx);
+            let (_, target) = geometry(cx);
             let position = target.center();
             let mods = Modifiers::default();
             cx.simulate_mouse_move(position, None, mods);
             cx.simulate_mouse_down(position, MouseButton::Left, mods);
-            settle(&mut cx);
-            assert_eq!(
-                top(&cx),
-                start,
-                "{mode:?} {surface:?}: moved while mouse was held"
-            );
+            settle(cx);
+            assert_eq!(top(cx), start, "{mode:?}: moved while mouse was held");
             cx.simulate_mouse_up(position, MouseButton::Left, mods);
-            settle(&mut cx);
+            settle(cx);
             assert!(
-                top(&cx) > start + 35.,
-                "{mode:?} {surface:?}: click did not reveal last line"
+                top(cx) > start + 35.,
+                "{mode:?}: click did not reveal last line"
             );
             assert_eq!(
                 view.read_with(&cx.cx, |editor, cx| editor.selection_range(cx)),
                 target_byte..target_byte
             );
 
-            if !is_zorite {
-                set_scroll(&mut cx, start);
-                let (_, target) = geometry(&mut cx);
-                let position = target.center();
-                let end = position + point(px(36.), px(0.));
-                cx.simulate_mouse_move(position, None, mods);
-                cx.simulate_mouse_down(position, MouseButton::Left, mods);
-                cx.simulate_mouse_move(end, MouseButton::Left, mods);
-                cx.simulate_mouse_up(end, MouseButton::Left, mods);
-                settle(&mut cx);
-                assert_eq!(
-                    top(&cx),
-                    start,
-                    "{mode:?} {surface:?}: drag selection moved the viewport"
-                );
-                let selected = view.read_with(&cx.cx, |editor, cx| editor.selection_range(cx));
-                assert!(
-                    !selected.is_empty(),
-                    "{mode:?} {surface:?}: drag from {position:?} to {end:?} produced {selected:?}"
-                );
-            }
-
-            set_scroll(&mut cx, 0.);
-            cx.update_window_entity(&view, |editor, window, cx| {
-                if is_zorite {
-                    editor
-                        .rich
-                        .update(cx, |editor, cx| editor.set_cursor(0, cx));
-                } else {
-                    editor.set_caret(Pos::default(), false, window, cx);
-                }
-            });
-            settle(&mut cx);
-            cx.simulate_keystrokes("ctrl-end");
-            settle(&mut cx);
-            assert!(
-                top(&cx) > 0.,
-                "{mode:?} {surface:?}: keyboard did not reveal last line"
+            set_scroll(cx, start);
+            let (_, target) = geometry(cx);
+            let position = target.center();
+            let end = position + point(px(36.), px(0.));
+            cx.simulate_mouse_move(position, None, mods);
+            cx.simulate_mouse_down(position, MouseButton::Left, mods);
+            cx.simulate_mouse_move(end, MouseButton::Left, mods);
+            cx.simulate_mouse_up(end, MouseButton::Left, mods);
+            settle(cx);
+            assert_eq!(
+                top(cx),
+                start,
+                "{mode:?}: drag selection moved the viewport"
             );
-            let (viewport, last) = geometry(&mut cx);
+            let selected = view.read_with(&cx.cx, |editor, cx| editor.selection_range(cx));
+            assert!(
+                !selected.is_empty(),
+                "{mode:?}: drag from {position:?} to {end:?} produced {selected:?}"
+            );
+
+            set_scroll(cx, 0.);
+            cx.update_window_entity(&view, |editor, window, cx| {
+                editor.set_caret(Pos::default(), false, window, cx);
+            });
+            settle(cx);
+            cx.simulate_keystrokes("ctrl-end");
+            settle(cx);
+            assert!(top(cx) > 0., "{mode:?}: keyboard did not reveal last line");
+            let (viewport, last) = geometry(cx);
             let free = f32::from(viewport.bottom() - last.bottom());
             assert!(
                 (55. ..115.).contains(&free),
-                "{mode:?} {surface:?}: keyboard left {free}px below the caret"
+                "{mode:?}: keyboard left {free}px below the caret"
             );
         }
     }
@@ -22389,12 +18599,12 @@ mod tests {
     #[test]
     fn reduced_motion_actually_disables_typewriter_scroll() {
         let mut app = TestAppContext::single();
-        let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
+        let (view, cx) = app.add_window_view(Editor::new);
         cx.simulate_resize(size(px(480.), px(360.)));
         cx.update_window_entity(&view, |editor, window, cx| {
             editor.load("one\ntwo\nthree\n".into(), window, cx);
         });
-        draw(&mut cx);
+        draw(cx);
 
         cx.update(|_, cx| {
             cx.set_reduce_motion(true);
@@ -22407,7 +18617,7 @@ mod tests {
                 "reduced motion must win over the typewriter preference"
             );
         });
-        draw(&mut cx);
+        draw(cx);
 
         cx.update(|_, cx| cx.set_reduce_motion(false));
         cx.update_window_entity(&view, |editor, window, cx| {
@@ -22426,105 +18636,19 @@ mod tests {
     }
 
     #[test]
-    fn zorite_typewriter_tracks_caret_moves_and_edits_near_center() {
-        let mut app = TestAppContext::single();
-        app.update(|app| zorite_editor::bind_keys(app));
-        let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
-        cx.simulate_resize(size(px(480.), px(360.)));
-        let source = (0..100)
-            .map(|line| {
-                format!(
-                    "Line {line:03} keeps the writing surface moving. {}\n",
-                    "The caret follows each wrapped row.".repeat(3)
-                )
-            })
-            .collect::<String>();
-        cx.update_window_entity(&view, |editor, window, cx| {
-            window.activate_window();
-            editor.enable_zorite_comparison();
-            editor.load(source.clone(), window, cx);
-            editor.set_typewriter(true, window, cx);
-            editor.set_mode(Mode::Rich, window, cx);
-            assert_eq!(editor.rich_surface(), Some(RichSurface::Zorite));
-        });
-        draw(&mut cx);
-        draw(&mut cx);
-
-        let next_frame = |cx: &mut gpui::VisualTestContext| {
-            cx.update(|window, cx| {
-                window.simulate_next_frame(cx);
-            });
-        };
-        let target = source
-            .match_indices('\n')
-            .nth(70)
-            .map(|(line_end, _)| line_end)
-            .expect("line 70");
-        cx.update_window_entity(&view, |editor, _, cx| {
-            editor
-                .rich
-                .update(cx, |rich, cx| rich.set_cursor(target, cx));
-        });
-        cx.run_until_parked();
-        draw(&mut cx);
-        next_frame(&mut cx);
-        next_frame(&mut cx);
-        draw(&mut cx);
-
-        let centered = |cx: &gpui::VisualTestContext| {
-            view.read_with(&cx.cx, |editor, cx| {
-                assert_eq!(editor.cursor.line, 70);
-                let rich = editor.rich.read(cx);
-                let caret = rich
-                    .caret_screen_bounds()
-                    .or_else(|| rich.painted_caret_bounds())
-                    .unwrap();
-                let viewport = editor.rich_scroll.bounds();
-                (
-                    -f32::from(editor.rich_scroll.offset().y),
-                    f32::from(caret.center().y - viewport.center().y).abs(),
-                )
-            })
-        };
-        let (moved_offset, error) = centered(&cx);
-        assert!(moved_offset > 0., "a lower caret must scroll the document");
-        assert!(error < 2., "caret after a move sat {error}px from center");
-
-        cx.simulate_keystrokes("x");
-        draw(&mut cx);
-        next_frame(&mut cx);
-        next_frame(&mut cx);
-        draw(&mut cx);
-        let (edited_offset, error) = centered(&cx);
-        assert!(
-            edited_offset > 0.,
-            "typing must keep the lower caret visible"
-        );
-        assert!(error < 2., "caret after typing sat {error}px from center");
-        view.read_with(&cx.cx, |editor, cx| {
-            assert!(
-                editor
-                    .persistable_text(cx)
-                    .contains(&format!("Line 070 keeps"))
-            );
-        });
-    }
-
-    #[test]
     fn text_drag_keeps_viewport_still_until_pointer_leaves_canvas() {
         for mode in [Mode::Source, Mode::Rich] {
             let mut app = TestAppContext::single();
-            let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
+            let (view, cx) = app.add_window_view(Editor::new);
             let source = (0..100)
                 .map(|line| format!("{line:03} {}\n", "source text ".repeat(30)))
                 .collect::<String>();
-            load_ime_editor(&view, &mut cx, &source);
+            load_ime_editor(&view, cx, &source);
             cx.update_window_entity(&view, |editor, window, cx| {
-                editor.force_native_rich = true;
                 editor.set_mode(mode, window, cx);
                 editor.set_typewriter(true, window, cx);
             });
-            draw(&mut cx);
+            draw(cx);
             let (bounds, text_left, row_height) = view.read_with(&cx.cx, |editor, _| {
                 let bounds = editor.last_text_bounds.expect("laid out editor");
                 (bounds, editor.content_metrics(bounds).0, editor.row_height)
@@ -22539,13 +18663,13 @@ mod tests {
             let start = at(16., 6.5);
             cx.simulate_mouse_move(start, None, mods);
             cx.simulate_mouse_down(start, MouseButton::Left, mods);
-            draw(&mut cx);
+            draw(cx);
             cx.simulate_mouse_move(
                 point(bounds.right() - px(6.), at(0., 10.5).y),
                 MouseButton::Left,
                 mods,
             );
-            draw(&mut cx);
+            draw(cx);
             let (anchor, cursor, x, y) = view.read_with(&cx.cx, |editor, _| {
                 (
                     editor.anchor,
@@ -22564,12 +18688,12 @@ mod tests {
             let outside = point(at(32., 0.).x, bounds.bottom() + px(35.));
             cx.simulate_mouse_move(outside, MouseButton::Left, mods);
             cx.run_until_parked();
-            draw(&mut cx);
+            draw(cx);
             let bottom_line = view.read_with(&cx.cx, |editor, _| editor.cursor.line);
             for _ in 0..4 {
                 cx.executor().advance_clock(Duration::from_millis(16));
                 cx.run_until_parked();
-                draw(&mut cx);
+                draw(cx);
             }
             let scrolled = view.read_with(&cx.cx, |editor, _| {
                 assert_eq!(editor.anchor, anchor);
@@ -22588,7 +18712,7 @@ mod tests {
             cx.simulate_mouse_up(track, MouseButton::Left, mods);
             cx.executor().advance_clock(Duration::from_millis(80));
             cx.run_until_parked();
-            draw(&mut cx);
+            draw(cx);
             view.read_with(&cx.cx, |editor, app| {
                 assert_eq!(
                     (editor.cursor, editor.scroll_y),
@@ -22605,7 +18729,7 @@ mod tests {
                 touch_phase: gpui::TouchPhase::Moved,
                 source: gpui::ScrollSource::Pointer,
             });
-            draw(&mut cx);
+            draw(cx);
             let after_wheel = view.read_with(&cx.cx, |editor, _| {
                 assert!((editor.scroll_y - (scrolled.1 + 48.)).abs() < 0.01);
                 assert_eq!((editor.anchor, editor.cursor), (anchor, scrolled.0));
@@ -22613,136 +18737,14 @@ mod tests {
             });
             cx.simulate_mouse_move(start, None, mods);
             cx.simulate_mouse_move(track, None, mods);
-            draw(&mut cx);
+            draw(cx);
             cx.simulate_click(track, mods);
-            draw(&mut cx);
+            draw(cx);
             view.read_with(&cx.cx, |editor, _| {
                 assert!(editor.scroll_y > after_wheel);
                 assert_eq!((editor.anchor, editor.cursor), (anchor, scrolled.0));
             });
         }
-    }
-
-    #[test]
-    fn zorite_drag_selects_through_gutters_and_scrolls_at_the_viewport_edge() {
-        let mut app = TestAppContext::single();
-        let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
-        let source = (0..100)
-            .map(|line| format!("Line {line:03} selectable.\n"))
-            .collect::<String>();
-        cx.update_window_entity(&view, |editor, _, _| editor.enable_zorite_comparison());
-        load_ime_editor(&view, &mut cx, &source);
-        cx.update_window_entity(&view, |editor, window, cx| {
-            editor.set_typography(16., 320., cx);
-            editor.set_mode(Mode::Rich, window, cx);
-            editor.set_typewriter(true, window, cx);
-        });
-        draw(&mut cx);
-
-        let (viewport, start, right, left, initial_offset) =
-            view.read_with(&cx.cx, |editor, cx| {
-                assert_eq!(editor.rich_surface(), Some(RichSurface::Zorite));
-                let viewport = editor.rich_scroll.bounds();
-                let bounds = editor.last_zorite_text_bounds.unwrap();
-                assert!(bounds.left() > viewport.left() + px(10.));
-                assert!(bounds.right() < viewport.right() - px(10.));
-                let rows = editor.rich.read(cx).row_layout();
-                let y = |row: usize| bounds.top() + rows[row].0 + rows[row].1 * 0.5;
-                (
-                    viewport,
-                    point(bounds.left() + px(25.), y(6)),
-                    point(bounds.right() + px(10.), y(10)),
-                    point(bounds.left() - px(10.), y(6)),
-                    editor.rich_scroll.offset().y,
-                )
-            });
-        let mods = Modifiers::default();
-        cx.simulate_mouse_move(start, None, mods);
-        cx.simulate_mouse_down(start, MouseButton::Left, mods);
-        draw(&mut cx);
-        let anchor = view.read_with(&cx.cx, |editor, _| editor.anchor);
-        cx.simulate_mouse_move(right, MouseButton::Left, mods);
-        draw(&mut cx);
-        view.read_with(&cx.cx, |editor, _| {
-            assert_eq!(editor.rich_scroll.offset().y, initial_offset);
-            assert_eq!(editor.anchor, anchor);
-            assert_eq!(editor.cursor, Pos::new(10, editor.doc.line(10).len()));
-        });
-        cx.simulate_mouse_up(right, MouseButton::Left, mods);
-        draw(&mut cx);
-
-        cx.simulate_mouse_move(left, None, mods);
-        cx.simulate_mouse_down(left, MouseButton::Left, mods);
-        draw(&mut cx);
-        view.read_with(&cx.cx, |editor, cx| {
-            assert_eq!(editor.anchor, Pos::new(6, 0));
-            assert!(editor.rich.read(cx).is_pointer_selecting());
-        });
-        let outside = point(start.x, viewport.bottom() + px(35.));
-        cx.simulate_mouse_move(outside, MouseButton::Left, mods);
-        cx.run_until_parked();
-        draw(&mut cx);
-        let edge_line = view.read_with(&cx.cx, |editor, _| editor.cursor.line);
-        for _ in 0..5 {
-            cx.executor().advance_clock(Duration::from_millis(16));
-            cx.run_until_parked();
-            draw(&mut cx);
-        }
-        let after_hold = view.read_with(&cx.cx, |editor, _| {
-            assert_eq!(editor.anchor, Pos::new(6, 0));
-            assert!(editor.cursor.line > edge_line);
-            assert!(editor.rich_scroll.offset().y < initial_offset);
-            (editor.cursor, editor.rich_scroll.offset().y)
-        });
-        cx.simulate_mouse_up(outside, MouseButton::Left, mods);
-        cx.executor().advance_clock(Duration::from_millis(80));
-        cx.run_until_parked();
-        draw(&mut cx);
-        view.read_with(&cx.cx, |editor, cx| {
-            assert!(!editor.rich.read(cx).is_pointer_selecting());
-            assert_eq!((editor.cursor, editor.rich_scroll.offset().y), after_hold);
-            assert_eq!(editor.text(cx), source);
-        });
-    }
-
-    #[test]
-    fn zorite_drag_from_below_document_is_not_a_tail_click() {
-        let mut app = TestAppContext::single();
-        let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
-        let source = "First line\nSecond line\n";
-        cx.update_window_entity(&view, |editor, _, _| editor.enable_zorite_comparison());
-        load_ime_editor(&view, &mut cx, source);
-        cx.update_window_entity(&view, |editor, window, cx| {
-            editor.set_mode(Mode::Rich, window, cx);
-        });
-        draw(&mut cx);
-        let (tail, in_text) = view.read_with(&cx.cx, |editor, cx| {
-            assert_eq!(editor.rich_surface(), Some(RichSurface::Zorite));
-            let bounds = editor.last_zorite_text_bounds.unwrap();
-            let tail = point(bounds.center().x, bounds.bottom() + px(40.));
-            assert!(editor.rich_scroll.bounds().contains(&tail));
-            let (_, row_height) = editor.rich.read(cx).row_layout()[0];
-            (
-                tail,
-                point(bounds.left() + px(25.), bounds.top() + row_height * 0.5),
-            )
-        });
-        let mods = Modifiers::default();
-        cx.simulate_mouse_move(tail, None, mods);
-        cx.simulate_mouse_down(tail, MouseButton::Left, mods);
-        draw(&mut cx);
-        cx.simulate_mouse_move(in_text, MouseButton::Left, mods);
-        draw(&mut cx);
-        view.read_with(&cx.cx, |editor, cx| {
-            let (selection, reversed) = editor.rich.read(cx).byte_selection();
-            assert!(reversed);
-            assert_eq!(selection.end, source.len());
-            assert!(selection.start < "First line".len());
-        });
-        cx.simulate_mouse_move(tail, MouseButton::Left, mods);
-        cx.simulate_mouse_up(tail, MouseButton::Left, mods);
-        draw(&mut cx);
-        assert_eq!(view.read_with(&cx.cx, Editor::persistable_text), source);
     }
 
     fn place_caret(
@@ -22783,22 +18785,22 @@ mod tests {
     fn ime_escape_cancels_preedit_and_saves_leave_committed_text_only() {
         let original = "> #### Heading inside a quote\n\nbody";
         let mut app = TestAppContext::single();
-        let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
-        load_ime_editor(&view, &mut cx, original);
+        let (view, cx) = app.add_window_view(Editor::new);
+        load_ime_editor(&view, cx, original);
         let caret = original.find("quote").expect("heading context");
 
         // macOS Pinyin callback order for typing "ni" before "quote":
         // repeated setMarkedText with no replacement range.
-        place_caret(&view, &mut cx, caret, original);
-        compose(&view, &mut cx, "n");
-        compose(&view, &mut cx, "ni");
-        assert_eq!(text(&view, &cx), "> #### Heading inside a niquote\n\nbody");
+        place_caret(&view, cx, caret, original);
+        compose(&view, cx, "n");
+        compose(&view, cx, "ni");
+        assert_eq!(text(&view, cx), "> #### Heading inside a niquote\n\nbody");
         assert!(
             view.read_with(&cx.cx, |editor, app| editor.is_composing(app)),
             "preedit is live after setMarkedText"
         );
         assert_eq!(
-            persistable(&view, &cx),
+            persistable(&view, cx),
             original,
             "autosave/export must not persist uncommitted Pinyin"
         );
@@ -22806,16 +18808,16 @@ mod tests {
         // Escape while the candidate state is live: the input method asks the
         // client to cancelOperation. The preedit must be discarded.
         cx.simulate_keystrokes("escape");
-        draw(&mut cx);
-        assert_eq!(text(&view, &cx), original);
+        draw(cx);
+        assert_eq!(text(&view, cx), original);
         assert!(!view.read_with(&cx.cx, |editor, app| editor.is_composing(app)));
-        assert_eq!(persistable(&view, &cx), original);
+        assert_eq!(persistable(&view, cx), original);
 
         // A real insertText commit replaces the preedit and is kept, including
         // across a later Escape (no composition is active then).
         let committed = original.replacen("quote", "你quote", 1);
-        place_caret(&view, &mut cx, caret, original);
-        compose(&view, &mut cx, "ni");
+        place_caret(&view, cx, caret, original);
+        compose(&view, cx, "ni");
         let marked = cx
             .update_window_entity(&view, |editor, window, cx| {
                 EntityInputHandler::marked_text_range(editor, window, cx)
@@ -22825,53 +18827,88 @@ mod tests {
         cx.update_window_entity(&view, |editor, window, cx| {
             EntityInputHandler::replace_text_in_range(editor, Some(marked), "你", window, cx);
         });
-        draw(&mut cx);
-        assert_eq!(text(&view, &cx), committed);
+        draw(cx);
+        assert_eq!(text(&view, cx), committed);
         assert!(!view.read_with(&cx.cx, |editor, app| editor.is_composing(app)));
-        assert_eq!(persistable(&view, &cx), committed);
+        assert_eq!(persistable(&view, cx), committed);
         cx.simulate_keystrokes("escape");
-        draw(&mut cx);
-        assert_eq!(
-            text(&view, &cx),
-            committed,
-            "committed text survives Escape"
-        );
+        draw(cx);
+        assert_eq!(text(&view, cx), committed, "committed text survives Escape");
 
         // A second composition cancelled after the first committed leaves the
         // committed characters and the ordinary document untouched.
         let body = committed.find("body").expect("body");
-        place_caret(&view, &mut cx, body, &committed);
-        compose(&view, &mut cx, "ni");
-        assert_eq!(text(&view, &cx), committed.replacen("body", "nibody", 1));
-        assert_eq!(persistable(&view, &cx), committed);
+        place_caret(&view, cx, body, &committed);
+        compose(&view, cx, "ni");
+        assert_eq!(text(&view, cx), committed.replacen("body", "nibody", 1));
+        assert_eq!(persistable(&view, cx), committed);
         cx.simulate_keystrokes("escape");
-        draw(&mut cx);
-        assert_eq!(text(&view, &cx), committed);
+        draw(cx);
+        assert_eq!(text(&view, cx), committed);
+    }
+
+    #[test]
+    fn losing_focus_cancels_a_live_ime_composition() {
+        let original = "alpha beta";
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        // The test window reports activation asynchronously. Settle it and the
+        // deferred focus-listener activation before the editor takes focus, so
+        // the later blur produces a real focus event.
+        for _ in 0..3 {
+            cx.update(|window, cx| {
+                window.activate_window();
+                window.draw(cx).clear(cx);
+            });
+            cx.run_until_parked();
+        }
+        load_ime_editor(&view, cx, original);
+        place_caret(&view, cx, 0, original);
+        compose(&view, cx, "ni");
+        assert_eq!(text(&view, cx), "nialpha beta");
+        assert!(view.read_with(&cx.cx, |editor, app| editor.is_composing(app)));
+
+        // Focus really leaves the editing surface: the preedit belongs to the
+        // old input context and must not survive in the document.
+        let focus = view.read_with(&cx.cx, |editor, _| editor.focus_handle.clone());
+        assert!(cx.update(|window, _| focus.is_focused(window)));
+        cx.update_window_entity(&view, |_editor, window, cx| {
+            window.blur(cx);
+        });
+        cx.run_until_parked();
+        draw(cx);
+        assert!(!cx.update(|window, _| focus.is_focused(window)));
+        assert!(
+            !view.read_with(&cx.cx, |editor, app| editor.is_composing(app)),
+            "blur must clear the composition"
+        );
+        assert_eq!(text(&view, cx), original);
+        assert_eq!(persistable(&view, cx), original);
     }
 
     #[test]
     fn ime_cancel_restores_selection_and_keeps_previous_edits_undoable() {
         let original = "alpha beta gamma";
         let mut app = TestAppContext::single();
-        let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
-        load_ime_editor(&view, &mut cx, original);
+        let (view, cx) = app.add_window_view(Editor::new);
+        load_ime_editor(&view, cx, original);
 
         // An ordinary committed edit before composing must remain undoable.
-        place_caret(&view, &mut cx, 0, original);
+        place_caret(&view, cx, 0, original);
         cx.update_window_entity(&view, |editor, window, cx| {
             EntityInputHandler::replace_text_in_range(editor, None, "X", window, cx);
         });
-        draw(&mut cx);
+        draw(cx);
         let edited = "Xalpha beta gamma";
-        assert_eq!(text(&view, &cx), edited);
+        assert_eq!(text(&view, cx), edited);
 
         let caret = edited.find("beta").expect("beta");
-        place_caret(&view, &mut cx, caret, edited);
-        compose(&view, &mut cx, "ni");
-        assert_eq!(text(&view, &cx), "Xalpha nibeta gamma");
+        place_caret(&view, cx, caret, edited);
+        compose(&view, cx, "ni");
+        assert_eq!(text(&view, cx), "Xalpha nibeta gamma");
         cx.simulate_keystrokes("escape");
-        draw(&mut cx);
-        assert_eq!(text(&view, &cx), edited);
+        draw(cx);
+        assert_eq!(text(&view, cx), edited);
 
         // A composition over a selection restores the selected text on cancel.
         let start = edited.find("beta").unwrap();
@@ -22880,11 +18917,11 @@ mod tests {
         cx.update_window_entity(&view, |editor, window, cx| {
             EntityInputHandler::set_selected_text_range(editor, start_utf16..end_utf16, window, cx);
         });
-        compose(&view, &mut cx, "ni");
-        assert_eq!(text(&view, &cx), "Xalpha ni gamma");
+        compose(&view, cx, "ni");
+        assert_eq!(text(&view, cx), "Xalpha ni gamma");
         cx.simulate_keystrokes("escape");
-        draw(&mut cx);
-        assert_eq!(text(&view, &cx), edited);
+        draw(cx);
+        assert_eq!(text(&view, cx), edited);
         let selection = cx
             .update_window_entity(&view, |editor, window, cx| {
                 EntityInputHandler::selected_text_range(editor, false, window, cx)
@@ -22896,373 +18933,23 @@ mod tests {
         // undo removes the ordinary committed "X" edit instead of the preedit.
         let undone =
             cx.update_window_entity(&view, |editor, window, cx| editor.undo_command(window, cx));
-        draw(&mut cx);
+        draw(cx);
         assert!(undone, "the previous committed edit remains undoable");
-        assert_eq!(text(&view, &cx), original);
+        assert_eq!(text(&view, cx), original);
 
         // Emoji neighbour: byte ranges stay on UTF-8 boundaries.
         let emoji = "甲😀乙";
         let mut emoji_app = TestAppContext::single();
-        let (view, mut cx) = emoji_app.add_window_view(|window, cx| Editor::new(window, cx));
-        load_ime_editor(&view, &mut cx, emoji);
+        let (view, cx) = emoji_app.add_window_view(Editor::new);
+        load_ime_editor(&view, cx, emoji);
         let after = "甲😀".len();
-        place_caret(&view, &mut cx, after, emoji);
-        compose(&view, &mut cx, "ni");
-        assert_eq!(text(&view, &cx), "甲😀ni乙");
-        assert_eq!(persistable(&view, &cx), emoji);
+        place_caret(&view, cx, after, emoji);
+        compose(&view, cx, "ni");
+        assert_eq!(text(&view, cx), "甲😀ni乙");
+        assert_eq!(persistable(&view, cx), emoji);
         cx.simulate_keystrokes("escape");
-        draw(&mut cx);
-        assert_eq!(text(&view, &cx), emoji);
-    }
-
-    #[test]
-    fn zorite_preedit_is_not_persisted_and_escape_restores_the_selection() {
-        let source = "Short fixture: target and tail.";
-        let mut app = TestAppContext::single();
-        app.update(|app| zorite_editor::bind_keys(app));
-        let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
-        cx.update_window_entity(&view, |editor, window, cx| {
-            window.activate_window();
-            editor.enable_zorite_comparison();
-            editor.load(source.to_owned(), window, cx);
-            editor.set_mode(Mode::Rich, window, cx);
-        });
-        draw(&mut cx);
-        assert_eq!(
-            view.read_with(&cx.cx, |editor, _| editor.rich_surface()),
-            Some(RichSurface::Zorite),
-            "the short fixture must use the default in-place Zorite surface"
-        );
-        let rich = view.read_with(&cx.cx, |editor, _| editor.rich.clone());
-        cx.update_window_entity(&rich, |editor, window, cx| editor.focus(window, cx));
-        draw(&mut cx);
-        let target = source.find("target").expect("target");
-        let target_utf16 = source[..target].encode_utf16().count()
-            ..source[..target + "target".len()].encode_utf16().count();
-        cx.update_window_entity(&rich, |editor, _window, cx| {
-            editor.select_range(target..target + "target".len(), false, cx);
-        });
-
-        // Pinyin setMarkedText: the preedit replaces the selection.
-        cx.update_window_entity(&rich, |editor, window, cx| {
-            EntityInputHandler::replace_and_mark_text_in_range(
-                editor,
-                None,
-                "n",
-                Some(1..1),
-                window,
-                cx,
-            );
-            EntityInputHandler::replace_and_mark_text_in_range(
-                editor,
-                None,
-                "ni",
-                Some(2..2),
-                window,
-                cx,
-            );
-        });
-        draw(&mut cx);
-        assert_eq!(text(&view, &cx), source.replacen("target", "ni", 1));
-        assert!(view.read_with(&cx.cx, |editor, app| editor.is_composing(app)));
-        assert_eq!(
-            persistable(&view, &cx),
-            source,
-            "autosave must keep the selected source text, not the live preedit"
-        );
-
-        // Escape reaches Zorite's Dismiss action and cancels the composition.
-        cx.simulate_keystrokes("escape");
-        draw(&mut cx);
-        assert_eq!(text(&view, &cx), source);
-        assert_eq!(persistable(&view, &cx), source);
-        assert!(!view.read_with(&cx.cx, |editor, app| editor.is_composing(app)));
-        let selection = cx
-            .update_window_entity(&rich, |editor, window, cx| {
-                EntityInputHandler::selected_text_range(editor, false, window, cx)
-            })
-            .expect("Zorite exposes its selection");
-        assert_eq!(
-            selection.range, target_utf16,
-            "the replaced selection returns"
-        );
-
-        // A real commit persists the chosen character and undo restores the
-        // text and selection it replaced (one composition = one undo step).
-        cx.update_window_entity(&rich, |editor, _window, cx| {
-            editor.select_range(target..target + "target".len(), false, cx);
-            EntityInputHandler::replace_and_mark_text_in_range(
-                editor,
-                None,
-                "ni",
-                Some(2..2),
-                _window,
-                cx,
-            );
-        });
-        let marked = cx
-            .update_window_entity(&rich, |editor, window, cx| {
-                EntityInputHandler::marked_text_range(editor, window, cx)
-            })
-            .expect("live Zorite composition");
-        cx.update_window_entity(&rich, |editor, window, cx| {
-            EntityInputHandler::replace_text_in_range(editor, Some(marked), "你", window, cx);
-        });
-        draw(&mut cx);
-        let committed = source.replacen("target", "你", 1);
-        assert_eq!(text(&view, &cx), committed);
-        assert_eq!(persistable(&view, &cx), committed);
-        assert!(!view.read_with(&cx.cx, |editor, app| editor.is_composing(app)));
-        cx.simulate_keystrokes("cmd-z");
-        draw(&mut cx);
-        assert_eq!(
-            text(&view, &cx),
-            source,
-            "undo restores the replaced selection"
-        );
-    }
-
-    #[test]
-    fn zorite_commit_is_one_undo_step_and_restores_disk_bytes() {
-        use crate::document::Document;
-        use std::fs;
-
-        let source = "Short fixture: target and tail.";
-        let target = source.find("target").expect("target");
-        let mut app = TestAppContext::single();
-        app.update(|app| zorite_editor::bind_keys(app));
-        let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
-        cx.update_window_entity(&view, |editor, window, cx| {
-            window.activate_window();
-            editor.enable_zorite_comparison();
-            editor.load(source.to_owned(), window, cx);
-            editor.set_mode(Mode::Rich, window, cx);
-        });
-        draw(&mut cx);
-        let rich = view.read_with(&cx.cx, |editor, _| editor.rich.clone());
-        cx.update_window_entity(&rich, |editor, window, cx| editor.focus(window, cx));
-        draw(&mut cx);
-
-        // Real commit: the IME replaces the preedit with the chosen character.
-        cx.update_window_entity(&rich, |editor, _window, cx| {
-            editor.select_range(target..target + "target".len(), false, cx);
-            EntityInputHandler::replace_and_mark_text_in_range(
-                editor,
-                None,
-                "ni",
-                Some(2..2),
-                _window,
-                cx,
-            );
-        });
-        let marked = cx
-            .update_window_entity(&rich, |editor, window, cx| {
-                EntityInputHandler::marked_text_range(editor, window, cx)
-            })
-            .expect("live composition");
-        cx.update_window_entity(&rich, |editor, window, cx| {
-            EntityInputHandler::replace_text_in_range(editor, Some(marked), "你", window, cx);
-        });
-        draw(&mut cx);
-        let committed = source.replacen("target", "你", 1);
-        assert_eq!(text(&view, &cx), committed);
-
-        // Simulate the persisted state after a save, then one undo.
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("note.md");
-        fs::write(&path, source).unwrap();
-        let (document, _) = Document::open(&path).unwrap();
-        let document = document.save(&committed).unwrap();
-        assert_eq!(fs::read(&path).unwrap(), committed.as_bytes());
-
-        cx.simulate_keystrokes("cmd-z");
-        draw(&mut cx);
-        assert_eq!(
-            text(&view, &cx),
-            source,
-            "one undo must restore the replaced heading, not the preedit"
-        );
-        assert_eq!(persistable(&view, &cx), source);
-        document.save(&persistable(&view, &cx)).unwrap();
-        assert_eq!(
-            fs::read(&path).unwrap(),
-            source.as_bytes(),
-            "the saved disk bytes after one undo are the original selection text"
-        );
-    }
-
-    #[test]
-    fn zorite_empty_marked_or_replace_text_cancels_and_ignores_cleanup_tail() {
-        let source = "Short fixture: target and tail.";
-        let target = source.find("target").expect("target");
-        let target_utf16 = source[..target].encode_utf16().count()
-            ..source[..target + "target".len()].encode_utf16().count();
-
-        let mut app = TestAppContext::single();
-        app.update(|app| zorite_editor::bind_keys(app));
-        let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
-        cx.update_window_entity(&view, |editor, window, cx| {
-            window.activate_window();
-            editor.enable_zorite_comparison();
-            editor.load(source.to_owned(), window, cx);
-            editor.set_mode(Mode::Rich, window, cx);
-        });
-        draw(&mut cx);
-        let rich = view.read_with(&cx.cx, |editor, _| editor.rich.clone());
-        cx.update_window_entity(&rich, |editor, window, cx| editor.focus(window, cx));
-        draw(&mut cx);
-
-        let compose = |cx: &mut gpui::VisualTestContext| {
-            cx.update_window_entity(&rich, |editor, _window, cx| {
-                editor.select_range(target..target + "target".len(), false, cx);
-                EntityInputHandler::replace_and_mark_text_in_range(
-                    editor,
-                    None,
-                    "ni",
-                    Some(2..2),
-                    _window,
-                    cx,
-                );
-            });
-        };
-
-        // setMarkedText("") cancel path.
-        compose(&mut cx);
-        cx.update_window_entity(&rich, |editor, window, cx| {
-            EntityInputHandler::replace_and_mark_text_in_range(
-                editor,
-                None,
-                "",
-                Some(0..0),
-                window,
-                cx,
-            );
-        });
-        draw(&mut cx);
-        assert_eq!(text(&view, &cx), source);
-        assert_eq!(persistable(&view, &cx), source);
-        assert!(!view.read_with(&cx.cx, |editor, app| editor.is_composing(app)));
-        let selection = cx
-            .update_window_entity(&rich, |editor, window, cx| {
-                EntityInputHandler::selected_text_range(editor, false, window, cx)
-            })
-            .expect("restored selection");
-        assert_eq!(selection.range, target_utf16);
-
-        // The input method may clean up with an empty replaceText afterwards;
-        // that must not delete the restored selection.
-        cx.update_window_entity(&rich, |editor, window, cx| {
-            EntityInputHandler::replace_text_in_range(editor, None, "", window, cx);
-            EntityInputHandler::replace_and_mark_text_in_range(
-                editor,
-                None,
-                "",
-                Some(0..0),
-                window,
-                cx,
-            );
-        });
-        draw(&mut cx);
-        assert_eq!(
-            text(&view, &cx),
-            source,
-            "cleanup tail keeps the restored text"
-        );
-
-        // replaceText("") over the preedit is another cancel form.
-        compose(&mut cx);
-        let marked = cx
-            .update_window_entity(&rich, |editor, window, cx| {
-                EntityInputHandler::marked_text_range(editor, window, cx)
-            })
-            .expect("live composition");
-        cx.update_window_entity(&rich, |editor, window, cx| {
-            EntityInputHandler::replace_text_in_range(editor, Some(marked), "", window, cx);
-        });
-        draw(&mut cx);
-        assert_eq!(text(&view, &cx), source);
-        assert_eq!(persistable(&view, &cx), source);
-        assert!(!view.read_with(&cx.cx, |editor, app| editor.is_composing(app)));
-    }
-
-    #[test]
-    fn zorite_cancel_leaves_no_undo_step_and_real_empty_replace_still_deletes() {
-        let source = "Short fixture: target and tail.";
-        let target = source.find("target").expect("target");
-        let target_utf16 = source[..target].encode_utf16().count()
-            ..source[..target + "target".len()].encode_utf16().count();
-        let mut app = TestAppContext::single();
-        app.update(|app| zorite_editor::bind_keys(app));
-        let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
-        cx.update_window_entity(&view, |editor, window, cx| {
-            window.activate_window();
-            editor.enable_zorite_comparison();
-            editor.load(source.to_owned(), window, cx);
-            editor.set_mode(Mode::Rich, window, cx);
-        });
-        draw(&mut cx);
-        let rich = view.read_with(&cx.cx, |editor, _| editor.rich.clone());
-        cx.update_window_entity(&rich, |editor, window, cx| editor.focus(window, cx));
-        draw(&mut cx);
-
-        // A real committed edit before composing.
-        cx.update_window_entity(&rich, |editor, window, cx| {
-            editor.select_range(0..0, false, cx);
-            EntityInputHandler::replace_text_in_range(editor, None, "X", window, cx);
-        });
-        draw(&mut cx);
-        let edited = format!("X{source}");
-        assert_eq!(text(&view, &cx), edited);
-
-        // Compose over the selection and cancel: no undo entry of its own.
-        cx.update_window_entity(&rich, |editor, _window, cx| {
-            editor.select_range(target + 1..target + 1 + "target".len(), false, cx);
-        });
-        cx.update_window_entity(&rich, |editor, window, cx| {
-            EntityInputHandler::replace_and_mark_text_in_range(
-                editor,
-                None,
-                "ni",
-                Some(2..2),
-                window,
-                cx,
-            );
-            EntityInputHandler::replace_and_mark_text_in_range(
-                editor,
-                None,
-                "",
-                Some(0..0),
-                window,
-                cx,
-            );
-        });
-        draw(&mut cx);
-        assert_eq!(text(&view, &cx), edited);
-        cx.simulate_keystrokes("cmd-z");
-        draw(&mut cx);
-        assert_eq!(
-            text(&view, &cx),
-            source,
-            "one undo removes the committed X, not a phantom composition"
-        );
-
-        // Without a composition, an empty replace is a real deletion and must
-        // not be mistaken for IME cleanup.
-        cx.update_window_entity(&rich, |editor, window, cx| {
-            EntityInputHandler::replace_text_in_range(
-                editor,
-                Some(target_utf16.clone()),
-                "",
-                window,
-                cx,
-            );
-        });
-        draw(&mut cx);
-        assert_eq!(
-            text(&view, &cx),
-            "Short fixture:  and tail.",
-            "a real deletion is still applied"
-        );
+        draw(cx);
+        assert_eq!(text(&view, cx), emoji);
     }
 
     #[test]
@@ -23275,13 +18962,13 @@ mod tests {
         let target_utf16 = source[..target].encode_utf16().count()
             ..source[..target + "target".len()].encode_utf16().count();
         let mut app = TestAppContext::single();
-        let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
+        let (view, cx) = app.add_window_view(Editor::new);
         cx.update_window_entity(&view, |editor, window, cx| {
             window.activate_window();
             editor.load(source.clone(), window, cx);
             editor.set_mode(Mode::Rich, window, cx);
         });
-        draw(&mut cx);
+        draw(cx);
         assert_eq!(
             view.read_with(&cx.cx, |editor, _| editor.rich_surface()),
             Some(RichSurface::Native),
@@ -23298,14 +18985,14 @@ mod tests {
                 cx,
             );
         });
-        draw(&mut cx);
+        draw(cx);
         assert_eq!(
-            text(&view, &cx),
+            text(&view, cx),
             source.replacen("target", "ni", 1),
             "preedit replaced the selection in the model"
         );
         assert_eq!(
-            persistable(&view, &cx),
+            persistable(&view, cx),
             source,
             "native Rich autosave keeps the selected original"
         );
@@ -23323,9 +19010,9 @@ mod tests {
             );
             EntityInputHandler::replace_text_in_range(editor, None, "", window, cx);
         });
-        draw(&mut cx);
-        assert_eq!(text(&view, &cx), source);
-        assert_eq!(persistable(&view, &cx), source);
+        draw(cx);
+        assert_eq!(text(&view, cx), source);
+        assert_eq!(persistable(&view, cx), source);
         assert!(!view.read_with(&cx.cx, |editor, app| editor.is_composing(app)));
         let selection = cx
             .update_window_entity(&view, |editor, window, cx| {
@@ -23333,93 +19020,6 @@ mod tests {
             })
             .expect("restored selection");
         assert_eq!(selection.range, target_utf16);
-    }
-
-    #[test]
-    fn switching_away_from_zorite_during_composition_keeps_committed_text() {
-        let source = "Short fixture: target and tail.";
-        let target = source.find("target").expect("target");
-        let mut app = TestAppContext::single();
-        app.update(|app| zorite_editor::bind_keys(app));
-        let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
-        cx.update_window_entity(&view, |editor, window, cx| {
-            window.activate_window();
-            editor.enable_zorite_comparison();
-            editor.load(source.to_owned(), window, cx);
-            editor.set_mode(Mode::Rich, window, cx);
-        });
-        draw(&mut cx);
-        let rich = view.read_with(&cx.cx, |editor, _| editor.rich.clone());
-        cx.update_window_entity(&rich, |editor, window, cx| editor.focus(window, cx));
-        draw(&mut cx);
-        cx.update_window_entity(&rich, |editor, _window, cx| {
-            editor.select_range(target..target + "target".len(), false, cx);
-            EntityInputHandler::replace_and_mark_text_in_range(
-                editor,
-                None,
-                "ni",
-                Some(2..2),
-                _window,
-                cx,
-            );
-        });
-        draw(&mut cx);
-        assert!(view.read_with(&cx.cx, |editor, app| editor.is_composing(app)));
-        assert_eq!(persistable(&view, &cx), source);
-
-        cx.update_window_entity(&view, |editor, window, cx| {
-            editor.set_mode(Mode::Source, window, cx);
-        });
-        draw(&mut cx);
-        assert_eq!(
-            text(&view, &cx),
-            source,
-            "the live preedit never crosses into the exact document"
-        );
-        assert_eq!(persistable(&view, &cx), source);
-        assert!(!rich.read_with(&cx.cx, |editor, _| editor.is_composing()));
-    }
-
-    #[test]
-    fn switching_from_a_native_surface_cancels_preedit_before_adopting_source() {
-        let source = "Committed 目标 and text.";
-        let target = source.find("目标").unwrap();
-        let start = source[..target].encode_utf16().count();
-        let selection = start..start + 2;
-        for (before, after) in [
-            (Mode::Source, Mode::Rich),
-            (Mode::Source, Mode::Reading),
-            (Mode::Rich, Mode::Source),
-            (Mode::Rich, Mode::Reading),
-        ] {
-            let mut app = TestAppContext::single();
-            app.update(super::bind_keys);
-            let (view, cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
-            cx.update_window_entity(&view, |editor, window, cx| {
-                window.activate_window();
-                editor.load(source.into(), window, cx);
-                editor.force_native_rich = before == Mode::Rich;
-                editor.set_mode(before, window, cx);
-                EntityInputHandler::set_selected_text_range(editor, selection.clone(), window, cx);
-                EntityInputHandler::replace_and_mark_text_in_range(
-                    editor,
-                    None,
-                    "nihao",
-                    Some(5..5),
-                    window,
-                    cx,
-                );
-                assert!(editor.is_composing(cx));
-                assert!(editor.text(cx).contains("nihao"));
-                editor.set_mode(after, window, cx);
-                assert_eq!(editor.mode(), after);
-                assert!(!editor.is_composing(cx));
-                assert_eq!(editor.text(cx), source);
-                assert_eq!(editor.persistable_text(cx), source);
-                assert_eq!(editor.selection_range(cx), target..target + "目标".len());
-                assert!(!editor.can_undo());
-            });
-        }
     }
 
     #[test]
@@ -23499,7 +19099,6 @@ mod tests {
             selection_before: (pos, pos),
             selection_after: (pos, pos),
             kind,
-            zorite_draft: None,
         }
     }
 
@@ -23814,7 +19413,6 @@ mod tests {
             selection_before: (pos, pos),
             selection_after: (caret, caret),
             kind: EditKind::FenceCommit,
-            zorite_draft: None,
         };
         let mut undo = vec![edit];
         let mut redo = Vec::new();
@@ -23879,23 +19477,6 @@ mod tests {
         assert_eq!(rich_line_byte_start(text, 0), 0);
         assert_eq!(rich_line_byte_start(text, 1), "第一行\n".len());
         assert_eq!(rich_line_byte_start(text, 2), "第一行\nsecond\n".len());
-    }
-
-    #[test]
-    fn rich_gate_caps_bytes_and_logical_lines() {
-        assert!(rich_within_limits(RICH_LIMIT, RICH_LINE_LIMIT));
-        assert!(!rich_within_limits(RICH_LIMIT + 1, 1));
-        assert!(!rich_within_limits(1, RICH_LINE_LIMIT + 1));
-
-        let at_limit = format!("{}x", "x\n".repeat(RICH_LINE_LIMIT - 1));
-        let over_limit = format!("{at_limit}\n");
-        assert_eq!(LineDoc::new(&at_limit).line_count(), RICH_LINE_LIMIT);
-        assert_eq!(LineDoc::new(&over_limit).line_count(), RICH_LINE_LIMIT + 1);
-        assert!(rich_within_limits(at_limit.len(), RICH_LINE_LIMIT));
-        assert!(!rich_within_limits(
-            over_limit.len(),
-            LineDoc::new(&over_limit).line_count()
-        ));
     }
 
     #[test]
@@ -24032,58 +19613,428 @@ mod tests {
     #[test]
     fn find_and_replace_all_cover_crlf_unicode_and_multiline_queries() {
         let text = "alpha 中\r\nalpha\nβ alpha";
-        assert_eq!(find_ranges(text, "alpha"), vec![0..5, 11..16, 20..25]);
-        assert_eq!(find_ranges(text, "中\r\nalpha"), vec![6..16]);
-        assert_eq!(find_ranges(text, ""), Vec::<Range<usize>>::new());
-        let (out, count) = replace_all_text(text, "alpha", "A");
+        assert_eq!(
+            find_ranges_with_options(text, "alpha", FindOptions::default()),
+            vec![0..5, 11..16, 20..25]
+        );
+        assert_eq!(
+            find_ranges_with_options(text, "中\r\nalpha", FindOptions::default()),
+            vec![6..16]
+        );
+        assert_eq!(
+            find_ranges_with_options(text, "", FindOptions::default()),
+            Vec::<Range<usize>>::new()
+        );
+        let (out, count) = replace_all_text(text, "alpha", "A", FindOptions::default());
         assert_eq!(count, 3);
         assert_eq!(out, "A 中\r\nA\nβ A");
-        let (out, count) = replace_all_text(text, "中\r\nalpha", "X");
+        let (out, count) = replace_all_text(text, "中\r\nalpha", "X", FindOptions::default());
         assert_eq!(count, 1);
         assert_eq!(out, "alpha X\nβ alpha");
     }
 
     #[test]
-    fn rich_threshold_selects_native_above_line_cap() {
-        assert!(rich_within_limits(1024, RICH_LINE_LIMIT));
-        assert!(!rich_within_limits(1024, RICH_LINE_LIMIT + 1));
+    fn find_options_match_case_insensitively_with_original_byte_ranges() {
+        let insensitive = FindOptions {
+            case_sensitive: false,
+            whole_word: false,
+        };
+        let text = "alpha β ALPHA 中Ärger";
         assert_eq!(
-            preferred_rich_surface(1024, RICH_LINE_LIMIT),
-            RichSurface::Zorite
+            find_ranges_with_options(text, "alpha", insensitive),
+            vec![0..5, 9..14]
         );
+        // Non-ASCII case folding still reports the original UTF-8 offsets.
         assert_eq!(
-            preferred_rich_surface(1024, RICH_LINE_LIMIT + 1),
-            RichSurface::Native
+            find_ranges_with_options(text, "ärger", insensitive),
+            vec![18..24]
         );
+        // CJK characters are unchanged by lowercasing.
         assert_eq!(
-            preferred_rich_surface(RICH_LIMIT + 1, 1),
-            RichSurface::Native
+            find_ranges_with_options(text, "中ärger", insensitive),
+            vec![15..24]
+        );
+        // Default options are case-sensitive, so only the exact spelling
+        // matches.
+        assert_eq!(
+            find_ranges_with_options(text, "alpha", FindOptions::default()),
+            vec![0..5]
         );
     }
 
     #[test]
-    fn dense_eighty_kib_note_routes_to_native_before_zorite_layout() {
-        let mut source = String::new();
-        for section in 0..100 {
-            source.push_str(&format!(
-                "## 批次 {section}\n\n| 名称 | 数量 | 状态 | 备注 |\n| --- | --- | --- | --- |\n"
-            ));
-            for row in 0..7 {
-                source.push_str(&format!(
-                    "| 项目 {section}-{row} | {} | 待办 | 表格压力样本，含足够长的中英文 mixed description 1234567890 |\n",
-                    row + 1
-                ));
-            }
-            source.push_str("- [ ] 检查表格\n- [x] 记录结果\n\n");
-        }
-        assert!((70_000..=100_000).contains(&source.len()));
-        let profile = rich_policy::profile_source(&source);
-        assert!(rich_within_limits(profile.bytes, profile.lines));
-        assert_eq!(rich_surface_for_profile(profile), RichSurface::Native);
+    fn case_insensitive_folding_is_consistent_between_query_and_text() {
+        let insensitive = FindOptions {
+            case_sensitive: false,
+            whole_word: false,
+        };
+        // Greek capital sigma folds to a non-final small sigma in both the
+        // text and the query. `str::to_lowercase` on the standalone query
+        // would produce a final sigma (`ος`) and miss the `οσ` haystack.
         assert_eq!(
-            rich_policy::decide(profile).native_reason,
-            Some(rich_policy::NativeReason::TableRows)
+            find_ranges_with_options("ΟΣ", "ΟΣ", insensitive),
+            vec![0..4]
         );
+        let text = "λόγος ΟΣ";
+        let start = text.find("ΟΣ").unwrap();
+        assert_eq!(
+            find_ranges_with_options(text, "ΟΣ", insensitive),
+            vec![start..start + "ΟΣ".len()]
+        );
+        // Documented limitation: this is lowercase folding, not full case
+        // folding, so sharp s does not match its `SS` expansion.
+        assert!(find_ranges_with_options("straße", "STRASSE", insensitive).is_empty());
+    }
+
+    #[test]
+    fn whole_word_matching_excludes_embedded_substrings() {
+        let whole_word = FindOptions {
+            case_sensitive: true,
+            whole_word: true,
+        };
+        let text = "cat category cat_ cat2 猫 cat 猫";
+        assert_eq!(
+            find_ranges_with_options(text, "cat", whole_word),
+            vec![0..3, 27..30]
+        );
+        // Underscores and digits count as word characters on both sides.
+        assert!(find_ranges_with_options("_cat", "cat", whole_word).is_empty());
+        assert!(find_ranges_with_options("cat_", "cat", whole_word).is_empty());
+        assert!(find_ranges_with_options("1cat", "cat", whole_word).is_empty());
+    }
+
+    #[test]
+    fn cjk_boundaries_keep_char_offsets_and_whole_word_semantics() {
+        let plain = FindOptions {
+            case_sensitive: true,
+            whole_word: false,
+        };
+        assert_eq!(
+            find_ranges_with_options("中文中文", "中文", plain),
+            vec![0..6, 6..12]
+        );
+
+        // CJK ideographs are Unicode letters, so a match embedded in a longer
+        // word is rejected while a space-delimited one is kept.
+        let whole_word = FindOptions {
+            case_sensitive: true,
+            whole_word: true,
+        };
+        assert_eq!(
+            find_ranges_with_options("中文 中 文", "中", whole_word),
+            vec![7..10]
+        );
+    }
+
+    #[test]
+    fn empty_find_query_or_text_has_no_matches() {
+        let options = FindOptions {
+            case_sensitive: false,
+            whole_word: true,
+        };
+        assert!(find_ranges_with_options("abc", "", options).is_empty());
+        assert!(find_ranges_with_options("", "a", options).is_empty());
+    }
+
+    #[test]
+    fn accesskit_node_id_captures_the_element_path_hash() {
+        // `GlobalElementId::default()` is the only publicly constructible
+        // value; it hashes to zero, which must round-trip as `NodeId(0)`.
+        assert_eq!(
+            accesskit_node_id(&GlobalElementId::default()),
+            gpui::accesskit::NodeId(0)
+        );
+    }
+
+    #[test]
+    fn accesskit_hash_does_not_silently_drop_byte_writes() {
+        use std::hash::Hasher;
+
+        // The current GPUI `Hash` impl uses `write_u64`, which must be exact.
+        let mut exact = AccessKitHash(0);
+        exact.write_u64(0xDEAD_BEEF);
+        assert_eq!(exact.finish(), 0xDEAD_BEEF);
+
+        // If GPUI ever switches to `write(bytes)`, the fallback must not
+        // degrade to `NodeId(0)` (which would collide with the empty path).
+        let mut fallback = AccessKitHash(0);
+        fallback.write(b"inkling");
+        assert_ne!(fallback.finish(), 0);
+
+        // Distinct byte inputs stay distinct, so two element ids do not
+        // silently collapse onto the same NodeId in the fallback path.
+        let mut other = AccessKitHash(0);
+        other.write(b"different");
+        assert_ne!(fallback.finish(), other.finish());
+    }
+
+    #[test]
+    fn overlong_single_line_forces_source_and_keeps_the_tail_visible() {
+        let long = "x".repeat(20 * 1024);
+        let source = format!("first\n{long}\nlast");
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            window.activate_window();
+            editor.load_for_mode(source.clone(), Mode::Rich, window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+
+            assert_eq!(editor.mode(), Mode::Source);
+            assert_eq!(editor.rich_surface(), None);
+            assert_eq!(
+                editor.take_source_force_reason(),
+                Some(SourceForceReason::OverlongLine)
+            );
+            assert_eq!(editor.persistable_text(cx), source);
+            // Native shaping alone would hide the tail; Source paints the exact
+            // line and keeps the caret able to reach it.
+            assert!(shape_prefix_len(editor.doc.line(1)) < long.len());
+            assert_eq!(editor.shown_line_len(editor.doc.line(1)), long.len());
+            editor.set_caret(Pos::new(1, long.len()), false, window, cx);
+            assert_eq!(editor.cursor, Pos::new(1, long.len()));
+        });
+        draw(cx);
+        assert_eq!(persistable(&view, cx), source);
+    }
+
+    #[test]
+    fn ordinary_multiline_document_still_enters_rich() {
+        let source = "# 标题\n\n普通段落。\n\n- [ ] 待办\n- [x] 完成\n";
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            window.activate_window();
+            editor.load_for_mode(source.to_owned(), Mode::Rich, window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+
+            assert_eq!(editor.mode(), Mode::Rich);
+            assert_eq!(editor.take_source_force_reason(), None);
+        });
+        draw(cx);
+        assert_eq!(persistable(&view, cx), source);
+    }
+
+    #[test]
+    fn forced_source_mode_preserves_text_selection_and_undo() {
+        let long = "x".repeat(20 * 1024);
+        let source = format!("alpha\n{long}\nomega");
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            window.activate_window();
+            editor.load_for_mode(source.clone(), Mode::Rich, window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            assert_eq!(editor.mode(), Mode::Source);
+
+            editor.replace_bytes(0..0, "edit ", window, cx);
+            let edited = format!("edit {source}");
+            assert_eq!(editor.persistable_text(cx), edited);
+            editor.set_selection(Pos::new(0, 6), Pos::new(0, 2), window, cx);
+
+            // Reading is allowed; a Rich request must fall back to Source
+            // without losing the exact text, reversed selection or history.
+            editor.set_mode(Mode::Reading, window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+
+            assert_eq!(editor.mode(), Mode::Source);
+            assert_eq!(
+                editor.take_source_force_reason(),
+                Some(SourceForceReason::OverlongLine)
+            );
+            assert_eq!(editor.persistable_text(cx), edited);
+            assert_eq!(
+                (editor.anchor, editor.cursor),
+                (Pos::new(0, 6), Pos::new(0, 2))
+            );
+            assert!(editor.can_undo());
+            assert!(editor.undo_command(window, cx));
+            assert_eq!(editor.persistable_text(cx), source);
+        });
+    }
+
+    #[test]
+    fn rich_paste_of_an_overlong_line_pins_source_and_undoes_exactly() {
+        let initial = "# Head\n\nBody\n";
+        let long = "x".repeat(SHAPE_LINE_LIMIT + 64);
+        let expected = format!("# Head\n\nBody{long}\n");
+        let mut app = TestAppContext::single();
+        app.update(|app| {
+            bind_keys(app);
+            super::bind_keys(app);
+        });
+        app.write_to_clipboard(ClipboardItem::new_string(long.clone()));
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            window.activate_window();
+            editor.load(initial.to_owned(), window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            let caret = editor.doc.pos_of_byte(initial.find("Body").unwrap() + 4);
+            editor.set_caret(caret, false, window, cx);
+            editor.focus(window, cx);
+        });
+        draw(cx);
+        assert_eq!(
+            view.read_with(&cx.cx, |editor, _| editor.rich_surface()),
+            Some(RichSurface::Native)
+        );
+
+        cx.simulate_keystrokes("cmd-v");
+        draw(cx);
+
+        cx.update_window_entity(&view, |editor, _window, cx| {
+            // A Rich edit must never leave a shaped prefix while the exact
+            // caret can still enter the hidden tail.
+            assert_eq!(editor.mode(), Mode::Source);
+            assert_eq!(editor.rich_surface(), None);
+            assert_eq!(editor.persistable_text(cx), expected);
+            assert_eq!(
+                editor.take_source_force_reason(),
+                Some(SourceForceReason::OverlongLine)
+            );
+            let line = editor.doc.line(2);
+            assert_eq!(line.len(), 4 + long.len());
+            assert_eq!(editor.shown_line_len(line), line.len());
+            assert_eq!(editor.cursor, Pos::new(2, line.len()));
+        });
+
+        cx.update_window_entity(&view, |editor, window, cx| {
+            assert!(editor.undo_command(window, cx));
+        });
+        draw(cx);
+        view.read_with(&cx.cx, |editor, cx| {
+            assert_eq!(editor.persistable_text(cx), initial);
+            assert_eq!(editor.mode(), Mode::Source);
+        });
+    }
+
+    #[test]
+    fn rich_table_cell_edit_of_an_overlong_line_pins_source() {
+        let source = "| A | B |\n| --- | --- |\n| one | two |\n";
+        let long = "x".repeat(SHAPE_LINE_LIMIT + 64);
+        let expected = source.replace("one", &format!("one{long}"));
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            window.activate_window();
+            editor.load(source.to_owned(), window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            editor.focus(window, cx);
+        });
+        draw(cx);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            let caret = editor.doc.pos_of_byte(source.find("one").unwrap() + 3);
+            editor.set_caret(caret, false, window, cx);
+            editor.sync_table_selection_to_cursor();
+            assert!(editor.active_table.is_some());
+
+            editor.replace_text_in_range(None, &long, window, cx);
+
+            assert_eq!(editor.mode(), Mode::Source);
+            assert!(editor.active_table.is_none());
+            assert_eq!(editor.persistable_text(cx), expected);
+            assert_eq!(
+                editor.take_source_force_reason(),
+                Some(SourceForceReason::OverlongLine)
+            );
+        });
+        draw(cx);
+        assert_eq!(persistable(&view, cx), expected);
+
+        cx.update_window_entity(&view, |editor, window, cx| {
+            assert!(editor.undo_command(window, cx));
+        });
+        draw(cx);
+        assert_eq!(persistable(&view, cx), source);
+    }
+
+    #[test]
+    fn line_doc_max_line_len_tracks_insert_delete_and_rebuild() {
+        let mut doc = LineDoc::new("ab\ncdef");
+        assert_eq!(doc.max_line_len, 4);
+        doc.replace(Pos::new(0, 2), Pos::new(0, 2), "0123456789");
+        assert_eq!(doc.max_line_len, 12);
+        doc.replace(Pos::new(0, 2), Pos::new(0, 12), "");
+        assert_eq!(doc.max_line_len, 4, "shrinking the longest line re-scans");
+        doc.replace(
+            Pos::new(1, 0),
+            Pos::new(1, 0),
+            &"x".repeat(SHAPE_LINE_LIMIT + 1),
+        );
+        assert_eq!(doc.max_line_len, SHAPE_LINE_LIMIT + 5);
+        assert!(doc.max_line_len > SHAPE_LINE_LIMIT);
+        doc.rebuild();
+        assert_eq!(doc.max_line_len, SHAPE_LINE_LIMIT + 5);
+    }
+
+    #[test]
+    fn programmatic_rich_replace_that_creates_an_overlong_line_pins_source() {
+        let long = "x".repeat(SHAPE_LINE_LIMIT + 64);
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            window.activate_window();
+            editor.load("short\n".to_owned(), window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            assert!(!editor.has_overlong_line());
+            editor.replace_bytes(0..0, &long, window, cx);
+            assert!(editor.has_overlong_line());
+
+            assert_eq!(editor.mode(), Mode::Source);
+            assert_eq!(editor.persistable_text(cx), format!("{long}short\n"));
+            assert_eq!(
+                editor.take_source_force_reason(),
+                Some(SourceForceReason::OverlongLine)
+            );
+        });
+    }
+
+    #[test]
+    fn short_rich_edit_stays_in_rich() {
+        let source = "# Head\n\nBody\n";
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            window.activate_window();
+            editor.load(source.to_owned(), window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            let caret = editor.doc.pos_of_byte(source.find("Body").unwrap() + 4);
+            editor.set_caret(caret, false, window, cx);
+            editor.replace_text_in_range(None, " short", window, cx);
+
+            assert_eq!(editor.mode(), Mode::Rich);
+            assert_eq!(editor.take_source_force_reason(), None);
+            assert_eq!(editor.persistable_text(cx), "# Head\n\nBody short\n");
+        });
+    }
+
+    #[test]
+    fn multi_line_turn_into_keeps_blank_rows_and_contiguous_numbering() {
+        let source = "alpha\n\n \t\nbeta\ngamma";
+        let doc = LineDoc::new(source);
+        let index = blocks::BlockIndex::new(source);
+        let target = turn_into::multi_line_target(&doc, &index, 0..5).unwrap();
+        assert_eq!(target.kind, turn_into::Kind::Text);
+
+        for (kind, expected) in [
+            (turn_into::Kind::Bullet, "- alpha\n\n \t\n- beta\n- gamma"),
+            (
+                turn_into::Kind::Numbered,
+                "1. alpha\n\n \t\n2. beta\n3. gamma",
+            ),
+            (
+                turn_into::Kind::Task,
+                "- [ ] alpha\n\n \t\n- [ ] beta\n- [ ] gamma",
+            ),
+        ] {
+            let edit = turn_into::edit_lines(&doc, &index, 0..5, kind).unwrap();
+            let mut converted = source.to_owned();
+            converted.replace_range(edit.range, &edit.text);
+            assert_eq!(converted, expected, "{kind:?}");
+        }
+
+        // A selection made only of blank rows has nothing to convert.
+        assert!(turn_into::multi_line_target(&doc, &index, 1..3).is_none());
+        assert!(turn_into::edit_lines(&doc, &index, 1..3, turn_into::Kind::Bullet).is_none());
     }
 
     #[test]
@@ -24143,7 +20094,7 @@ mod tests {
         );
 
         let mut app = TestAppContext::single();
-        let (view, cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
+        let (view, cx) = app.add_window_view(Editor::new);
         cx.update_window_entity(&view, |editor, window, cx| {
             editor.load(source.into(), window, cx);
             let candidates = (0..editor.doc.line_count())
@@ -24224,14 +20175,14 @@ mod tests {
         );
         let line = |label| source.lines().position(|line| line == label).unwrap();
         let mut app = TestAppContext::single();
-        let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
+        let (view, cx) = app.add_window_view(Editor::new);
         cx.simulate_resize(size(px(680.), px(550.)));
         cx.update_window_entity(&view, |editor, window, cx| {
             editor.load(source.into(), window, cx);
             editor.set_mode(Mode::Rich, window, cx);
             assert_eq!(editor.rich_surface(), Some(RichSurface::Native));
         });
-        draw(&mut cx);
+        draw(cx);
         cx.update_window_entity(&view, |editor, window, cx| {
             assert!(editor.last_rows.iter().any(
                 |row| row.line == line("> # First quote heading") && row.fold_control.is_some()
@@ -24275,7 +20226,7 @@ mod tests {
     fn source_fold_updates_when_a_fence_edit_changes_section_boundaries() {
         let source = "# Outer\n\n```md\n``` stray\n# Newly visible\n```\n\n# Next\nbody";
         let mut app = TestAppContext::single();
-        let (view, cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
+        let (view, cx) = app.add_window_view(Editor::new);
         cx.update_window_entity(&view, |editor, window, cx| {
             editor.load(source.into(), window, cx);
             assert!(editor.toggle_heading_fold(0, window, cx));
@@ -24287,7 +20238,9 @@ mod tests {
             assert!(editor.folds.row_of(4).is_some());
             assert_eq!(editor.heading_level(7), None);
             assert!(editor.undo_command(window, cx));
-            assert!(editor.folds.row_of(4).is_none());
+            // Source now reveals a hidden edit target before changing bytes, so
+            // undoing the splice does not silently restore a fold that hid it.
+            assert!(editor.folds.row_of(4).is_some());
             assert!(editor.folds.row_of(7).is_some());
             assert_eq!(editor.text(cx), source);
         });
@@ -24379,7 +20332,7 @@ mod tests {
 
     #[test]
     fn rich_lists_preserve_commonmark_and_allow_quoted_task_edits() {
-        let fixture = concat!(
+        let note = concat!(
             "Introduction.\n\n",
             "9. First item\n\n",
             "2. Second item with a line of text large enough to soft wrap twice in the narrow editor.\n",
@@ -24389,103 +20342,61 @@ mod tests {
             "Paragraph before literal code.\n\n",
             "    - Indented code\n",
         );
-        for native in [false, true] {
-            let mut app = TestAppContext::single();
-            let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
-            let note = if native {
-                fixture.to_owned() + &"\nLong note fixture.\n".repeat(1900)
-            } else {
-                fixture.to_owned()
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.simulate_resize(size(px(390.), px(650.)));
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.load(note.to_owned(), window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+        });
+        draw(cx);
+        let task_line = 9;
+        let checkbox = cx.update_window_entity(&view, |editor, _window, cx| {
+            assert_eq!(editor.rich_surface(), Some(RichSurface::Native));
+            assert_eq!(editor.persistable_text(cx), note);
+            let row = |number| {
+                editor
+                    .last_rows
+                    .iter()
+                    .find(|row| row.line == number)
+                    .unwrap()
             };
-            cx.simulate_resize(size(px(390.), px(650.)));
-            cx.update_window_entity(&view, |editor, window, cx| {
-                if !native {
-                    editor.enable_zorite_comparison();
-                }
-                editor.load(note.clone(), window, cx);
-                editor.set_mode(Mode::Rich, window, cx);
-            });
-            draw(&mut cx);
-            let task_line = 9;
-            let checkbox = cx.update_window_entity(&view, |editor, window, cx| {
-                assert_eq!(
-                    editor.rich_surface(),
-                    Some(if native {
-                        RichSurface::Native
-                    } else {
-                        RichSurface::Zorite
-                    })
-                );
-                assert_eq!(editor.persistable_text(cx), note);
-                if native {
-                    let row = |number| {
-                        editor
-                            .last_rows
-                            .iter()
-                            .find(|row| row.line == number)
-                            .unwrap()
-                    };
-                    let second = row(4);
-                    assert!(
-                        second.shaped.text.starts_with("10. Second"),
-                        "{:?}",
-                        second.shaped.text
-                    );
-                    let start = second.x_for_source_index(3);
-                    let wrap = second.wrap.as_ref().unwrap();
-                    assert_eq!(wrap.inset(1), start);
-                    assert_eq!(row(5).inset, f32::from(start));
-                    let following = wrap.start(1).index;
-                    let position = second.position_for_source_index(following - 1);
-                    assert_eq!(
-                        second.source_index_for_position(position.x, f32::from(position.y)),
-                        following - 1,
-                    );
-                    assert!(row(7).shaped.text.trim_start().starts_with("3. Nested"));
-                    assert!(row(13).shaped.text.contains("- Indented code"));
-                    editor
-                        .task_checkbox_bounds(task_line)
-                        .expect("Native painted checkbox")
-                        .center()
-                } else {
-                    let rich = editor.rich.read(cx);
-                    let body = rich
-                        .bounds_for_offset(note.find("Quoted task").unwrap())
-                        .unwrap();
-                    let scale = window.scale_factor();
-                    let checkbox = window
-                        .painted_quads()
-                        .into_iter()
-                        .find(|quad| {
-                            let bounds = quad.bounds;
-                            let width = bounds.size.width.0 / scale;
-                            let height = bounds.size.height.0 / scale;
-                            let y = bounds.origin.y.0 / scale;
-                            (11. ..=18.).contains(&width)
-                                && (width - height).abs() < 1.
-                                && y >= f32::from(body.top())
-                                && y <= f32::from(body.bottom())
-                        })
-                        .expect("Zorite painted checkbox");
-                    let center = checkbox.bounds.center();
-                    point(px(center.x.0 / scale), px(center.y.0 / scale))
-                }
-            });
-            cx.simulate_click(checkbox, Modifiers::default());
-            draw(&mut cx);
-            assert_eq!(
-                view.read_with(&cx.cx, |editor, cx| editor.persistable_text(cx)),
-                note.replacen("[ ]", "[x]", 1)
-            );
+            let second = row(4);
             assert!(
-                cx.update_window_entity(&view, |editor, window, cx| editor
-                    .undo_command(window, cx))
+                second.shaped.text.starts_with("10. Second"),
+                "{:?}",
+                second.shaped.text
             );
+            let start = second.x_for_source_index(3);
+            let wrap = second.wrap.as_ref().unwrap();
+            assert_eq!(wrap.inset(1), start);
+            assert_eq!(row(5).inset, f32::from(start));
+            let following = wrap.start(1).index;
+            let position = second.position_for_source_index(following - 1);
             assert_eq!(
-                view.read_with(&cx.cx, |editor, cx| editor.persistable_text(cx)),
-                note
+                second.source_index_for_position(position.x, f32::from(position.y)),
+                following - 1,
             );
-        }
+            assert!(row(7).shaped.text.trim_start().starts_with("3. Nested"));
+            assert!(row(13).shaped.text.contains("- Indented code"));
+            editor
+                .task_checkbox_bounds(task_line)
+                .expect("Native painted checkbox")
+                .center()
+        });
+        cx.simulate_click(checkbox, Modifiers::default());
+        draw(cx);
+        assert_eq!(
+            view.read_with(&cx.cx, |editor, cx| editor.persistable_text(cx)),
+            note.replacen("[ ]", "[x]", 1)
+        );
+        assert!(
+            cx.update_window_entity(&view, |editor, window, cx| editor.undo_command(window, cx))
+        );
+        assert_eq!(
+            view.read_with(&cx.cx, |editor, cx| editor.persistable_text(cx)),
+            note
+        );
     }
 
     #[test]
@@ -24516,155 +20427,11 @@ mod tests {
     }
 
     #[test]
-    fn zorite_shortcut_uses_the_same_history_as_source_and_menu() {
-        let mut app = TestAppContext::single();
-        app.update(super::bind_keys);
-        let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
-        cx.update_window_entity(&view, |editor, window, cx| {
-            window.activate_window();
-            editor.enable_zorite_comparison();
-            editor.load("base ".into(), window, cx);
-            editor.set_mode(Mode::Source, window, cx);
-            editor.replace_bytes(0..0, "prior\n", window, cx);
-            editor.set_mode(Mode::Rich, window, cx);
-            assert_eq!(editor.rich_surface(), Some(RichSurface::Zorite));
-        });
-        draw(&mut cx);
-        cx.simulate_keystrokes("a b c");
-        draw(&mut cx);
-        assert_eq!(text(&view, &cx), "prior\nabcbase ");
-
-        cx.simulate_keystrokes("cmd-z");
-        draw(&mut cx);
-        assert_eq!(text(&view, &cx), "prior\nbase ");
-        cx.update_window_entity(&view, |editor, window, cx| {
-            editor.set_mode(Mode::Source, window, cx);
-        });
-        draw(&mut cx);
-        cx.simulate_keystrokes("cmd-z");
-        draw(&mut cx);
-        assert_eq!(text(&view, &cx), "base ");
-
-        cx.update_window_entity(&view, |editor, window, cx| {
-            editor.set_mode(Mode::Rich, window, cx);
-            assert!(editor.redo_command(window, cx));
-        });
-        draw(&mut cx);
-        cx.simulate_keystrokes("cmd-shift-z");
-        draw(&mut cx);
-        assert_eq!(text(&view, &cx), "prior\nabcbase ");
-
-        // Editing the document back to an earlier value is a new edit.
-        cx.simulate_keystrokes("backspace backspace backspace");
-        draw(&mut cx);
-        assert_eq!(text(&view, &cx), "prior\nbase ");
-        cx.simulate_keystrokes("cmd-z");
-        draw(&mut cx);
-        assert_eq!(text(&view, &cx), "prior\nabcbase ");
-    }
-
-    #[test]
-    fn live_rich_growth_switches_backend_without_losing_text_caret_or_history() {
-        for (source, pasted) in [
-            (
-                format!("{}\n", "Moderate prose.\n".repeat(1200)),
-                format!("{}\n终", "Another line.\n".repeat(300)),
-            ),
-            (
-                "Small document.\n\n".into(),
-                format!(
-                    "| Header | Value |\n| --- | --- |\n{}",
-                    "| 行 | 值 |\n".repeat(40)
-                ),
-            ),
-        ] {
-            let mut app = TestAppContext::single();
-            app.update(super::bind_keys);
-            let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
-            cx.update_window_entity(&view, |editor, window, cx| {
-                window.activate_window();
-                editor.enable_zorite_comparison();
-                editor.load(source.clone(), window, cx);
-                editor.set_mode(Mode::Rich, window, cx);
-                assert_eq!(editor.rich_surface(), Some(RichSurface::Zorite));
-            });
-            draw(&mut cx);
-            cx.simulate_keystrokes("ctrl-end");
-            cx.update(|_, cx| {
-                cx.write_to_clipboard(gpui::ClipboardItem::new_string(pasted.clone()))
-            });
-            cx.simulate_keystrokes("cmd-v");
-            draw(&mut cx);
-            assert_eq!(text(&view, &cx), format!("{source}{pasted}"));
-            view.read_with(&cx.cx, |editor, cx| {
-                assert_eq!(editor.rich_surface(), Some(RichSurface::Native));
-                let end = source.len() + pasted.len();
-                assert_eq!(editor.selection_range(cx), end..end);
-                assert!(editor.rich.read(cx).text().is_empty());
-            });
-            cx.simulate_keystrokes("cmd-z");
-            draw(&mut cx);
-            assert_eq!(text(&view, &cx), source);
-            view.read_with(&cx.cx, |editor, _| {
-                assert_eq!(editor.rich_surface(), Some(RichSurface::Native));
-            });
-        }
-    }
-
-    #[test]
-    fn live_rich_byte_limit_is_shared_by_typing_and_host_edits() {
-        let line = "Moderate prose for this note.\n";
-        let bytes = rich_policy::ZORITE_EAGER_BYTE_LIMIT - 1;
-        let source = format!(
-            "{}{}",
-            line.repeat(bytes / line.len()),
-            "a".repeat(bytes % line.len())
-        );
-        for host_edit in [false, true] {
-            let mut app = TestAppContext::single();
-            app.update(super::bind_keys);
-            let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
-            cx.update_window_entity(&view, |editor, window, cx| {
-                window.activate_window();
-                editor.enable_zorite_comparison();
-                editor.load(source.clone(), window, cx);
-                editor.set_mode(Mode::Rich, window, cx);
-                assert_eq!(editor.rich_surface(), Some(RichSurface::Zorite));
-            });
-            draw(&mut cx);
-            cx.simulate_keystrokes("x");
-            draw(&mut cx);
-            assert_eq!(text(&view, &cx), format!("x{source}"));
-            view.read_with(&cx.cx, |editor, _| {
-                assert_eq!(editor.rich_surface(), Some(RichSurface::Zorite));
-            });
-            if host_edit {
-                cx.update_window_entity(&view, |editor, window, cx| {
-                    editor.replace_bytes(1..1, "y", window, cx);
-                });
-            } else {
-                cx.simulate_keystrokes("y");
-            }
-            draw(&mut cx);
-            assert_eq!(text(&view, &cx), format!("xy{source}"));
-            view.read_with(&cx.cx, |editor, cx| {
-                assert_eq!(editor.rich_surface(), Some(RichSurface::Native));
-                assert_eq!(editor.selection_range(cx), 2..2);
-                assert!(editor.rich.read(cx).text().is_empty());
-            });
-        }
-    }
-
-    #[test]
     fn markdown_list_return_matches_across_all_editing_surfaces() {
-        for (mode, force_native) in [
-            (Mode::Source, false),
-            (Mode::Rich, false),
-            (Mode::Rich, true),
-        ] {
+        for mode in [Mode::Source, Mode::Rich] {
             let mut app = TestAppContext::single();
             app.update(super::bind_keys);
-            let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
+            let (view, cx) = app.add_window_view(Editor::new);
             for (source, caret, expected) in [
                 ("- item", 6, "- item\n- "),
                 ("- [X] 任务", "- [X] 任务".len(), "- [X] 任务\n- [ ] "),
@@ -24676,32 +20443,21 @@ mod tests {
                 cx.update_window_entity(&view, |editor, window, cx| {
                     window.activate_window();
                     editor.set_mode(Mode::Source, window, cx);
-                    if mode == Mode::Rich && !force_native {
-                        editor.enable_zorite_comparison();
-                    }
                     editor.load(source.into(), window, cx);
-                    editor.force_native_rich = force_native;
                     let position = editor.doc.pos_of_byte(caret);
                     editor.set_caret(position, false, window, cx);
                     editor.set_mode(mode, window, cx);
                     if mode == Mode::Rich {
-                        assert_eq!(
-                            editor.rich_surface(),
-                            Some(if force_native {
-                                RichSurface::Native
-                            } else {
-                                RichSurface::Zorite
-                            })
-                        );
+                        assert_eq!(editor.rich_surface(), Some(RichSurface::Native));
                     }
                 });
-                draw(&mut cx);
+                draw(cx);
                 cx.simulate_keystrokes("enter");
-                draw(&mut cx);
-                assert_eq!(text(&view, &cx), expected, "{mode:?} native={force_native}");
+                draw(cx);
+                assert_eq!(text(&view, cx), expected, "{mode:?}");
                 cx.simulate_keystrokes("cmd-z");
-                draw(&mut cx);
-                assert_eq!(text(&view, &cx), source, "one undo restores {source:?}");
+                draw(cx);
+                assert_eq!(text(&view, cx), source, "one undo restores {source:?}");
             }
         }
     }
@@ -24778,11 +20534,10 @@ mod tests {
     fn c2_plain_rebase_and_ime_overlay_do_not_materialize_committed_markdown() {
         let source = "# Head\n\nProse in a paragraph.\n";
         let mut app = TestAppContext::single();
-        let (view, cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
+        let (view, cx) = app.add_window_view(Editor::new);
         let (initial, edited) = cx.update_window_entity(&view, |editor, window, cx| {
             editor.attach_committed_markdown();
             editor.load(source.into(), window, cx);
-            editor.force_native_rich = true;
             editor.set_mode(Mode::Rich, window, cx);
             let initial = editor.snapshot_committed_markdown(cx);
             let offset = source.find("Prose").unwrap() + 2;
@@ -24823,15 +20578,14 @@ mod tests {
     #[test]
     fn c3c_cancelled_preedit_reclaims_only_a_proven_same_key_index() {
         let mut app = TestAppContext::single();
-        let (view, cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
+        let (view, cx) = app.add_window_view(Editor::new);
         let source = "# Head\n\nBody, words.\n\n## Later\n";
         let offset = source.find("Body").unwrap();
-        for (preedit, expected_parses) in [("Long", 1), ("Long\n# Temporary\n", 2)] {
+        for (preedit, expected_restore) in [("Long", true), ("Long\n# Temporary\n", false)] {
             let root = cx.update_window_entity(&view, |editor, window, cx| {
                 editor.set_mode(Mode::Source, window, cx);
                 editor.attach_committed_markdown();
                 editor.load(source.into(), window, cx);
-                editor.force_native_rich = true;
                 editor.set_mode(Mode::Rich, window, cx);
                 assert_eq!(editor.rich_surface(), Some(RichSurface::Native));
                 editor.snapshot_committed_markdown(cx)
@@ -24852,13 +20606,17 @@ mod tests {
                 );
                 assert_eq!(editor.persistable_text(cx), source);
                 assert!(editor.block_index_origin.borrow().is_none());
-                assert_eq!(editor.ime_index_restore.is_some(), expected_parses == 1);
+                assert_eq!(editor.ime_index_restore.is_some(), expected_restore);
                 assert!(editor.cancel_composition(window, cx));
                 assert_eq!(editor.text(cx), source);
                 assert!(editor.ime_index_restore.is_none());
                 assert!(editor.reuse_committed_index(&root));
                 assert_eq!(editor.heading_level(4), Some(2));
-                assert_eq!(root.parser_counts(), (expected_parses, 0));
+                assert_eq!(
+                    root.parser_counts(),
+                    (1, 0),
+                    "the retained positioned input satisfies the reclaim without a second parse"
+                );
             });
         }
     }
@@ -24866,19 +20624,18 @@ mod tests {
     #[test]
     fn c3c_fence_without_a_mask_keeps_the_exact_owner_but_a_real_draft_may_replace_it() {
         let mut app = TestAppContext::single();
-        let (view, cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
+        let (view, cx) = app.add_window_view(Editor::new);
         let source = "# Head\n\n\x60\x60\x60md\nbody\n";
         let root = cx.update_window_entity(&view, |editor, window, cx| {
             editor.attach_committed_markdown();
             editor.load(source.into(), window, cx);
-            editor.force_native_rich = true;
             editor.set_mode(Mode::Rich, window, cx);
             editor.snapshot_committed_markdown(cx)
         });
         root.build_semantics();
         cx.update_window_entity(&view, |editor, _, _| {
             editor.fence_draft = Some(fence_entry::FenceDraft { anchor: 0 });
-            editor.install_block_index(source);
+            editor.install_block_index(source, false);
             assert!(
                 editor.reuse_committed_index(&root),
                 "the marker no longer masks anything"
@@ -24888,14 +20645,14 @@ mod tests {
             editor.fence_draft = Some(fence_entry::FenceDraft {
                 anchor: source.find("\x60\x60\x60").unwrap(),
             });
-            editor.install_block_index(source);
+            editor.install_block_index(source, false);
             assert!(editor.block_index_origin.borrow().is_none());
             assert_eq!(
                 editor.blocks.root_at_line(2).unwrap().kind,
                 blocks::BlockKind::Paragraph
             );
             editor.fence_draft = None;
-            editor.install_block_index(source);
+            editor.install_block_index(source, false);
             assert!(editor.reuse_committed_index(&root));
             assert_eq!(
                 editor.blocks.root_at_line(2).unwrap().kind,
@@ -24903,8 +20660,8 @@ mod tests {
             );
             assert_eq!(
                 root.parser_counts(),
-                (2, 0),
-                "the active mask really replaced the canonical structure"
+                (1, 0),
+                "the active mask uses the retained positioned input without another parse"
             );
         });
     }
@@ -24912,17 +20669,16 @@ mod tests {
     #[test]
     fn c3c_selecting_a_table_cell_does_not_replace_the_committed_index() {
         let mut app = TestAppContext::single();
-        let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
+        let (view, cx) = app.add_window_view(Editor::new);
         let source = "| A | B |\n| --- | --- |\n| one | two |\n";
         let root = cx.update_window_entity(&view, |editor, window, cx| {
             editor.attach_committed_markdown();
             editor.load(source.into(), window, cx);
-            editor.force_native_rich = true;
             editor.set_mode(Mode::Rich, window, cx);
             editor.snapshot_committed_markdown(cx)
         });
         root.build_semantics();
-        draw(&mut cx);
+        draw(cx);
         cx.update_window_entity(&view, |editor, window, cx| {
             editor.set_caret(
                 editor.doc.pos_of_byte(source.find("one").unwrap()),
@@ -24933,7 +20689,7 @@ mod tests {
             editor.sync_table_selection_to_cursor();
             assert!(editor.active_table.is_some());
             let caret = editor.cursor;
-            editor.install_block_index(source);
+            editor.install_block_index(source, false);
             assert!(editor.active_table.is_some());
             assert_eq!(editor.cursor, caret);
             assert!(editor.reuse_committed_index(&root));
@@ -24947,7 +20703,7 @@ mod tests {
         let image = "![description](picture.png)\n\n";
         let start = initial.find("end").unwrap();
         let mut app = TestAppContext::single();
-        let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
+        let (view, cx) = app.add_window_view(Editor::new);
         cx.update_window_entity(&view, |editor, window, cx| {
             editor.load(initial.to_owned(), window, cx);
             assert_eq!(editor.mode(), Mode::Source);
@@ -24955,7 +20711,7 @@ mod tests {
             assert!(editor.blocks_dirty);
             assert!(editor.blocks.document_images().is_empty());
         });
-        draw(&mut cx);
+        draw(cx);
         cx.update_window_entity(&view, |editor, window, cx| {
             assert!(editor.blocks_dirty, "source paint must not parse the note");
             editor.set_mode(Mode::Rich, window, cx);
@@ -25002,50 +20758,6 @@ mod tests {
     }
 
     #[test]
-    fn zorite_defers_the_host_index_for_ordinary_typing() {
-        let source = "# Title\n\nParagraph [link](other.md).\n\n- Item [reference](here.md).\n\n![image](picture.png)\n";
-        let mut app = TestAppContext::single();
-        app.update(super::bind_keys);
-        let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
-        for body in ["Title", "Paragraph", "Item"] {
-            let caret = source.find(body).unwrap() + 2;
-            cx.update_window_entity(&view, |editor, window, cx| {
-                window.activate_window();
-                editor.set_mode(Mode::Source, window, cx);
-                editor.enable_zorite_comparison();
-                editor.load(source.into(), window, cx);
-                editor.set_caret(editor.doc.pos_of_byte(caret), false, window, cx);
-                editor.set_mode(Mode::Rich, window, cx);
-                assert_eq!(editor.rich_surface(), Some(RichSurface::Zorite));
-            });
-            draw(&mut cx);
-            let mut entered = String::new();
-            for input in ["a", " ", "5", ",", ".", "!", "?", ":", "'", "\""] {
-                cx.simulate_input(input);
-                entered.push_str(input);
-                draw(&mut cx);
-                view.read_with(&cx.cx, |editor, cx| {
-                    assert!(editor.blocks_dirty, "host parsed {input:?} in {body}");
-                    assert_eq!(editor.blocks.source_len(), source.len());
-                    assert_eq!(
-                        editor.persistable_text(cx),
-                        format!("{}{entered}{}", &source[..caret], &source[caret..])
-                    );
-                });
-            }
-            cx.update_window_entity(&view, |editor, _, cx| {
-                let end = editor.image_drop_insertion_offset(6, cx);
-                assert!(!editor.blocks_dirty);
-                assert_eq!(end, source.len() + entered.len());
-                assert_eq!(
-                    editor.blocks.document_images()[0].range.start,
-                    source.find("![").unwrap() + entered.len()
-                );
-            });
-        }
-    }
-
-    #[test]
     fn creating_and_editing_markup_never_uses_the_plain_body_fast_path() {
         let cases = [
             ("Prose [link](pic.png)", "Prose ![link](pic.png)", 6..6, "!"),
@@ -25072,10 +20784,9 @@ mod tests {
     fn native_reparses_if_normal_punctuation_creates_front_matter() {
         let source = "---\nTitle\n---\n\nProse.\n";
         let mut app = TestAppContext::single();
-        let (view, cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
+        let (view, cx) = app.add_window_view(Editor::new);
         cx.update_window_entity(&view, |editor, window, cx| {
             editor.load(source.into(), window, cx);
-            editor.force_native_rich = true;
             editor.set_mode(Mode::Rich, window, cx);
             assert_ne!(
                 editor.blocks.block_at_line(0).unwrap().kind,
@@ -25094,11 +20805,10 @@ mod tests {
     fn native_prose_line_splice_and_history_keep_unrelated_table_measurements() {
         let source = "Some prose starts here.\nNext line.\n\n| Header | Text |\n| --- | --- |\n| Cell | Body |\n\n![illustration](picture.png)\n\n[ref]: target.md\n\nA ~~crossline\nstrike~~ follows.\n";
         let mut app = TestAppContext::single();
-        let (view, cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
+        let (view, cx) = app.add_window_view(Editor::new);
         cx.update_window_entity(&view, |editor, window, cx| {
             window.activate_window();
             editor.load(source.into(), window, cx);
-            editor.force_native_rich = true;
             editor.set_mode(Mode::Rich, window, cx);
             let table_id = editor.blocks.block_at_line(3).unwrap().id;
             editor
@@ -25150,10 +20860,9 @@ mod tests {
     fn native_plain_prefix_edits_rebase_links_and_math_without_reparsing() {
         let source = "Some plain prose before [link](note.md) and $x^2$.\n\n![image](pic.png)\n\n| A | B |\n| --- | --- |\n| Cell | Body |\n";
         let mut app = TestAppContext::single();
-        let (view, cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
+        let (view, cx) = app.add_window_view(Editor::new);
         cx.update_window_entity(&view, |editor, window, cx| {
             editor.load(source.into(), window, cx);
-            editor.force_native_rich = true;
             editor.set_mode(Mode::Rich, window, cx);
             let table_id = editor.blocks.block_at_line(4).unwrap().id;
             editor
@@ -25170,6 +20879,59 @@ mod tests {
     }
 
     #[test]
+    fn native_markup_paragraph_soft_break_rebases_without_reparse() {
+        let source = "Intro **bold** and (parens)-dash\nsecond line\n\nTail.\n".to_owned();
+        let split = source.find("and").expect("split target");
+        let expected = format!("{}\n{}", &source[..split], &source[split..]);
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        let (root, parses_before_edit) = cx.update_window_entity(&view, |editor, window, cx| {
+            editor.attach_committed_markdown();
+            editor.load(source.clone(), window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            let root = editor.snapshot_committed_markdown(cx);
+            let parses_before_edit = root.parser_counts();
+            let pos = editor.doc.pos_of_byte(split);
+            editor.replace_user_text(pos, pos, "\n", false, EditKind::Other);
+            assert_block_index_matches_fresh(editor, &expected, "soft break insert");
+            // The local proof must not replace the index with a committed root.
+            assert!(editor.block_index_origin.borrow().is_none());
+            assert!(editor.block_index_edit.is_none());
+            assert!(
+                editor.committed_markdown.as_ref().is_some_and(|slot| {
+                    slot.borrow()
+                        .as_ref()
+                        .is_some_and(|current| Arc::ptr_eq(current, &root))
+                }),
+                "the soft break must keep the current committed revision"
+            );
+            let line = editor.doc.pos_of_byte(split).line;
+            assert_eq!(
+                editor.blocks.root_at_line(line).unwrap().kind,
+                blocks::BlockKind::Paragraph
+            );
+            assert!(editor.undo_command(window, cx));
+            assert_block_index_matches_fresh(editor, &source, "soft break undo");
+            assert!(editor.redo_command(window, cx));
+            assert_block_index_matches_fresh(editor, &expected, "soft break redo");
+            assert!(
+                editor.committed_markdown.as_ref().is_some_and(|slot| {
+                    slot.borrow()
+                        .as_ref()
+                        .is_some_and(|current| Arc::ptr_eq(current, &root))
+                }),
+                "undo and redo must stay on the same committed revision"
+            );
+            (root, parses_before_edit)
+        });
+        assert_eq!(
+            root.parser_counts(),
+            parses_before_edit,
+            "a paragraph soft break must not launch the committed parser"
+        );
+    }
+
+    #[test]
     fn native_heading_prefix_demotion_rebases_exactly_without_reparse() {
         let source = "# Heading [link](topic.md) with **strong**\n\nParagraph $x^2$ and [text](other.md).\n\n| A | B |\n| --- | --- |\n| Cell | Body |\n\n```rust\nfn note() {}\n```\n";
         let mut app = TestAppContext::single();
@@ -25177,7 +20939,6 @@ mod tests {
         let (root, parses_before_edit) = cx.update_window_entity(&view, |editor, window, cx| {
             editor.attach_committed_markdown();
             editor.load(source.into(), window, cx);
-            editor.force_native_rich = true;
             editor.set_mode(Mode::Rich, window, cx);
             let root = editor.snapshot_committed_markdown(cx);
             let parses_before_edit = root.parser_counts();
@@ -25259,7 +21020,6 @@ mod tests {
                 cx.update_window_entity(&view, |editor, window, cx| {
                     editor.attach_committed_markdown();
                     editor.load(source.to_owned(), window, cx);
-                    editor.force_native_rich = true;
                     editor.set_mode(Mode::Rich, window, cx);
                     let root = editor.snapshot_committed_markdown(cx);
                     let parses_before_edit = root.parser_counts();
@@ -25434,7 +21194,6 @@ mod tests {
             let (view, cx) = app.add_window_view(Editor::new);
             cx.update_window_entity(&view, |editor, window, cx| {
                 editor.load(source.to_owned(), window, cx);
-                editor.force_native_rich = true;
                 editor.set_mode(Mode::Rich, window, cx);
                 let pos = Pos::new(line, editor.doc.line(line).len());
                 let byte = editor.doc.byte_of(pos);
@@ -25498,7 +21257,6 @@ mod tests {
             let (view, cx) = app.add_window_view(Editor::new);
             cx.update_window_entity(&view, |editor, window, cx| {
                 editor.load(source.to_owned(), window, cx);
-                editor.force_native_rich = true;
                 editor.set_mode(Mode::Rich, window, cx);
                 let pos = Pos::new(line, 0);
                 let byte = editor.doc.byte_of(pos);
@@ -25551,7 +21309,6 @@ mod tests {
                 cx.update_window_entity(&view, |editor, window, cx| {
                     editor.attach_committed_markdown();
                     editor.load(source.to_owned(), window, cx);
-                    editor.force_native_rich = true;
                     editor.set_mode(Mode::Rich, window, cx);
                     let root = editor.snapshot_committed_markdown(cx);
                     let parses_before_edit = root.parser_counts();
@@ -25595,18 +21352,17 @@ mod tests {
     fn native_plain_paragraph_ime_multichar_stays_exact() {
         let source = "Plain paragraph.\n\nTail.\n";
         let mut app = TestAppContext::single();
-        let (view, mut cx) = app.add_window_view(Editor::new);
+        let (view, cx) = app.add_window_view(Editor::new);
         cx.update_window_entity(&view, |editor, window, cx| {
             window.activate_window();
             editor.load(source.to_owned(), window, cx);
-            editor.force_native_rich = true;
             editor.set_mode(Mode::Rich, window, cx);
         });
-        draw(&mut cx);
+        draw(cx);
 
         // Two-character Pinyin preedit at the end of the paragraph.
-        place_caret(&view, &mut cx, "Plain paragraph.".len(), source);
-        compose(&view, &mut cx, "中文");
+        place_caret(&view, cx, "Plain paragraph.".len(), source);
+        compose(&view, cx, "中文");
         let preedit = "Plain paragraph.中文\n\nTail.\n";
         cx.update_window_entity(&view, |editor, _, _| {
             assert_block_index_matches_fresh(editor, preedit, "ime preedit");
@@ -25625,7 +21381,7 @@ mod tests {
         cx.update_window_entity(&view, |editor, window, cx| {
             EntityInputHandler::replace_text_in_range(editor, Some(marked), "中文", window, cx);
         });
-        draw(&mut cx);
+        draw(cx);
         cx.update_window_entity(&view, |editor, _, _| {
             assert_block_index_matches_fresh(editor, preedit, "ime commit");
         });
@@ -25634,11 +21390,11 @@ mod tests {
         // A multi-character IME replace that appends LF+NBSP is paragraph
         // content and must take the exact parser path.
         let byte = preedit.find("\n\nTail").expect("paragraph boundary");
-        place_caret(&view, &mut cx, byte, preedit);
+        place_caret(&view, cx, byte, preedit);
         cx.update_window_entity(&view, |editor, window, cx| {
             EntityInputHandler::replace_text_in_range(editor, None, "\n\u{00a0}", window, cx);
         });
-        draw(&mut cx);
+        draw(cx);
         let expected = format!("{}\n\u{00a0}{}", &preedit[..byte], &preedit[byte..]);
         cx.update_window_entity(&view, |editor, _, _| {
             assert_block_index_matches_fresh(editor, &expected, "ime multichar blank");
@@ -25672,7 +21428,6 @@ mod tests {
             cx.update_window_entity(&view, |editor, window, cx| {
                 editor.attach_committed_markdown();
                 editor.load(source.to_owned(), window, cx);
-                editor.force_native_rich = true;
                 editor.set_mode(Mode::Rich, window, cx);
                 editor.replace_user_text(at, at, "A", true, EditKind::Typing);
                 let parsed = blocks::BlockIndex::new(expected);
@@ -25736,7 +21491,6 @@ mod tests {
                 cx.update_window_entity(&view, |editor, window, cx| {
                     editor.attach_committed_markdown();
                     editor.load(source.to_owned(), window, cx);
-                    editor.force_native_rich = true;
                     editor.set_mode(Mode::Rich, window, cx);
                     let root = editor.snapshot_committed_markdown(cx);
                     let parses_before_edit = root.parser_counts();
@@ -25792,7 +21546,6 @@ mod tests {
         cx.update_window_entity(&view, |editor, window, cx| {
             editor.attach_committed_markdown();
             editor.load(source.clone(), window, cx);
-            editor.force_native_rich = true;
             editor.set_mode(Mode::Rich, window, cx);
         });
         draw(cx);
@@ -25962,10 +21715,9 @@ mod tests {
     fn native_plain_body_punctuation_keeps_exact_heading_list_and_preview_ranges() {
         let source = "# Heading [link](topic.md)\n\n- [x] Task [details](todo.md)\n\nParagraph $x^2$\n\n| A | B |\n| --- | --- |\n| Cell | Body |\n";
         let mut app = TestAppContext::single();
-        let (view, cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
+        let (view, cx) = app.add_window_view(Editor::new);
         cx.update_window_entity(&view, |editor, window, cx| {
             editor.load(source.into(), window, cx);
-            editor.force_native_rich = true;
             editor.set_mode(Mode::Rich, window, cx);
             let table_id = editor.blocks.block_at_line(6).unwrap().id;
             editor
@@ -26030,6 +21782,3979 @@ mod tests {
             provider
                 .diagram(AssetKind::PlantUml, "@startuml", None)
                 .is_none()
+        );
+    }
+
+    /// Mirror `move_source_lines` on plain text so the caret helper is checked
+    /// against the document it actually produces. Returns `None` for the same
+    /// inputs where the editor entry point no-ops, instead of panicking on them.
+    fn moved_block(doc: &str, line: usize, col: usize, down: bool) -> Option<(String, usize)> {
+        let starts: Vec<usize> = std::iter::once(0)
+            .chain(doc.match_indices('\n').map(|(index, _)| index + 1))
+            .collect();
+        if (!down && line == 0) || (down && line + 1 >= starts.len()) {
+            return None;
+        }
+        let first = if down { line } else { line - 1 };
+        let start = starts[first];
+        let after_last = if down { line + 2 } else { line + 1 };
+        let end = starts.get(after_last).copied().unwrap_or(doc.len());
+        let original = &doc[start..end];
+        let trailing_newline = original.ends_with('\n');
+        let body = original.strip_suffix('\n').unwrap_or(original);
+        // A single-line document (or the last line with no trailing newline)
+        // has no adjacent line to swap with.
+        let (upper, lower) = body.split_once('\n')?;
+        let mut replacement = format!("{lower}\n{upper}");
+        if trailing_newline {
+            replacement.push('\n');
+        }
+        let caret = moved_caret_offset(start, upper, lower, down, col);
+        let mut text = String::with_capacity(doc.len());
+        text.push_str(&doc[..start]);
+        text.push_str(&replacement);
+        text.push_str(&doc[end..]);
+        Some((text, caret))
+    }
+
+    #[test]
+    fn moved_caret_offset_follows_the_line_in_both_directions() {
+        let (upper, lower) = ("alpha", "beta");
+        // Down: the caret in "alpha" moves with it below "beta".
+        let text = format!("{lower}\n{upper}");
+        let caret = moved_caret_offset(0, upper, lower, true, 2);
+        assert_eq!(&text[caret..], "pha");
+        // Up: the caret in "beta" moves into "alpha"'s old slot.
+        let caret = moved_caret_offset(0, upper, lower, false, 2);
+        assert_eq!(&text[caret..], "ta\nalpha");
+    }
+
+    #[test]
+    fn moved_caret_offset_tracks_consecutive_moves() {
+        let (text, caret) = moved_block("one\ntwo\nthree", 0, 1, true).unwrap();
+        assert_eq!(text, "two\none\nthree");
+        assert_eq!(&text[caret..], "ne\nthree");
+        let (text, caret) = moved_block(&text, 1, 1, true).unwrap();
+        assert_eq!(text, "two\nthree\none");
+        assert_eq!(&text[caret..], "ne");
+
+        let (text, caret) = moved_block("one\ntwo\nthree", 2, 1, false).unwrap();
+        assert_eq!(text, "one\nthree\ntwo");
+        assert_eq!(&text[caret..], "hree\ntwo");
+        let (text, caret) = moved_block(&text, 1, 1, false).unwrap();
+        assert_eq!(text, "three\none\ntwo");
+        assert_eq!(&text[caret..], "hree\none\ntwo");
+    }
+
+    #[test]
+    fn moved_caret_offset_clamps_to_the_followed_line() {
+        // Down: a caret past "hi"'s end clamps to that line's end after the swap.
+        let text = "longline\nhi";
+        let caret = moved_caret_offset(0, "hi", "longline", true, 5);
+        assert_eq!(caret, text.len());
+        assert_eq!(&text[caret..], "");
+
+        // Up: the same clamp applies when the line moves into the first slot.
+        let text = "hi\nlongline";
+        let caret = moved_caret_offset(0, "longline", "hi", false, 5);
+        assert_eq!(caret, 2);
+        assert_eq!(&text[caret..], "\nlongline");
+    }
+
+    #[test]
+    fn moved_caret_offset_keeps_a_trailing_newline() {
+        let (text, caret) = moved_block("one\ntwo\n", 0, 3, true).unwrap();
+        assert_eq!(text, "two\none\n");
+        assert_eq!(caret, 7);
+        assert_eq!(&text[caret..], "\n");
+
+        let (text, caret) = moved_block("one\ntwo\n", 1, 3, false).unwrap();
+        assert_eq!(text, "two\none\n");
+        assert_eq!(caret, 3);
+        assert_eq!(&text[caret..], "\none\n");
+    }
+
+    #[test]
+    fn moved_block_no_ops_at_document_edges() {
+        // Up from the first line is a no-op.
+        assert!(moved_block("one\ntwo", 0, 0, false).is_none());
+        // Down from the last line is a no-op.
+        assert!(moved_block("one\ntwo", 1, 0, true).is_none());
+        // A single-line document has nothing to swap with in either direction.
+        assert!(moved_block("only", 0, 0, true).is_none());
+        assert!(moved_block("only", 0, 0, false).is_none());
+        // The last line of a trailing-newline document has no adjacent line.
+        assert!(moved_block("one\ntwo\n", 1, 0, true).is_none());
+    }
+
+    #[test]
+    fn moved_caret_offset_clamps_to_char_boundaries() {
+        // "你好" is six bytes, so byte column 4 sits inside the second
+        // character. The caret must fall back to the previous char boundary
+        // instead of splitting UTF-8 in the moved text.
+        let upper = "你好";
+        let lower = "abc";
+        let caret = moved_caret_offset(0, upper, lower, true, 4);
+        let text = format!("{lower}\n{upper}");
+        assert!(text.is_char_boundary(caret));
+        assert_eq!(caret, "abc\n".len() + "你".len());
+
+        // Emoji are four bytes; a mid-codepoint column clamps to the start.
+        let upper = "abc";
+        let lower = "👍";
+        let caret = moved_caret_offset(0, upper, lower, false, 2);
+        let text = format!("{lower}\n{upper}");
+        assert!(text.is_char_boundary(caret));
+        assert_eq!(caret, 0);
+    }
+
+    #[test]
+    fn move_lines_actions_swap_the_caret_line() {
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.load_for_mode("one\ntwo\nthree".to_owned(), Mode::Source, window, cx);
+            editor.set_mode(Mode::Source, window, cx);
+            editor.set_caret(Pos::new(1, 1), false, window, cx);
+        });
+        draw(cx);
+
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.move_lines_down(&MoveLinesDown, window, cx);
+        });
+        view.read_with(&cx.cx, |editor, cx| {
+            assert_eq!(editor.persistable_text(cx), "one\nthree\ntwo");
+            assert_eq!(editor.cursor, Pos::new(2, 1));
+        });
+
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.move_lines_up(&MoveLinesUp, window, cx);
+        });
+        view.read_with(&cx.cx, |editor, cx| {
+            assert_eq!(editor.persistable_text(cx), "one\ntwo\nthree");
+            assert_eq!(editor.cursor, Pos::new(1, 1));
+        });
+    }
+
+    #[test]
+    fn move_lines_actions_no_op_at_document_edges() {
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.load_for_mode("one\ntwo".to_owned(), Mode::Source, window, cx);
+            editor.set_mode(Mode::Source, window, cx);
+            editor.set_caret(Pos::new(0, 2), false, window, cx);
+        });
+
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.move_lines_up(&MoveLinesUp, window, cx);
+        });
+        view.read_with(&cx.cx, |editor, cx| {
+            assert_eq!(editor.persistable_text(cx), "one\ntwo");
+            assert_eq!(editor.cursor, Pos::new(0, 2));
+        });
+
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.set_caret(Pos::new(1, 1), false, window, cx);
+            editor.move_lines_down(&MoveLinesDown, window, cx);
+        });
+        view.read_with(&cx.cx, |editor, cx| {
+            assert_eq!(editor.persistable_text(cx), "one\ntwo");
+            assert_eq!(editor.cursor, Pos::new(1, 1));
+        });
+    }
+
+    #[test]
+    fn restore_session_selection_preserves_direction_and_never_scrolls() {
+        let long = (0..80)
+            .map(|index| format!("line {index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.simulate_resize(size(px(760.), px(440.)));
+        cx.update_window_entity(&view, |editor, window, cx| {
+            window.activate_window();
+            editor.load_for_mode(long.clone(), Mode::Rich, window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            editor.restore_viewport_anchor(
+                ViewportAnchor {
+                    source_line: 40,
+                    intra_row: 0.25,
+                },
+                cx,
+            );
+        });
+        draw(cx);
+        // Reverse direction: anchor after cursor. The UTF-8 tail includes a
+        // multi-byte character and finally an out-of-range offset.
+        let tail = "é👍";
+        let mut text = long.clone();
+        text.push('\n');
+        text.push_str(tail);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.load_for_mode(text.clone(), Mode::Rich, window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            editor.restore_viewport_anchor(
+                ViewportAnchor {
+                    source_line: 40,
+                    intra_row: 0.25,
+                },
+                cx,
+            );
+        });
+        draw(cx);
+        let before = view.read_with(&cx.cx, |editor, _| editor.scroll_y);
+        assert!(before > 0., "the test document must scroll");
+        let target = view.read_with(&cx.cx, |editor, _| editor.doc.total_bytes() as u64);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.restore_session_selection(target, 1, window, cx);
+        });
+        view.read_with(&cx.cx, |editor, _| {
+            assert_eq!(editor.mode_entry_selection(), (target as usize, 1));
+            assert!(editor.anchor > editor.cursor, "reversed direction survives");
+            assert_eq!(editor.cursor, Pos::new(0, 1));
+        });
+        let after = view.read_with(&cx.cx, |editor, _| editor.scroll_y);
+        assert_eq!(after, before, "selection restore must not scroll");
+
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.restore_session_selection(u64::MAX, u64::MAX, window, cx);
+        });
+        view.read_with(&cx.cx, |editor, _| {
+            assert_eq!(
+                editor.cursor,
+                editor.doc.pos_of_byte(editor.doc.total_bytes())
+            );
+            assert!(editor.cursor.col <= editor.doc.line(editor.cursor.line).len());
+        });
+    }
+
+    #[test]
+    fn set_folded_heading_lines_batches_without_moving_the_selection() {
+        let source = "# One\n\nbody\n\n## Two\n\nbody\n\n### Three\n\nbody\n";
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.simulate_resize(size(px(760.), px(440.)));
+        cx.update_window_entity(&view, |editor, window, cx| {
+            window.activate_window();
+            editor.load_for_mode(source.to_owned(), Mode::Rich, window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+        });
+        draw(cx);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.anchor = Pos::new(2, 2);
+            editor.cursor = Pos::new(6, 1);
+            assert!(editor.set_folded_heading_lines(vec![0, 4, 8], window, cx));
+            assert_eq!(editor.anchor, Pos::new(2, 2));
+            assert_eq!(editor.cursor, Pos::new(6, 1));
+            assert!(editor.heading_folded(0));
+            assert!(editor.heading_folded(4));
+            assert!(editor.heading_folded(8));
+            assert_eq!(editor.folded_heading_lines(), vec![0, 4, 8]);
+
+            assert!(editor.set_folded_heading_lines(vec![4], window, cx));
+            assert!(!editor.heading_folded(0));
+            assert!(editor.heading_folded(4));
+            assert!(!editor.heading_folded(8));
+            assert_eq!(editor.anchor, Pos::new(2, 2));
+            assert_eq!(editor.cursor, Pos::new(6, 1));
+        });
+    }
+
+    #[test]
+    fn session_folds_apply_before_selection_without_parking_the_caret() {
+        let source = "# One\n\nbody\n\n## Two\n\nbody\n";
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.simulate_resize(size(px(760.), px(440.)));
+        cx.update_window_entity(&view, |editor, window, cx| {
+            window.activate_window();
+            editor.load_for_mode(source.to_owned(), Mode::Rich, window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+        });
+        draw(cx);
+        let cursor = "# One\n\nbo".len() as u64;
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.set_folded_heading_lines(vec![0], window, cx);
+            editor.restore_session_selection(cursor, cursor, window, cx);
+            assert_eq!(
+                editor.mode_entry_selection(),
+                (cursor as usize, cursor as usize)
+            );
+            assert!(editor.heading_folded(0));
+        });
+    }
+
+    #[test]
+    fn typewriter_source_viewport_survives_the_first_frame() {
+        let long = (0..140)
+            .map(|index| format!("line {index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.simulate_resize(size(px(760.), px(440.)));
+        cx.update_window_entity(&view, |editor, window, cx| {
+            window.activate_window();
+            editor.load_for_mode(long.clone(), Mode::Source, window, cx);
+            editor.set_mode(Mode::Source, window, cx);
+            editor.set_typewriter(true, window, cx);
+            editor.set_caret(Pos::new(1, 0), false, window, cx);
+            // Typewriter centering would normally reveal the caret on the
+            // first Source paint; restoring a viewport must clear that flag.
+            editor.restore_viewport_anchor(
+                ViewportAnchor {
+                    source_line: 100,
+                    intra_row: 0.2,
+                },
+                cx,
+            );
+            assert!(!editor.reveal_source_caret);
+        });
+        draw(cx);
+        cx.update_window_entity(&view, |editor, _window, cx| {
+            let anchor = editor.viewport_anchor(cx);
+            assert!(
+                anchor.source_line >= 90,
+                "first frame must keep the restored Source viewport, got {}",
+                anchor.source_line
+            );
+            assert!(editor.scroll_y_for_test() > 0.);
+        });
+    }
+
+    /// Independent soft-wrap count used by the estimation tests. It goes
+    /// through the same `TextSystem` the editor uses but not through any of the
+    /// editor's caches, so assertions do not hard-code platform font pixels.
+    fn visual_row_count(
+        window: &Window,
+        font: &Font,
+        font_size: f32,
+        text: &str,
+        width: f32,
+    ) -> usize {
+        let text_system = window.text_system();
+        let mut wrapper = text_system.line_wrapper(font.clone(), px(font_size));
+        let fragments = [LineFragment::Text { text }];
+        1 + wrapper
+            .wrap_line(&fragments, px(width), IndentAdjustment::NoIndent)
+            .take_while(|boundary| boundary.ix < text.len())
+            .count()
+    }
+
+    fn rich_estimation_fixture(long_text: &str) -> (String, usize) {
+        let mut source = String::new();
+        // Two newlines per filler line keeps the long paragraph well below the
+        // first viewport at a 440px-tall window.
+        for index in 0..80 {
+            source.push_str(&format!("filler line {index}\n\n"));
+        }
+        let long_line = source.matches('\n').count();
+        source.push_str(long_text);
+        source.push_str("\n\n");
+        for index in 0..40 {
+            source.push_str(&format!("tail {index}\n\n"));
+        }
+        (source, long_line)
+    }
+
+    #[test]
+    fn source_wrap_estimate_is_not_below_the_painted_wrap() {
+        let samples = [
+            "word ".repeat(200),
+            "a".repeat(5_000),
+            "中文段落".repeat(200),
+            "混合🚀long_token".repeat(200),
+            "supercalifragilisticexpialidocious".repeat(100),
+        ];
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            for sample in samples {
+                editor.doc = LineDoc::new(&sample);
+                editor.folds = FoldLayout::default();
+                let width = 300.;
+                let painted = editor
+                    .source_wrap_for_line(0, px(width), window, cx)
+                    .as_ref()
+                    .map_or(1, |wrap| wrap.len());
+                let estimated = estimated_wrap_rows(
+                    &editor.text_system,
+                    &mono_font(),
+                    editor.typography.size,
+                    &sample,
+                    width,
+                );
+                assert!(
+                    estimated >= painted,
+                    "estimate {estimated} must not undershoot a painted {painted}-row line"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn rich_code_line_estimate_covers_the_painted_monospace_wrap() {
+        let code = "const value = compute(alpha, beta, gamma, delta, epsilon); ".repeat(30);
+        let source = format!("```rust\n{code}\n```\n");
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.simulate_resize(size(px(600.), px(440.)));
+        cx.update_window_entity(&view, |editor, window, cx| {
+            window.activate_window();
+            editor.load(source.clone(), window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+        });
+        draw(cx);
+
+        cx.update_window_entity(&view, |editor, _, _| {
+            let line = 1;
+            let viewport_width = editor.last_viewport.expect("first paint").0;
+            let width = prose::content_width(viewport_width, editor.typography.content_width);
+            let estimated = SourceRows::estimate_rich_line(
+                &editor.text_system,
+                &editor.native_font,
+                &editor.doc,
+                &editor.blocks,
+                line,
+                width,
+                editor.typography.size,
+            );
+            let row = editor
+                .last_rows
+                .iter()
+                .find(|row| row.line == line)
+                .expect("code line is visible");
+            let painted = row.wrap.as_ref().map_or(1, |wrap| wrap.len());
+            assert!(painted > 1, "fixture must wrap the code line");
+            assert!(
+                estimated >= painted,
+                "code estimate {estimated} must not undershoot a painted {painted}-row line"
+            );
+        });
+    }
+
+    #[test]
+    fn deleting_a_blank_line_drops_its_estimate_before_shifting_later_rows() {
+        let source = "alpha\n\n\nbeta\n\ngamma\n";
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            window.activate_window();
+            editor.load(source.to_owned(), window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+        });
+        draw(cx);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            // Seed the deleted blank row and the paragraph that follows it.
+            editor.native_blocks.set_estimated_wrap_height(2, 20.);
+            editor.native_blocks.set_estimated_wrap_height(3, 40.);
+            let before = editor.doc.line_count();
+            let start = editor.doc.line_byte_start(2);
+            let end = editor.doc.line_byte_start(3);
+            editor.replace_bytes(start..end, "", window, cx);
+
+            assert_eq!(editor.doc.line_count(), before - 1);
+            // The stale blank-row entry was removed; the paragraph estimate
+            // moved from line 3 to line 2 instead of colliding with it.
+            assert_eq!(editor.native_blocks.wrap_height(2), 40.);
+        });
+    }
+
+    #[test]
+    fn auto_source_pin_reason_survives_until_the_host_consumes_it() {
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        let long = "x".repeat(SHAPE_LINE_LIMIT + 64);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            window.activate_window();
+            editor.load("# Head\n\nBody\n".to_owned(), window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            let caret = editor.doc.pos_of_byte(8);
+            editor.set_caret(caret, false, window, cx);
+            editor.replace_bytes(8..8, &long, window, cx);
+            assert_eq!(editor.mode(), Mode::Source);
+
+            // Fix the overlong line and ask for Rich again. The pending notice
+            // must survive the successful mode switch until the app consumes it.
+            let end = 8 + long.len();
+            editor.replace_bytes(8..end, "", window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            assert_eq!(editor.mode(), Mode::Rich);
+            assert_eq!(
+                editor.take_source_force_reason(),
+                Some(SourceForceReason::OverlongLine)
+            );
+            assert_eq!(editor.take_source_force_reason(), None);
+        });
+    }
+
+    /// Parses observed on the currently attached committed revision. Test
+    /// hook `harness_proof` is feature-gated, but the editor tests keep the
+    /// same evidence without enabling the harness feature.
+    /// Wall-clock budgets are strict only for a serial release run (the perf
+    /// harness passes `--test-threads=1`). The full `cargo test --release`
+    /// suite runs these one-shot samples in parallel on shared runners, where
+    /// a scheduler pause is noise rather than a regression. Debug builds and
+    /// parallel runs scale the budget; structural identity/parser assertions
+    /// remain hard.
+    fn timing_budget(strict_ms: u64) -> Duration {
+        let serial = std::env::var("RUST_TEST_THREADS").is_ok_and(|value| value.trim() == "1")
+            || std::env::args().any(|arg| arg == "--test-threads=1");
+        let strict = !cfg!(debug_assertions) && serial;
+        let millis = if strict {
+            strict_ms
+        } else {
+            (strict_ms.saturating_mul(4)).max(200)
+        };
+        Duration::from_millis(millis)
+    }
+
+    fn test_committed_root(editor: &Editor) -> Option<Arc<CommittedMarkdown>> {
+        editor
+            .committed_markdown
+            .as_ref()
+            .and_then(|slot| slot.borrow().clone())
+    }
+
+    fn test_committed_parser_runs(editor: &Editor) -> usize {
+        test_committed_root(editor).map_or(0, |root| root.parser_counts().0)
+    }
+
+    #[test]
+    fn rich_adopts_background_inline_index_without_a_structural_command() {
+        struct Formula;
+
+        impl MediaProvider for Formula {
+            fn display_math(
+                &self,
+                _latex: &str,
+                _document_path: Option<&Path>,
+            ) -> Option<MediaBitmap> {
+                let pixels = image::RgbaImage::new(40, 20);
+                Some(MediaBitmap {
+                    image: Arc::new(RenderImage::new(vec![image::Frame::new(pixels)])),
+                    width: 40.,
+                    height: 20.,
+                })
+            }
+        }
+
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.attach_committed_markdown();
+            editor.set_media_provider(Formula, cx);
+            editor.load("Prose.\n".to_owned(), window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+        });
+        draw(cx);
+
+        cx.update_window_entity(&view, |editor, _window, cx| {
+            let end_byte =
+                editor.doc.line_byte_start(0) + editor.doc.line(0).trim_end_matches('\r').len();
+            let end = editor.doc.pos_of_byte(end_byte);
+            editor.replace_user_text(
+                end,
+                end,
+                " $E=mc^2$ [link](note.md)",
+                true,
+                EditKind::Typing,
+            );
+            assert!(editor.blocks_dirty);
+            assert!(
+                editor
+                    .blocks
+                    .block_at_line(0)
+                    .is_none_or(|block| block.inline_maths.is_empty()),
+                "the deferred edit must still be showing the old index"
+            );
+            let root = editor.snapshot_committed_markdown(cx);
+            root.build_semantics();
+        });
+        draw(cx);
+        view.read_with(&cx.cx, |editor, app| {
+            assert!(!editor.blocks_dirty, "render must adopt the ready index");
+            let text = editor.doc.text();
+            let block = editor.blocks.block_at_line(0).expect("paragraph");
+            assert_eq!(block.inline_maths.len(), 1);
+            assert_eq!(
+                &text[block.inline_maths[0].source_range.clone()],
+                "$E=mc^2$"
+            );
+            assert_eq!(
+                editor.last_inline_maths.len(),
+                1,
+                "the adopted formula must paint through the media provider"
+            );
+            assert_eq!(
+                &text[editor.last_inline_maths[0].source_range.clone()],
+                "$E=mc^2$"
+            );
+            assert!(
+                editor
+                    .last_rows
+                    .iter()
+                    .any(|row| row.line == 0 && row.shaped.text.contains("link")),
+                "the link must stay visible in the Rich row"
+            );
+            assert_eq!(editor.persistable_text(app), text);
+        });
+
+        // Removing the closing dollar must make the old preview disappear
+        // through the same adopt path, not only after a structural command.
+        let closing = view.read_with(&cx.cx, |editor, _| {
+            let span = editor
+                .blocks
+                .block_at_line(0)
+                .and_then(|block| block.inline_maths.first())
+                .expect("adopted formula");
+            span.source_range.end - 1
+        });
+        cx.update_window_entity(&view, |editor, _window, cx| {
+            let pos = editor.doc.pos_of_byte(closing);
+            let end = editor.doc.pos_of_byte(closing + 1);
+            editor.replace_user_text(pos, end, "", true, EditKind::Typing);
+            assert!(editor.blocks_dirty);
+            let root = editor.snapshot_committed_markdown(cx);
+            root.build_semantics();
+        });
+        draw(cx);
+        view.read_with(&cx.cx, |editor, _| {
+            assert!(!editor.blocks_dirty);
+            assert!(
+                editor
+                    .blocks
+                    .block_at_line(0)
+                    .is_some_and(|block| block.inline_maths.is_empty()),
+                "the removed formula must not keep its old span"
+            );
+            assert!(
+                editor.last_inline_maths.is_empty(),
+                "the removed formula must disappear from the painted rows"
+            );
+        });
+
+        // Undo is another deferred same-line write; the same render adopt path
+        // must restore the formula without a structural command.
+        cx.update_window_entity(&view, |editor, window, cx| {
+            assert!(editor.undo_command(window, cx));
+            let root = editor.snapshot_committed_markdown(cx);
+            root.build_semantics();
+        });
+        draw(cx);
+        view.read_with(&cx.cx, |editor, _| {
+            assert!(!editor.blocks_dirty);
+            assert_eq!(
+                editor
+                    .blocks
+                    .block_at_line(0)
+                    .and_then(|block| block.inline_maths.first())
+                    .map(|span| span.latex.as_str()),
+                Some("E=mc^2")
+            );
+        });
+    }
+
+    #[test]
+    fn rich_adopt_rejects_a_committed_index_for_another_source() {
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.attach_committed_markdown();
+            editor.load("Plain.\n".to_owned(), window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            let stale = Arc::new(CommittedMarkdown::new("Plain.\n".into(), true));
+            stale.build_semantics();
+            let end_byte =
+                editor.doc.line_byte_start(0) + editor.doc.line(0).trim_end_matches('\r').len();
+            let end = editor.doc.pos_of_byte(end_byte);
+            editor.replace_user_text(end, end, " $z$", true, EditKind::Typing);
+            assert!(editor.blocks_dirty);
+            *editor
+                .committed_markdown
+                .as_ref()
+                .expect("attached slot")
+                .borrow_mut() = Some(stale);
+            editor.adopt_ready_committed_index(window, cx);
+            assert!(editor.blocks_dirty, "stale source must not be adopted");
+            assert!(
+                editor
+                    .blocks
+                    .block_at_line(0)
+                    .is_none_or(|block| block.inline_maths.is_empty())
+            );
+        });
+    }
+
+    #[test]
+    fn rich_snapshot_prepares_native_before_the_worker_releases() {
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.attach_committed_markdown();
+            editor.load("Clean paragraph.\n".to_owned(), window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            let root = editor.snapshot_committed_markdown(cx);
+            root.build_semantics();
+            assert_eq!(root.parser_counts(), (1, 0));
+            assert!(
+                matches!(
+                    root.request_rich_index(),
+                    markdown_revision::RichIndex::Ready(_)
+                ),
+                "a clean Rich snapshot must ask the worker for a reusable Native projection"
+            );
+        });
+    }
+
+    #[test]
+    fn rich_adopt_preserves_an_active_table_and_horizontal_scroll() {
+        let source = "|A|B|C|\n|---|---|---|\n|1|2|3|\n\nParagraph words.\n";
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.simulate_resize(size(px(600.), px(440.)));
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.attach_committed_markdown();
+            editor.load(source.to_owned(), window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+        });
+        draw(cx);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            let line = editor.doc.line_count() - 2;
+            let end = Pos::new(line, editor.doc.line(line).trim_end_matches('\r').len());
+            editor.set_caret(end, false, window, cx);
+            editor.replace_user_text(end, end, "$", true, EditKind::Typing);
+            assert!(editor.blocks_dirty);
+            let table_id = editor.blocks.block_at_line(0).expect("table block").id;
+            // Keep the caret inside the body cell so the normal cursor/table
+            // sync does not finish the inline editor while the adopt frame
+            // paints.
+            editor.set_caret(Pos::new(2, 1), false, window, cx);
+            editor.active_table = Some(InlineTable {
+                block_id: table_id,
+                first_line: 0,
+                selected_row: 1,
+                selected_column: 0,
+            });
+            editor.table_horizontal_scroll.set(0, 37.);
+            let root = editor.snapshot_committed_markdown(cx);
+            root.build_semantics();
+        });
+        draw(cx);
+        view.read_with(&cx.cx, |editor, _| {
+            assert!(!editor.blocks_dirty);
+            let new_id = editor.blocks.block_at_line(0).expect("adopted table").id;
+            let table = editor
+                .active_table
+                .as_ref()
+                .expect("active table survives adopt");
+            assert_eq!(table.block_id, new_id);
+            assert_eq!(
+                (table.first_line, table.selected_row, table.selected_column),
+                (0, 1, 0)
+            );
+            assert_eq!(editor.table_horizontal_scroll.offset(0), 37.);
+        });
+    }
+
+    #[test]
+    fn adopt_after_deferred_newline_drops_misaligned_wrap_estimates() {
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.simulate_resize(size(px(600.), px(440.)));
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.attach_committed_markdown();
+            editor.load(
+                "First paragraph words.\n\nTail paragraph words.\n".into(),
+                window,
+                cx,
+            );
+            editor.set_mode(Mode::Rich, window, cx);
+            let end = Pos::new(0, editor.doc.line(0).trim_end_matches('\r').len());
+            editor.set_caret(end, false, window, cx);
+            editor.replace_user_text(end, end, "$", true, EditKind::Typing);
+            let after = editor
+                .doc
+                .pos_of_byte(editor.doc.line_byte_start(0) + end.col + 1);
+            editor.replace_user_text(after, after, "\n", true, EditKind::Typing);
+            assert!(editor.blocks_dirty);
+            let root = editor.snapshot_committed_markdown(cx);
+            root.build_semantics();
+        });
+        draw(cx);
+        cx.update_window_entity(&view, |editor, _window, _cx| {
+            assert!(!editor.blocks_dirty);
+            assert_eq!(editor.blocks.line_count(), editor.doc.line_count());
+            let incremental = editor.native_blocks.layout().clone();
+            editor.native_blocks.invalidate_layout();
+            editor.ensure_native_layout();
+            let fresh = editor.native_blocks.layout().clone();
+            assert_eq!(
+                incremental, fresh,
+                "adopt must not reuse line-keyed estimates after a line count change"
+            );
+        });
+    }
+
+    #[test]
+    fn rich_adopt_holds_the_masked_projection_while_a_fence_draft_is_live() {
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.attach_committed_markdown();
+            editor.load("Prose.\n\nTail paragraph.\n".to_owned(), window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            let end_byte =
+                editor.doc.line_byte_start(0) + editor.doc.line(0).trim_end_matches('\r').len();
+            let end = editor.doc.pos_of_byte(end_byte);
+            editor.replace_user_text(end, end, "$", true, EditKind::Typing);
+            let after_marker = editor.doc.pos_of_byte(end_byte + 1);
+            editor.replace_user_text(after_marker, after_marker, "\n", true, EditKind::Typing);
+            assert!(editor.blocks_dirty);
+            let draft_line = 1.min(editor.doc.line_count() - 1);
+            let draft = editor
+                .doc
+                .pos_of_byte(editor.doc.line_byte_start(draft_line));
+            editor.replace_document_text(draft, draft, "```", true);
+            assert!(
+                editor.fence_draft.is_some(),
+                "typing the opener starts a draft"
+            );
+            let root = editor.snapshot_committed_markdown(cx);
+            root.build_semantics();
+            assert!(
+                matches!(
+                    root.request_rich_index(),
+                    markdown_revision::RichIndex::Released
+                ),
+                "a draft snapshot must not build the unmasked Native projection"
+            );
+        });
+        draw(cx);
+        view.read_with(&cx.cx, |editor, _| {
+            assert!(editor.fence_draft.is_some());
+            assert!(
+                editor.blocks_dirty,
+                "a live fence draft must keep the masked projection, not adopt the unmasked worker index"
+            );
+            assert_ne!(
+                editor.blocks.line_count(),
+                editor.doc.line_count(),
+                "the deferred index must not have been replaced while drafting"
+            );
+        });
+        cx.update_window_entity(&view, |editor, _window, cx| {
+            editor.fence_draft = None;
+            // A transient draft snapshot intentionally has no Native projection;
+            // the next source revision is what the worker resolves.
+            let end = Pos::new(0, editor.doc.line(0).trim_end_matches('\r').len());
+            editor.set_caret(end, false, _window, cx);
+            editor.replace_user_text(end, end, "x", true, EditKind::Typing);
+            let root = editor.snapshot_committed_markdown(cx);
+            root.build_semantics();
+        });
+        draw(cx);
+        view.read_with(&cx.cx, |editor, _| {
+            assert!(!editor.blocks_dirty, "after the draft ends adopt can apply");
+        });
+    }
+
+    #[test]
+    fn deferred_inline_edit_keeps_a_following_enter_off_the_full_parser() {
+        let mut source = String::with_capacity(5 << 20);
+        source.push_str("Leading paragraph words for marker and newline timing.\n\n");
+        let mut index = 0usize;
+        while source.len() < (5 << 20) {
+            source.push_str(&format!(
+                "paragraph {index} carries ordinary prose words for wrapping\n\n"
+            ));
+            index += 1;
+        }
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.simulate_resize(size(px(600.), px(440.)));
+        let (parser_before, root_before) = cx.update_window_entity(&view, |editor, window, cx| {
+            editor.attach_committed_markdown();
+            editor.load(source, window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            let root = editor.snapshot_committed_markdown(cx);
+            (root.parser_counts().0, root)
+        });
+        draw(cx);
+        cx.update_window_entity(&view, |editor, _window, _cx| {
+            let end_byte =
+                editor.doc.line_byte_start(0) + editor.doc.line(0).trim_end_matches('\r').len();
+            let pos = editor.doc.pos_of_byte(end_byte);
+            let started = Instant::now();
+            editor.replace_user_text(pos, pos, "$", true, EditKind::Typing);
+            let marker_elapsed = started.elapsed();
+            assert!(editor.blocks_dirty);
+            assert_eq!(test_committed_parser_runs(editor), parser_before);
+            assert!(
+                test_committed_root(editor).is_some_and(|root| Arc::ptr_eq(&root, &root_before)),
+                "the marker key must not replace the committed root"
+            );
+
+            let pos = editor.doc.pos_of_byte(end_byte + 1);
+            let started = Instant::now();
+            editor.replace_user_text(pos, pos, "\n", true, EditKind::Typing);
+            let enter_elapsed = started.elapsed();
+            assert!(editor.blocks_dirty);
+            assert_eq!(
+                test_committed_parser_runs(editor),
+                parser_before,
+                "the deferred Enter must not launch a synchronous parse"
+            );
+            assert!(
+                test_committed_root(editor).is_some_and(|root| Arc::ptr_eq(&root, &root_before)),
+                "the deferred Enter must keep the same committed root"
+            );
+            assert!(
+                marker_elapsed <= timing_budget(50),
+                "marker key took {marker_elapsed:?}"
+            );
+            assert!(
+                enter_elapsed <= timing_budget(50),
+                "deferred Enter took {enter_elapsed:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn deferred_enter_on_list_and_folded_heading_paths_keeps_the_root() {
+        fn filler(source: &mut String, prefix: usize) {
+            let mut index = prefix;
+            while source.len() < (5 << 20) {
+                source.push_str(&format!(
+                    "paragraph {index} carries ordinary prose words for wrapping\n\n"
+                ));
+                index += 1;
+            }
+        }
+
+        let mut list_source = String::with_capacity(5 << 20);
+        list_source.push_str("- item with ordinary words for the list continuation\n\n");
+        filler(&mut list_source, 0);
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.simulate_resize(size(px(600.), px(440.)));
+        let root_before = cx.update_window_entity(&view, |editor, window, cx| {
+            editor.attach_committed_markdown();
+            editor.load(list_source, window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            editor.snapshot_committed_markdown(cx)
+        });
+        draw(cx);
+        // Let paint feedback (exact wrap heights) settle before timing the key.
+        draw(cx);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            let end = Pos::new(0, editor.doc.line(0).trim_end_matches('\r').len());
+            editor.set_caret(end, false, window, cx);
+            editor.replace_user_text(end, end, "$", true, EditKind::Typing);
+            assert!(editor.blocks_dirty);
+            let started = Instant::now();
+            editor.newline(&Newline, window, cx);
+            let elapsed = started.elapsed();
+            assert!(
+                test_committed_root(editor).is_some_and(|root| Arc::ptr_eq(&root, &root_before)),
+                "list Enter must not replace the committed root"
+            );
+            assert!(elapsed <= timing_budget(50), "list Enter took {elapsed:?}");
+            assert!(editor.doc.line(1).starts_with("- "));
+        });
+
+        let mut fold_source = String::with_capacity(5 << 20);
+        fold_source.push_str("# H\n\nbody\n\n## Next\n\nparagraph words for enter timing.\n\n");
+        filler(&mut fold_source, 0);
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.simulate_resize(size(px(600.), px(440.)));
+        let root_before = cx.update_window_entity(&view, |editor, window, cx| {
+            editor.attach_committed_markdown();
+            editor.load(fold_source, window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            assert!(editor.set_folded_heading_lines(vec![0], window, cx));
+            editor.snapshot_committed_markdown(cx)
+        });
+        draw(cx);
+        draw(cx);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            let target = 6;
+            let end = Pos::new(target, editor.doc.line(target).trim_end_matches('\r').len());
+            editor.set_caret(end, false, window, cx);
+            editor.replace_user_text(end, end, "$", true, EditKind::Typing);
+            assert!(editor.blocks_dirty);
+            let started = Instant::now();
+            editor.newline(&Newline, window, cx);
+            let elapsed = started.elapsed();
+            assert!(
+                test_committed_root(editor).is_some_and(|root| Arc::ptr_eq(&root, &root_before)),
+                "folded heading Enter must not replace the committed root"
+            );
+            assert!(
+                elapsed <= timing_budget(50),
+                "folded heading Enter took {elapsed:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn clean_list_and_heading_enter_also_defer_the_full_parser() {
+        fn filler(source: &mut String) {
+            let mut index = 0usize;
+            while source.len() < (5 << 20) {
+                source.push_str(&format!(
+                    "paragraph {index} carries ordinary prose words for wrapping\n\n"
+                ));
+                index += 1;
+            }
+        }
+
+        for (lead, expected_line, kind) in [
+            (
+                "- item with ordinary words for the continuation\n\n",
+                Some("- "),
+                "list",
+            ),
+            ("# Heading with words\n\n", None, "heading"),
+        ] {
+            let mut source = String::with_capacity(5 << 20);
+            source.push_str(lead);
+            filler(&mut source);
+            let mut app = TestAppContext::single();
+            let (view, cx) = app.add_window_view(Editor::new);
+            cx.simulate_resize(size(px(600.), px(440.)));
+            let (root_before, parser_before) =
+                cx.update_window_entity(&view, |editor, window, cx| {
+                    editor.attach_committed_markdown();
+                    editor.load(source, window, cx);
+                    editor.set_mode(Mode::Rich, window, cx);
+                    let root = editor.snapshot_committed_markdown(cx);
+                    let counts = root.parser_counts();
+                    (root, counts)
+                });
+            draw(cx);
+            draw(cx);
+            cx.update_window_entity(&view, |editor, window, cx| {
+                let end = Pos::new(0, editor.doc.line(0).trim_end_matches('\r').len());
+                editor.set_caret(end, false, window, cx);
+                assert!(!editor.blocks_dirty, "{kind}: fixture must start clean");
+                let started = Instant::now();
+                editor.newline(&Newline, window, cx);
+                let elapsed = started.elapsed();
+                assert!(
+                    test_committed_root(editor)
+                        .is_some_and(|root| Arc::ptr_eq(&root, &root_before)),
+                    "{kind}: clean Enter must not replace the committed root"
+                );
+                assert_eq!(
+                    test_committed_parser_runs(editor),
+                    parser_before.0,
+                    "{kind}: clean Enter must not parse"
+                );
+                assert!(
+                    elapsed <= timing_budget(50),
+                    "{kind}: clean Enter took {elapsed:?}"
+                );
+                if let Some(prefix) = expected_line {
+                    assert!(editor.doc.line(1).starts_with(prefix));
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn native_inline_marker_typing_on_a_large_rich_document_does_not_reparse() {
+        let mut source = String::with_capacity(5 << 20);
+        source.push_str("Math $x^2$ and [link](note.md) with a | pipe.\n\n");
+        let mut index = 0usize;
+        while source.len() < (5 << 20) {
+            source.push_str(&format!(
+                "paragraph {index} carries ordinary prose words for wrapping\n\n"
+            ));
+            index += 1;
+        }
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.simulate_resize(size(px(600.), px(440.)));
+        let (parser_before, root_before) = cx.update_window_entity(&view, |editor, window, cx| {
+            editor.attach_committed_markdown();
+            editor.load(source, window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            let root = editor.snapshot_committed_markdown(cx);
+            (root.parser_counts().0, root)
+        });
+        draw(cx);
+
+        cx.update_window_entity(&view, |editor, _window, _cx| {
+            let cases = [
+                ("after inline math", "$x^2$", "$x^2$".len(), "a"),
+                (
+                    "after inline link",
+                    "[link](note.md)",
+                    "[link](note.md)".len(),
+                    "b",
+                ),
+                ("dollar marker", "with a | pipe", 0, "$"),
+                ("bracket marker", "", 0, "["),
+                ("pipe marker", "with a | pipe", 0, "|"),
+            ];
+            for (label, needle, offset, inserted) in cases {
+                let text = editor.doc.text();
+                let byte = if needle.is_empty() {
+                    0
+                } else {
+                    text.find(needle).expect("marker fixture") + offset
+                };
+                let pos = editor.doc.pos_of_byte(byte);
+                let started = Instant::now();
+                editor.replace_user_text(pos, pos, inserted, true, EditKind::Typing);
+                let elapsed = started.elapsed();
+                let parser_runs = test_committed_parser_runs(editor);
+                assert_eq!(
+                    parser_runs, parser_before,
+                    "{label}: inline marker typing must not launch the committed parser"
+                );
+                assert!(
+                    test_committed_root(editor)
+                        .is_some_and(|root| Arc::ptr_eq(&root, &root_before)),
+                    "{label}: inline marker typing must keep the committed root"
+                );
+                assert!(
+                    elapsed <= timing_budget(50),
+                    "{label}: one marker key took {elapsed:?}, over the 50ms budget"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn native_structural_marker_typing_reparses_and_clears_changed_estimates() {
+        // Removing one backtick no longer closes the fence, so the following
+        // paragraph becomes code. Its cached prose estimate is stale.
+        let fence_source = "```\ncode line\n```\nAfter paragraph.\n";
+        let fence_expected = "```\ncode line\n``\nAfter paragraph.\n";
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.load(fence_source.to_owned(), window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            editor.native_blocks.set_estimated_wrap_height(3, 40.);
+            let close = fence_source.rfind("```").expect("closing fence");
+            editor.replace_bytes(close + 2..close + 3, "", window, cx);
+            assert_block_index_matches_fresh(editor, fence_expected, "fence close edit");
+            assert_eq!(
+                editor.blocks.root_at_line(3).unwrap().kind,
+                blocks::BlockKind::FencedCode,
+                "the following paragraph must be reclassified as code"
+            );
+            assert_eq!(
+                editor.native_blocks.wrap_height(3),
+                0.,
+                "estimates inside the changed block kind must be dropped"
+            );
+        });
+
+        let opening_source = "Before.\n\nBody paragraph.\n";
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.load(opening_source.to_owned(), window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            editor.native_blocks.set_estimated_wrap_height(3, 40.);
+            let line_start = editor.doc.line_byte_start(2);
+            let pos = editor.doc.pos_of_byte(line_start);
+            editor.replace_document_text(pos, pos, "```", true);
+            let caret = editor.doc.pos_of_byte(line_start + "```".len());
+            editor.set_caret(caret, false, window, cx);
+            assert!(
+                editor.fence_draft.is_some(),
+                "typing an opener keeps the non-capturing draft view"
+            );
+            assert!(
+                editor.commit_fence_draft(window, cx),
+                "Return must commit the draft into a real fenced block"
+            );
+            let committed = editor.doc.text();
+            assert_block_index_matches_fresh(editor, &committed, "opening fence commit");
+            assert_eq!(
+                editor.blocks.root_at_line(2).unwrap().kind,
+                blocks::BlockKind::FencedCode,
+                "committing the opener must reclassify the block"
+            );
+            assert_eq!(
+                editor.native_blocks.wrap_height(3),
+                0.,
+                "the committed fence must drop following prose estimates"
+            );
+        });
+
+        let list_source = "Paragraph body\ncontinued line\n\nTail.\n";
+        let list_expected = "- Paragraph body\ncontinued line\n\nTail.\n";
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.load(list_source.to_owned(), window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            editor.native_blocks.set_estimated_wrap_height(1, 40.);
+            editor.replace_bytes(0..0, "- ", window, cx);
+            assert_block_index_matches_fresh(editor, list_expected, "list marker edit");
+            assert_eq!(
+                editor.blocks.root_at_line(0).unwrap().kind,
+                blocks::BlockKind::List { ordered: false },
+                "structural typing must still reclassify the line"
+            );
+            assert_eq!(
+                editor.native_blocks.wrap_height(1),
+                0.,
+                "estimates in the new item range must be dropped"
+            );
+        });
+    }
+
+    #[test]
+    fn native_inline_marker_typing_keeps_existing_math_and_link_spans() {
+        let source = "Prose $x^2$ and [link](note.md).\n\nTail paragraph.\n";
+        let after_prefix = format!("X{source}");
+        let math_end = after_prefix.find("$x^2$").expect("math") + "$x^2$".len();
+        let after_math_edit = format!(
+            "{}{}{}",
+            &after_prefix[..math_end],
+            "Y",
+            &after_prefix[math_end..]
+        );
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.load(source.to_owned(), window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            editor.replace_user_text(Pos::default(), Pos::default(), "X", true, EditKind::Typing);
+            assert_block_index_matches_fresh(editor, &after_prefix, "before inline spans");
+            let math = editor
+                .blocks
+                .block_at_line(0)
+                .and_then(|block| block.inline_maths.first())
+                .expect("parsed inline math");
+            assert_eq!(&after_prefix[math.source_range.clone()], "$x^2$");
+
+            let math_end = editor
+                .doc
+                .text()
+                .find("$x^2$")
+                .expect("math after prefix edit")
+                + "$x^2$".len();
+            let pos = editor.doc.pos_of_byte(math_end);
+            editor.replace_user_text(pos, pos, "Y", true, EditKind::Typing);
+            assert_block_index_matches_fresh(editor, &after_math_edit, "after math tail");
+            let math = editor
+                .blocks
+                .block_at_line(0)
+                .and_then(|block| block.inline_maths.first())
+                .expect("inline math survives");
+            assert_eq!(&after_math_edit[math.source_range.clone()], "$x^2$");
+
+            assert!(editor.undo_command(window, cx));
+            assert_block_index_matches_fresh(editor, &after_prefix, "undo math tail");
+            assert!(editor.undo_command(window, cx));
+            assert_block_index_matches_fresh(editor, source, "undo prefix");
+            assert!(editor.redo_command(window, cx));
+            assert_block_index_matches_fresh(editor, &after_prefix, "redo prefix");
+            assert!(editor.redo_command(window, cx));
+            assert_block_index_matches_fresh(editor, &after_math_edit, "redo math tail");
+        });
+    }
+
+    #[test]
+    fn marker_edit_on_a_large_rich_document_only_estimates_the_window() {
+        let mut source = String::with_capacity(5 << 20);
+        let mut index = 0usize;
+        while source.len() < (5 << 20) {
+            source.push_str(&format!(
+                "paragraph {index} carries ordinary prose words for wrapping\n\n"
+            ));
+            index += 1;
+        }
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.simulate_resize(size(px(600.), px(440.)));
+        cx.update_window_entity(&view, |editor, window, cx| {
+            window.activate_window();
+            editor.load(source, window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            assert!(editor.doc.line_count() > 10_000);
+        });
+        draw(cx);
+
+        cx.update_window_entity(&view, |editor, window, cx| {
+            let before = editor.native_blocks.precise_estimate_calls();
+            let start = editor.doc.line_byte_start(0);
+            editor.replace_bytes(start..start, "[", window, cx);
+            let shaped = editor.native_blocks.precise_estimate_calls() - before;
+            assert!(
+                shaped <= 64,
+                "marker edit wrapped {shaped} lines; the bounded window must stay small"
+            );
+            assert!(
+                shaped < editor.doc.line_count() / 10,
+                "marker edit must not estimate the full document"
+            );
+        });
+    }
+
+    #[test]
+    fn scroll_refinement_maps_collapsed_visual_lines_to_layout_rows() {
+        let mut source = String::new();
+        source.push_str("|项|值|\n|---|---|\n");
+        for row in 0..10 {
+            source.push_str(&format!("|r{row}|v{row}|\n"));
+        }
+        source.push('\n');
+        for filler in 0..200 {
+            source.push_str(&format!("filler {filler}\n\n"));
+        }
+        let long_line = source.matches('\n').count();
+        source.push_str(&"long paragraph words that wrap many times ".repeat(80));
+        source.push_str("\n\n");
+        for tail in 0..80 {
+            source.push_str(&format!("tail {tail}\n\n"));
+        }
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.simulate_resize(size(px(600.), px(440.)));
+        cx.update_window_entity(&view, |editor, window, cx| {
+            window.activate_window();
+            editor.load(source, window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            // Keep the caret away from both the table (so it collapses) and the
+            // long paragraph (so it starts provisional).
+            editor.set_caret(Pos::new(long_line + 40, 0), false, window, cx);
+            editor.scroll_y = 0.;
+        });
+        draw(cx);
+        cx.update_window_entity(&view, |editor, _window, _cx| {
+            editor.scroll_y = editor.native_top_of_line(long_line).unwrap();
+            editor.ensure_native_layout();
+            let incremental = editor.native_blocks.layout().clone();
+            let mut previous_top = 0.;
+            for row in 0..incremental.row_count() {
+                let height = incremental.height(row);
+                let top = incremental.top(row);
+                assert!(
+                    height >= 0.,
+                    "row {row} height {height} must be non-negative"
+                );
+                assert!(
+                    top + 0.01 >= previous_top,
+                    "row {row} top {top} regressed below {previous_top}"
+                );
+                previous_top = top;
+            }
+            editor.native_blocks.invalidate_layout();
+            editor.ensure_native_layout();
+            let fresh = editor.native_blocks.layout().clone();
+            assert_eq!(
+                incremental, fresh,
+                "incremental refinement must map source lines to the right layout rows"
+            );
+        });
+    }
+
+    #[test]
+    fn precise_rows_use_fold_visible_rows_after_a_collapsed_visual_block() {
+        let mut source = String::new();
+        source.push_str("|项|值|\n|---|---|\n");
+        for row in 0..200 {
+            source.push_str(&format!("|r{row}|v{row}|\n"));
+        }
+        source.push('\n');
+        for paragraph in 0..120 {
+            source.push_str(&format!(
+                "paragraph {paragraph} with enough words to wrap once in the column\n\n"
+            ));
+        }
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.simulate_resize(size(px(600.), px(440.)));
+        cx.update_window_entity(&view, |editor, window, cx| {
+            window.activate_window();
+            editor.load(source, window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            editor.set_caret(Pos::new(220, 0), false, window, cx);
+        });
+        draw(cx);
+        cx.update_window_entity(&view, |editor, _window, _cx| {
+            let visible_len = editor.folds.visible_len(&editor.doc);
+            let target = 220;
+            editor.scroll_y = editor.native_top_of_line(target).unwrap();
+            editor.ensure_native_layout();
+            let layout_row = editor
+                .native_blocks
+                .layout()
+                .row_at_y(editor.scroll_y)
+                .expect("layout row under the viewport");
+            let visible_row = editor
+                .native_blocks
+                .layout()
+                .line_at(layout_row)
+                .and_then(|line| editor.folds.row_of(line))
+                .expect("visible row for the layout row");
+            assert_ne!(
+                layout_row, visible_row,
+                "the fixture must collapse visual rows so the two spaces differ"
+            );
+            let precise = editor.precise_estimate_rows(visible_len);
+            assert!(
+                precise.contains(visible_row),
+                "precise window {precise:?} must use visible row {visible_row}, not layout row {layout_row}"
+            );
+        });
+    }
+
+    #[test]
+    fn source_typing_outside_a_fold_does_not_rebuild_the_visible_map() {
+        let mut source = String::with_capacity(10 << 20);
+        source.push_str("# A\n\nfolded body\n\n# B\n\ntarget paragraph words\n\n");
+        let mut index = 0usize;
+        while source.len() < (10 << 20) {
+            source.push_str(&format!(
+                "filler paragraph {index} with ordinary words for the source fold test\n\n"
+            ));
+            index += 1;
+        }
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.load(source, window, cx);
+            editor.set_mode(Mode::Source, window, cx);
+            assert!(editor.set_folded_heading_lines(vec![0], window, cx));
+            editor.set_caret(Pos::new(6, 0), false, window, cx);
+        });
+        draw(cx);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            let rebuilds = editor.folds.rebuilds;
+            let generation = editor.folds.generation;
+            let pos = Pos::new(6, editor.doc.line(6).len());
+            let byte = editor.doc.byte_of(pos);
+            let started = Instant::now();
+            editor.replace_bytes(byte..byte, "x", window, cx);
+            let elapsed = started.elapsed();
+            assert_eq!(
+                editor.folds.rebuilds, rebuilds,
+                "same-line typing rebuilt folds"
+            );
+            assert_eq!(
+                editor.folds.generation, generation,
+                "same-line typing bumped the fold generation"
+            );
+            assert!(
+                elapsed <= timing_budget(50),
+                "10 MiB fold-outside typing took {elapsed:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn deferred_structural_edit_above_folds_keeps_fold_and_details_identity() {
+        let mut source = String::from(
+            "# A\n\nbody\n\n## B\n\n<details open>\n<summary>S</summary>\n\ninside\n\n</details>\n\nTail\n",
+        );
+        while source.len() < DEFER_STRUCTURAL_ENTER_MIN_BYTES + 4096 {
+            source.push_str("filler paragraph with ordinary words for the defer path\n\n");
+        }
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.attach_committed_markdown();
+            editor.load(source.to_owned(), window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            assert!(editor.set_folded_heading_lines(vec![0], window, cx));
+            let end = Pos::new(0, editor.doc.line(0).trim_end_matches('\r').len());
+            editor.set_caret(end, false, window, cx);
+            editor.newline(&Newline, window, cx);
+            assert!(editor.blocks_dirty);
+            assert_eq!(
+                editor.folded_heading_lines(),
+                [0],
+                "the folded heading identity must survive the deferred splice"
+            );
+            assert!(
+                !editor.folds.disclosures.is_empty(),
+                "details identity must survive the deferred splice"
+            );
+        });
+        // The deferred frame must paint the new document lines through the
+        // rebased fold map: the heading stays visible and the hidden body is
+        // not drawn at an old line number.
+        draw(cx);
+        view.read_with(&cx.cx, |editor, _| {
+            assert!(
+                editor.last_rows.iter().all(|row| row.line < 2),
+                "hidden body rows leaked into the deferred paint: {:?}",
+                editor
+                    .last_rows
+                    .iter()
+                    .map(|row| row.line)
+                    .collect::<Vec<_>>()
+            );
+            let heading = editor
+                .last_rows
+                .iter()
+                .find(|row| row.line == 0)
+                .expect("heading row still paints");
+            assert!(heading.shaped.text.contains('A'));
+        });
+        cx.update_window_entity(&view, |editor, _window, cx| {
+            let root = editor.snapshot_committed_markdown(cx);
+            root.build_semantics();
+        });
+        draw(cx);
+        view.read_with(&cx.cx, |editor, _| {
+            assert!(!editor.blocks_dirty);
+            assert!(
+                editor.folds.row_of(editor.cursor.line).is_some(),
+                "adopt must keep the caret row visible after the splice"
+            );
+            assert!(!editor.selection_hidden_by_fold());
+            assert!(
+                !editor.folds.disclosures.is_empty(),
+                "adopt must restore the details projection"
+            );
+        });
+    }
+
+    #[test]
+    fn deferred_structural_edit_preserves_disclosure_open_state() {
+        let mut source = String::from(
+            "# A\n\nbody\n\n## B\n\n<details open>\n<summary>S</summary>\n\ninside\n\n</details>\n\nTail\n",
+        );
+        while source.len() < DEFER_STRUCTURAL_ENTER_MIN_BYTES + 4096 {
+            source.push_str("filler paragraph with ordinary words for the defer path\n\n");
+        }
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.attach_committed_markdown();
+            editor.load(source, window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            editor.toggle_disclosure(7, window, cx);
+            assert!(!editor.folds.disclosures[0].open);
+            let end = Pos::new(0, editor.doc.line(0).trim_end_matches('\r').len());
+            editor.set_caret(end, false, window, cx);
+            editor.newline(&Newline, window, cx);
+            assert!(editor.blocks_dirty);
+            let details = &editor.folds.disclosures[0];
+            assert_eq!(
+                details.summary, 8,
+                "details line must shift with the splice"
+            );
+            assert!(!details.open, "open state must survive the deferred splice");
+            let line = editor.doc.line(details.summary);
+            assert_eq!(
+                &line[details.title.clone()],
+                "S",
+                "disclosure title range must follow the shifted summary line"
+            );
+        });
+        draw(cx);
+        cx.update_window_entity(&view, |editor, _window, cx| {
+            let root = editor.snapshot_committed_markdown(cx);
+            root.build_semantics();
+        });
+        draw(cx);
+        view.read_with(&cx.cx, |editor, _| {
+            assert!(!editor.blocks_dirty);
+            let details = &editor.folds.disclosures[0];
+            assert_eq!(details.summary, 8);
+            assert!(
+                !details.open,
+                "adopt must not fall back to default_open after a structural edit"
+            );
+        });
+        cx.update_window_entity(&view, |editor, window, cx| {
+            let line_start = editor.doc.line_byte_start(8);
+            let title_at = line_start + editor.folds.disclosures[0].title.start;
+            editor.replace_bytes(title_at..title_at, "S", window, cx);
+        });
+        view.read_with(&cx.cx, |editor, _| {
+            let details = &editor.folds.disclosures[0];
+            let line = editor.doc.line(details.summary);
+            assert_eq!(
+                &line[details.title.clone()],
+                "SS",
+                "same-line summary edits must refresh the disclosure title range"
+            );
+        });
+    }
+
+    #[test]
+    fn deferred_large_structural_marker_edit_keeps_the_root_cheap() {
+        let mut source = String::with_capacity(5 << 20);
+        source.push_str("```rust\nfn note() {}\n```\n\n");
+        let mut index = 0usize;
+        while source.len() < (5 << 20) {
+            source.push_str(&format!(
+                "paragraph {index} carries ordinary prose words for wrapping\n\n"
+            ));
+            index += 1;
+        }
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.simulate_resize(size(px(600.), px(440.)));
+        let (root_before, parser_before) = cx.update_window_entity(&view, |editor, window, cx| {
+            editor.attach_committed_markdown();
+            editor.load(source.clone(), window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            let root = editor.snapshot_committed_markdown(cx);
+            let counts = root.parser_counts();
+            (root, counts)
+        });
+        draw(cx);
+        draw(cx);
+        cx.update_window_entity(&view, |editor, _window, _cx| {
+            // Dirty the projection first, then structurally close the fence.
+            let end = Pos::new(4, editor.doc.line(4).trim_end_matches('\r').len());
+            editor.set_caret(end, false, _window, _cx);
+            editor.replace_user_text(end, end, "$", true, EditKind::Typing);
+            let close = source.find("```\n\n").expect("closing fence");
+            let started = Instant::now();
+            editor.replace_bytes(close + 2..close + 3, "", _window, _cx);
+            let elapsed = started.elapsed();
+            assert!(editor.blocks_dirty);
+            assert!(
+                test_committed_root(editor).is_some_and(|root| Arc::ptr_eq(&root, &root_before)),
+                "large structural marker edit must not replace the committed root"
+            );
+            assert_eq!(test_committed_parser_runs(editor), parser_before.0);
+            assert!(
+                elapsed <= timing_budget(50),
+                "large marker edit took {elapsed:?}"
+            );
+            let root = editor.snapshot_committed_markdown(_cx);
+            root.build_semantics();
+        });
+        draw(cx);
+        view.read_with(&cx.cx, |editor, _| assert!(!editor.blocks_dirty));
+    }
+
+    #[test]
+    fn deferred_structural_adopt_matches_fresh_layout() {
+        let mut source = String::with_capacity(5 << 20);
+        source.push_str("```rust\nfn note() {}\n```\n\n");
+        let mut index = 0usize;
+        while source.len() < (5 << 20) {
+            source.push_str(&format!(
+                "paragraph {index} carries ordinary prose words for wrapping\n\n"
+            ));
+            index += 1;
+        }
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.simulate_resize(size(px(600.), px(440.)));
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.attach_committed_markdown();
+            editor.load(source, window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            // Defer an inline marker first.
+            let end = Pos::new(4, editor.doc.line(4).trim_end_matches('\r').len());
+            editor.set_caret(end, false, window, cx);
+            editor.replace_user_text(end, end, "$", true, EditKind::Typing);
+            // Then perform an equal-line-count structural edit while deferred.
+            editor.replace_bytes(2..3, "", window, cx);
+            assert!(editor.blocks_dirty);
+            let root = editor.snapshot_committed_markdown(cx);
+            root.build_semantics();
+        });
+        draw(cx);
+        cx.update_window_entity(&view, |editor, _window, _cx| {
+            assert!(!editor.blocks_dirty);
+            let incremental = editor.native_blocks.layout().clone();
+            editor.native_blocks.invalidate_layout();
+            editor.ensure_native_layout();
+            let fresh = editor.native_blocks.layout().clone();
+            assert_eq!(
+                incremental, fresh,
+                "structural adopt must drop line-keyed estimates before layout"
+            );
+        });
+    }
+
+    #[test]
+    fn folded_heading_column_zero_enter_can_unfold_the_shifted_body() {
+        let mut source = String::from("# A\n\nhidden body line\n\n# B\n\n");
+        while source.len() < DEFER_STRUCTURAL_ENTER_MIN_BYTES + 4096 {
+            source.push_str("filler paragraph with ordinary words for the fold shift\n\n");
+        }
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.attach_committed_markdown();
+            editor.load(source, window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            assert!(editor.set_folded_heading_lines(vec![0], window, cx));
+            assert!(editor.folds.row_of(2).is_none());
+            editor.set_caret(Pos::default(), false, window, cx);
+            editor.newline(&Newline, window, cx);
+            assert!(editor.blocks_dirty);
+            assert_eq!(editor.folded_heading_lines(), [1]);
+            assert!(
+                editor.folds.row_of(3).is_none(),
+                "the shifted body must stay hidden"
+            );
+            assert!(editor.folds.unfold_line(&editor.doc, 3));
+            assert!(editor.folded_heading_lines().is_empty());
+            assert!(editor.folds.row_of(3).is_some());
+            let start = editor.doc.line_byte_start(3);
+            editor.replace_bytes(start..start, "X", window, cx);
+            assert!(editor.doc.line(3).starts_with("Xhidden"));
+        });
+    }
+
+    #[test]
+    fn prepare_committed_structure_after_defer_drops_wrong_wrap_window() {
+        let mut source = String::with_capacity(5 << 20);
+        source.push_str("First paragraph words.\n\n");
+        let mut index = 0usize;
+        while source.len() < (5 << 20) {
+            source.push_str(&format!(
+                "paragraph {index} carries ordinary prose words for wrapping\n\n"
+            ));
+            index += 1;
+        }
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.attach_committed_markdown();
+            editor.load(source, window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            let end = Pos::new(0, editor.doc.line(0).trim_end_matches('\r').len());
+            editor.set_caret(end, false, window, cx);
+            editor.replace_user_text(end, end, "$", true, EditKind::Typing);
+            let after = editor
+                .doc
+                .pos_of_byte(editor.doc.line_byte_start(0) + end.col + 1);
+            editor.replace_user_text(after, after, "\n", true, EditKind::Typing);
+            assert!(editor.blocks_dirty);
+            let root = editor.snapshot_committed_markdown(cx);
+            root.build_semantics();
+            assert!(matches!(
+                editor.prepare_explicit_fold(&root, cx),
+                RichPreparation::Ready
+            ));
+            assert!(!editor.blocks_dirty);
+            editor.ensure_native_layout();
+            let incremental = editor.native_blocks.layout().clone();
+            editor.native_blocks.invalidate_layout();
+            editor.ensure_native_layout();
+            assert_eq!(
+                incremental,
+                editor.native_blocks.layout().clone(),
+                "non-verified adopt must not preserve line-keyed wrap estimates"
+            );
+        });
+    }
+
+    #[test]
+    fn deferred_fold_rebuild_from_spans_keeps_the_fold() {
+        let mut source = String::from("# A\n\n> [!note]- Title\n> hidden callout body\n\n# B\n\n");
+        while source.len() < DEFER_STRUCTURAL_ENTER_MIN_BYTES + 4096 {
+            source.push_str("filler paragraph with ordinary words for the fold shift\n\n");
+        }
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.attach_committed_markdown();
+            editor.load(source, window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            assert!(editor.set_folded_heading_lines(vec![0], window, cx));
+            editor.set_caret(Pos::default(), false, window, cx);
+            editor.newline(&Newline, window, cx);
+            assert!(editor.blocks_dirty);
+            assert_eq!(editor.folded_heading_lines(), [1]);
+            // Simulate a callout expansion state change while deferred: the
+            // stale heading table must not delete the rebased fold.
+            editor.folds.show_callouts(&editor.doc, true, None);
+            assert_eq!(editor.folded_heading_lines(), [1]);
+        });
+    }
+
+    #[test]
+    fn large_fenced_code_enter_defers_the_full_parser() {
+        let mut source = String::with_capacity(5 << 20);
+        source.push_str("```rust\nlet answer = 42;\n```\n\n");
+        let mut index = 0usize;
+        while source.len() < (5 << 20) {
+            source.push_str(&format!(
+                "paragraph {index} carries ordinary prose words for wrapping\n\n"
+            ));
+            index += 1;
+        }
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.simulate_resize(size(px(600.), px(440.)));
+        let (root_before, parser_before) = cx.update_window_entity(&view, |editor, window, cx| {
+            editor.attach_committed_markdown();
+            editor.load(source, window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            let root = editor.snapshot_committed_markdown(cx);
+            let counts = root.parser_counts();
+            (root, counts)
+        });
+        draw(cx);
+        draw(cx);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            let start = Pos::new(1, editor.doc.line(1).trim_end_matches('\r').len());
+            editor.set_caret(start, false, window, cx);
+            let started = Instant::now();
+            editor.newline(&Newline, window, cx);
+            let elapsed = started.elapsed();
+            assert!(editor.blocks_dirty);
+            assert!(
+                test_committed_root(editor).is_some_and(|root| Arc::ptr_eq(&root, &root_before)),
+                "Enter inside a fenced block must not replace the committed root"
+            );
+            assert_eq!(test_committed_parser_runs(editor), parser_before.0);
+            assert!(
+                elapsed <= timing_budget(50),
+                "fenced Enter took {elapsed:?}"
+            );
+        });
+        // The deferred frame must paint the new line mapping and keep the
+        // fenced opener/body visible even though block decorations are skipped.
+        draw(cx);
+        view.read_with(&cx.cx, |editor, _| {
+            let row = |line| editor.last_rows.iter().find(|row| row.line == line);
+            assert!(
+                row(0).is_some_and(|row| row.shaped.text.as_ref().contains("```rust")),
+                "fence opener row is missing"
+            );
+            assert!(
+                row(1).is_some_and(|row| row.shaped.text.as_ref().contains("let answer")),
+                "fence body row is missing"
+            );
+            assert!(
+                row(3).is_some_and(|row| row.shaped.text.as_ref().contains("```")),
+                "closing fence shifted out of the deferred paint"
+            );
+        });
+    }
+
+    #[test]
+    fn setext_heading_removal_drops_the_fold_and_reveals_the_body() {
+        let source = "Title\n---\n\nbody paragraph\n\nTail\n";
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.load(source.to_owned(), window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            assert!(editor.toggle_heading_fold(0, window, cx));
+            let underline = editor.doc.line_byte_start(1)..editor.doc.line_byte_start(2);
+            editor.replace_bytes(underline, "", window, cx);
+            assert_eq!(
+                editor.blocks.root_at_line(0).unwrap().kind,
+                blocks::BlockKind::Paragraph
+            );
+            assert!(editor.folded_heading_lines().is_empty());
+            assert!(
+                editor.folds.row_of(2).is_some(),
+                "the former heading body must become visible"
+            );
+            let body = editor.doc.pos_of_byte(editor.doc.line_byte_start(1));
+            editor.replace_bytes(
+                editor.doc.line_byte_start(1)..editor.doc.line_byte_start(1),
+                "---\n",
+                window,
+                cx,
+            );
+            editor.set_caret(body, false, window, cx);
+            assert!(editor.toggle_heading_fold(0, window, cx));
+        });
+    }
+
+    #[test]
+    fn deferred_defer_switch_to_source_reveals_disclosure_source() {
+        let mut source = String::from(
+            "```text\ncode line\n```\n\n<details>\n<summary>S</summary>\n\ninside\n\n</details>\n\n# A\n\nfolded body\n\n# B\n\n",
+        );
+        while source.len() < DEFER_STRUCTURAL_ENTER_MIN_BYTES + 4096 {
+            source.push_str("filler paragraph with ordinary words for details\n\n");
+        }
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.attach_committed_markdown();
+            editor.load(source.clone(), window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            assert!(editor.set_folded_heading_lines(vec![11], window, cx));
+            let end = Pos::new(1, editor.doc.line(1).trim_end_matches('\r').len());
+            editor.set_caret(end, false, window, cx);
+            editor.newline(&Newline, window, cx);
+            assert!(editor.blocks_dirty);
+            editor.set_mode(Mode::Source, window, cx);
+            let summary = 6;
+            assert!(
+                editor.folds.row_of(summary).is_some(),
+                "details source must be visible in Source mode"
+            );
+            assert!(
+                !editor.folds.overlaps_hidden_lines(summary, summary + 2),
+                "find must not land inside hidden details source"
+            );
+        });
+    }
+
+    #[test]
+    fn composition_guards_reject_paste_and_backspace() {
+        let source = "abc";
+        let mut app = TestAppContext::single();
+        app.write_to_clipboard(ClipboardItem::new_string("X".to_owned()));
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.load(source.to_owned(), window, cx);
+            editor.set_mode(Mode::Source, window, cx);
+            let end = Pos::new(0, source.len());
+            editor.set_caret(end, false, window, cx);
+            EntityInputHandler::replace_and_mark_text_in_range(
+                editor, None, "pin", None, window, cx,
+            );
+            assert!(editor.composition.is_some());
+            assert!(editor.doc.text().contains("pin"));
+            assert_eq!(editor.persistable_text(cx), source);
+
+            editor.paste(&Paste, window, cx);
+            assert!(editor.doc.text().contains("pin"));
+            assert_eq!(editor.persistable_text(cx), source);
+            editor.backspace(&Backspace, window, cx);
+            assert_eq!(editor.persistable_text(cx), source);
+            assert!(editor.cancel_composition(window, cx));
+            assert_eq!(editor.doc.text(), source);
+            assert_eq!(editor.persistable_text(cx), source);
+        });
+    }
+
+    #[test]
+    fn large_newline_deletion_and_multiline_paste_defer_the_parser() {
+        fn large_source() -> String {
+            let mut source = String::with_capacity(5 << 20);
+            source.push_str("```text\ncode line one\ncode line two\n```\n\n");
+            let mut index = 0usize;
+            while source.len() < (5 << 20) {
+                source.push_str(&format!(
+                    "paragraph {index} carries ordinary prose words for wrapping\n\n"
+                ));
+                index += 1;
+            }
+            source
+        }
+
+        for (kind, edit) in [("delete", false), ("paste", true)] {
+            let source = large_source();
+            let mut app = TestAppContext::single();
+            let (view, cx) = app.add_window_view(Editor::new);
+            cx.simulate_resize(size(px(600.), px(440.)));
+            let (root_before, parser_before) =
+                cx.update_window_entity(&view, |editor, window, cx| {
+                    editor.attach_committed_markdown();
+                    editor.load(source, window, cx);
+                    editor.set_mode(Mode::Rich, window, cx);
+                    let root = editor.snapshot_committed_markdown(cx);
+                    let counts = root.parser_counts();
+                    (root, counts)
+                });
+            draw(cx);
+            draw(cx);
+            cx.update_window_entity(&view, |editor, window, cx| {
+                let line_end =
+                    editor.doc.line_byte_start(0) + editor.doc.line(0).trim_end_matches('\r').len();
+                let started = Instant::now();
+                if edit {
+                    editor.replace_bytes(line_end..line_end, "\n\n\n", window, cx);
+                } else {
+                    editor.replace_bytes(line_end..line_end + 1, "", window, cx);
+                }
+                let elapsed = started.elapsed();
+                assert!(editor.blocks_dirty);
+                assert!(
+                    test_committed_root(editor)
+                        .is_some_and(|root| Arc::ptr_eq(&root, &root_before)),
+                    "{kind}: structural splice must not replace the committed root"
+                );
+                assert_eq!(test_committed_parser_runs(editor), parser_before.0);
+                assert!(
+                    elapsed <= timing_budget(50),
+                    "{kind}: structural splice took {elapsed:?}"
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn deferred_adopt_restores_the_viewport_anchor() {
+        let mut source = String::with_capacity(5 << 20);
+        source.push_str("```text\ncode line one\ncode line two\n```\n\n");
+        let mut index = 0usize;
+        while source.len() < (5 << 20) {
+            source.push_str(&format!(
+                "paragraph {index} carries ordinary prose words for wrapping\n\n"
+            ));
+            index += 1;
+        }
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.simulate_resize(size(px(600.), px(440.)));
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.attach_committed_markdown();
+            editor.load(source, window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            editor.set_caret(Pos::new(200, 0), false, window, cx);
+        });
+        draw(cx);
+        draw(cx);
+        let old_anchor = cx.update_window_entity(&view, |editor, _window, _cx| {
+            let layout = editor.native_blocks.layout();
+            let line = layout
+                .row_at_y(editor.scroll_y.max(0.))
+                .and_then(|row| layout.line_at(row))
+                .unwrap_or(0);
+            ViewportAnchor {
+                source_line: line,
+                intra_row: 0.,
+            }
+        });
+        cx.update_window_entity(&view, |editor, _window, cx| {
+            // Edit below the viewport without moving the caret, so the anchor
+            // content keeps the same source line across adopt.
+            let pos = Pos::new(500, 0);
+            editor.replace_document_text(pos, pos, "\n", false);
+            assert!(editor.blocks_dirty);
+            let root = editor.snapshot_committed_markdown(cx);
+            root.build_semantics();
+        });
+        draw(cx);
+        cx.update_window_entity(&view, |editor, _window, cx| {
+            let after = editor.viewport_anchor(cx);
+            assert_eq!(
+                after.source_line, old_anchor.source_line,
+                "adopt must keep the same source line anchored at the viewport top"
+            );
+        });
+    }
+
+    #[test]
+    fn deferred_setext_fold_is_repaired_when_switching_to_source() {
+        let mut source = String::from("Title\n---\n\nBody paragraph text\n\n");
+        while source.len() < DEFER_STRUCTURAL_ENTER_MIN_BYTES + 4096 {
+            source.push_str("filler paragraph with ordinary words for the setext test\n\n");
+        }
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.attach_committed_markdown();
+            editor.load(source, window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            assert!(editor.toggle_heading_fold(0, window, cx));
+            editor.replace_bytes(
+                editor.doc.line_byte_start(1)..editor.doc.line_byte_start(2),
+                "",
+                window,
+                cx,
+            );
+            assert!(editor.blocks_dirty);
+            assert!(editor.folds.deferred_projection);
+            editor.set_mode(Mode::Source, window, cx);
+            assert!(!editor.folds.deferred_projection);
+            assert!(editor.folded_heading_lines().is_empty());
+            assert!(
+                editor.folds.row_of(2).is_some(),
+                "the former setext body must be visible in Source"
+            );
+            assert_eq!(editor.doc.line(2), "Body paragraph text");
+        });
+    }
+
+    #[test]
+    fn folded_callout_body_is_revealed_before_replace() {
+        let source = "> [!NOTE]- Title\n> hidden body text\n\nTail\n";
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.load(source.to_owned(), window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            editor.set_caret(Pos::new(3, 0), false, window, cx);
+            editor.folds.show_callouts(&editor.doc, true, Some(3));
+            editor.folds.rebuild(&editor.doc);
+        });
+        draw(cx);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            assert!(
+                editor.folds.row_of(1).is_none(),
+                "callout body starts hidden"
+            );
+            let start = editor.doc.line_byte_start(1);
+            editor.replace_bytes(start..start, "X", window, cx);
+            assert!(editor.doc.line(1).contains('X') && editor.doc.line(1).contains("hidden body"));
+            assert!(editor.folds.row_of(1).is_some());
+        });
+    }
+
+    #[test]
+    fn same_line_heading_edit_keeps_the_fold_identity() {
+        let source = "# First\n\nbody line\n\n# Second\n\ntail\n";
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.load(source.to_owned(), window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            assert!(editor.toggle_heading_fold(0, window, cx));
+            let at = editor.doc.line_byte_start(0) + editor.doc.line(0).len();
+            editor.replace_bytes(at..at, "x", window, cx);
+            assert_eq!(editor.folded_heading_lines(), [0]);
+            assert!(editor.folds.row_of(2).is_none());
+        });
+    }
+
+    #[test]
+    fn large_equal_line_multiline_replacement_defers_the_parser() {
+        let mut source = String::with_capacity(5 << 20);
+        source.push_str("```text\ncode line one\ncode line two\n```\n\n");
+        let mut index = 0usize;
+        while source.len() < (5 << 20) {
+            source.push_str(&format!(
+                "paragraph {index} carries ordinary prose words for wrapping\n\n"
+            ));
+            index += 1;
+        }
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.simulate_resize(size(px(600.), px(440.)));
+        let (root_before, parser_before) = cx.update_window_entity(&view, |editor, window, cx| {
+            editor.attach_committed_markdown();
+            editor.load(source.clone(), window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            let root = editor.snapshot_committed_markdown(cx);
+            let counts = root.parser_counts();
+            (root, counts)
+        });
+        draw(cx);
+        draw(cx);
+        let line_count_before = view.read_with(&cx.cx, |editor, _| editor.doc.line_count());
+        cx.update_window_entity(&view, |editor, window, cx| {
+            let start = editor.doc.line_byte_start(1);
+            let end = editor.doc.line_byte_start(2) + editor.doc.line(2).len();
+            let started = Instant::now();
+            editor.replace_bytes(start..end, "alpha\nbeta", window, cx);
+            let elapsed = started.elapsed();
+            assert_eq!(editor.doc.line_count(), line_count_before);
+            assert!(editor.blocks_dirty);
+            assert!(
+                test_committed_root(editor).is_some_and(|root| Arc::ptr_eq(&root, &root_before)),
+                "equal-line multi-line replacement must not replace the root"
+            );
+            assert_eq!(test_committed_parser_runs(editor), parser_before.0);
+            assert!(
+                elapsed <= timing_budget(50),
+                "multi-line replacement took {elapsed:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn unfolded_details_opener_reveals_the_summary_and_body() {
+        let source = "<details open>\n<summary>S</summary>\n\nbody text\n\n</details>\n\nTail\n";
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.load(source.to_owned(), window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            editor.toggle_disclosure(1, window, cx);
+            assert!(editor.folds.row_of(2).is_none());
+            assert!(editor.folds.unfold_line(&editor.doc, 0));
+            assert!(editor.folds.row_of(2).is_some());
+        });
+    }
+
+    #[test]
+    fn deferred_anchor_after_source_edit_uses_uniform_geometry() {
+        let mut source = String::with_capacity(5 << 20);
+        source.push_str("```text\ncode line\n```\n\n");
+        let mut index = 0usize;
+        while source.len() < (5 << 20) {
+            source.push_str(&format!(
+                "paragraph {index} carries ordinary prose words for wrapping\n\n"
+            ));
+            index += 1;
+        }
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.simulate_resize(size(px(600.), px(440.)));
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.attach_committed_markdown();
+            editor.load(source, window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            editor.set_caret(Pos::new(1, 0), false, window, cx);
+        });
+        draw(cx);
+        draw(cx);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            let line = 1;
+            let start = Pos::new(line, editor.doc.line(line).trim_end_matches('\r').len());
+            editor.set_caret(start, false, window, cx);
+            editor.newline(&Newline, window, cx);
+            assert!(editor.blocks_dirty);
+        });
+        let expected = view.read_with(&cx.cx, |editor, _| {
+            editor
+                .pending_defer_viewport
+                .expect("deferred anchor")
+                .source_line
+        });
+        cx.update_window_entity(&view, |editor, _window, cx| {
+            let root = editor.snapshot_committed_markdown(cx);
+            root.build_semantics();
+        });
+        draw(cx);
+        cx.update_window_entity(&view, |editor, _window, cx| {
+            let after = editor.viewport_anchor(cx);
+            assert_eq!(
+                after.source_line, expected,
+                "adopt must restore the uniform deferred anchor, keeping the cursor visible"
+            );
+            assert!(
+                after.source_line <= editor.cursor.line + 1
+                    && editor.cursor.line <= after.source_line + 40,
+                "cursor must stay near the restored viewport"
+            );
+        });
+    }
+
+    #[test]
+    fn range_starting_outside_reveals_every_overlapping_callout() {
+        let source =
+            "Intro\n\n> [!NOTE]- One\n> hidden one\n\n> [!TIP]- Two\n> hidden two\n\nTail\n";
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.load(source.to_owned(), window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            editor.set_caret(Pos::new(8, 0), false, window, cx);
+            editor.folds.show_callouts(&editor.doc, true, Some(8));
+            editor.folds.rebuild(&editor.doc);
+            assert!(editor.folds.row_of(3).is_none());
+            assert!(editor.folds.row_of(6).is_none());
+            assert!(editor.folds.unfold_overlapping(&editor.doc, 0, 6));
+            assert!(editor.folds.revealed_callouts.contains(&2));
+            assert!(editor.folds.revealed_callouts.contains(&5));
+            editor.folds.rebuild(&editor.doc);
+            assert!(editor.folds.row_of(3).is_some());
+            assert!(editor.folds.row_of(6).is_some());
+        });
+    }
+
+    #[test]
+    fn deferred_rebuild_honors_runtime_callout_reveal() {
+        let mut source = String::from("# A\n\n> [!NOTE]- Title\n> hidden callout body\n\n# B\n\n");
+        while source.len() < DEFER_STRUCTURAL_ENTER_MIN_BYTES + 4096 {
+            source.push_str("filler paragraph with ordinary words for the callout defer\n\n");
+        }
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.attach_committed_markdown();
+            editor.load(source, window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            assert!(editor.set_folded_heading_lines(vec![0], window, cx));
+            editor.folds.show_callouts(&editor.doc, true, Some(8));
+            editor.folds.rebuild(&editor.doc);
+            assert!(editor.folds.row_of(3).is_none());
+            let end = Pos::new(0, editor.doc.line(0).trim_end_matches('\r').len());
+            editor.set_caret(end, false, window, cx);
+            editor.newline(&Newline, window, cx);
+            assert!(editor.blocks_dirty);
+            assert!(editor.folds.deferred_projection);
+            assert!(editor.folds.unfold_line(&editor.doc, 4));
+            assert!(editor.folds.row_of(4).is_some());
+            assert!(editor.folds.row_of(3).is_some());
+        });
+    }
+
+    #[test]
+    fn pending_adopt_frame_keeps_the_defer_viewport_anchor() {
+        let mut source = String::with_capacity(5 << 20);
+        source.push_str("```text\ncode line\n```\n\n");
+        let mut index = 0usize;
+        while source.len() < (5 << 20) {
+            source.push_str(&format!(
+                "paragraph {index} carries ordinary prose words for wrapping\n\n"
+            ));
+            index += 1;
+        }
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.simulate_resize(size(px(600.), px(440.)));
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.attach_committed_markdown();
+            editor.load(source, window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            editor.set_caret(Pos::new(1, 0), false, window, cx);
+        });
+        draw(cx);
+        draw(cx);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            let start = Pos::new(1, editor.doc.line(1).trim_end_matches('\r').len());
+            editor.set_caret(start, false, window, cx);
+            editor.newline(&Newline, window, cx);
+            assert!(editor.blocks_dirty);
+        });
+        let expected = view.read_with(&cx.cx, |editor, _| {
+            editor
+                .pending_defer_viewport
+                .expect("defer anchor")
+                .source_line
+        });
+        let root = cx.update_window_entity(&view, |editor, _window, cx| {
+            editor.snapshot_committed_markdown(cx)
+        });
+        // Pending worker frame: adopt must not consume the captured anchor.
+        draw(cx);
+        view.read_with(&cx.cx, |editor, _| {
+            assert!(editor.blocks_dirty);
+            assert_eq!(
+                editor
+                    .pending_defer_viewport
+                    .map(|anchor| anchor.source_line),
+                Some(expected)
+            );
+        });
+        root.build_semantics();
+        draw(cx);
+        cx.update_window_entity(&view, |editor, _window, cx| {
+            assert!(!editor.blocks_dirty);
+            assert_eq!(
+                editor.viewport_anchor(cx).source_line,
+                expected,
+                "the ready frame must restore the anchor captured before Pending"
+            );
+        });
+    }
+
+    #[test]
+    fn equal_line_multiline_replace_over_chinese_list_does_not_panic() {
+        let mut source = String::with_capacity(5 << 20);
+        source.push_str("- 中文列表首行\n  - 嵌套子项\n\n");
+        let mut index = 0usize;
+        while source.len() < (5 << 20) {
+            source.push_str(&format!(
+                "段落 {index} 包含足够多的普通文字用于换行测试。\n\n"
+            ));
+            index += 1;
+        }
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.simulate_resize(size(px(600.), px(440.)));
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.attach_committed_markdown();
+            editor.load(source, window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+        });
+        draw(cx);
+        draw(cx);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            let start = editor.doc.line_byte_start(0);
+            let end = editor.doc.line_byte_start(1) + editor.doc.line(1).len();
+            editor.replace_bytes(start..end, "替换首行\n第二行", window, cx);
+            assert!(editor.blocks_dirty);
+            assert!(editor.deferred_structural_layout());
+        });
+        // The deferred paint must not index old list marker byte offsets into
+        // the new Chinese line.
+        draw(cx);
+        view.read_with(&cx.cx, |editor, _| {
+            assert!(editor.doc.text().starts_with("替换首行\n第二行"));
+        });
+    }
+
+    #[test]
+    fn toggle_heading_fold_during_defer_keeps_the_viewport_anchor() {
+        let mut source = String::with_capacity(5 << 20);
+        source.push_str("```text\ncode line\n```\n\n# Head\n\nfolded body\n\n");
+        let mut index = 0usize;
+        while source.len() < (5 << 20) {
+            source.push_str(&format!(
+                "paragraph {index} carries ordinary prose words for wrapping\n\n"
+            ));
+            index += 1;
+        }
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.simulate_resize(size(px(600.), px(440.)));
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.attach_committed_markdown();
+            editor.load(source, window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            editor.set_caret(Pos::new(1, 0), false, window, cx);
+        });
+        draw(cx);
+        draw(cx);
+        let expected = cx.update_window_entity(&view, |editor, window, cx| {
+            let start = Pos::new(1, editor.doc.line(1).trim_end_matches('\r').len());
+            editor.set_caret(start, false, window, cx);
+            editor.newline(&Newline, window, cx);
+            assert!(editor.blocks_dirty);
+            let expected = editor
+                .pending_defer_viewport
+                .expect("defer anchor")
+                .source_line;
+            let root = editor.snapshot_committed_markdown(cx);
+            root.build_semantics();
+            // A command-driven exact apply must not lose the captured anchor.
+            assert!(editor.toggle_heading_fold(5, window, cx));
+            expected
+        });
+        draw(cx);
+        let after = cx.update_window_entity(&view, |editor, _window, cx| {
+            editor.viewport_anchor(cx).source_line
+        });
+        assert_eq!(after, expected);
+    }
+
+    #[test]
+    fn source_selection_across_a_fold_is_revealed_before_edit() {
+        let source = "# Head\n\nhidden body\n\nTail\n";
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.load(source.to_owned(), window, cx);
+            editor.set_mode(Mode::Source, window, cx);
+            window.activate_window();
+            editor.focus_handle.focus(window, cx);
+            assert!(editor.set_folded_heading_lines(vec![0], window, cx));
+            assert!(editor.folds.row_of(2).is_none());
+            editor.select_source_range(
+                editor.doc.line_byte_start(1)..editor.doc.line_byte_start(2),
+                window,
+                cx,
+            );
+            assert!(editor.selection_hidden_by_fold());
+            assert!(editor.reveal_hidden_selection_for_edit(cx));
+            assert!(editor.folds.row_of(2).is_some());
+        });
+    }
+
+    #[test]
+    fn transient_ime_composition_does_not_emit_changed_until_commit() {
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        let changes = Rc::new(Cell::new(0usize));
+        let listened = changes.clone();
+        let _subscription = cx.update_window_entity(&view, |editor, window, cx| {
+            editor.load("abc".to_owned(), window, cx);
+            editor.set_mode(Mode::Source, window, cx);
+            let end = Pos::new(0, 3);
+            editor.set_caret(end, false, window, cx);
+            cx.subscribe(&cx.entity(), move |_, _, _: &Changed, _| {
+                listened.set(listened.get() + 1);
+            })
+        });
+        cx.update_window_entity(&view, |editor, window, cx| {
+            EntityInputHandler::replace_and_mark_text_in_range(
+                editor, None, "pin", None, window, cx,
+            );
+            assert!(editor.composition.is_some());
+            assert_eq!(editor.persistable_text(cx), "abc");
+            assert_eq!(changes.get(), 0, "preedit start must not dirty the tab");
+            assert!(editor.cancel_composition(window, cx));
+            assert_eq!(editor.doc.text(), "abc");
+            assert_eq!(
+                changes.get(),
+                0,
+                "canceling a preedit restores the same bytes and must not emit Changed"
+            );
+            EntityInputHandler::replace_and_mark_text_in_range(
+                editor, None, "拼", None, window, cx,
+            );
+            EntityInputHandler::replace_text_in_range(editor, None, "拼", window, cx);
+            assert!(editor.composition.is_none());
+        });
+        assert_eq!(changes.get(), 1, "a committed IME edit emits one Changed");
+    }
+
+    #[test]
+    fn details_opener_only_range_is_revealed_before_edit() {
+        let source = "<details>\n<summary>S</summary>\n\nbody text\n\n</details>\n\nTail\n";
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.load(source.to_owned(), window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            editor.toggle_disclosure(1, window, cx);
+            assert!(editor.folds.row_of(0).is_none());
+            assert!(editor.folds.unfold_overlapping(&editor.doc, 0, 0));
+            assert!(editor.folds.revealed_disclosures.contains(&1));
+            assert!(editor.folds.row_of(0).is_some());
+        });
+    }
+
+    #[test]
+    fn same_line_marker_reclassification_keeps_visual_paint() {
+        let mut source = String::with_capacity(5 << 20);
+        source.push_str("- item with ordinary words\n\n");
+        let mut index = 0usize;
+        while source.len() < (5 << 20) {
+            source.push_str(&format!(
+                "paragraph {index} carries ordinary prose words for wrapping\n\n"
+            ));
+            index += 1;
+        }
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.simulate_resize(size(px(600.), px(440.)));
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.attach_committed_markdown();
+            editor.load(source.clone(), window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            let end = Pos::new(0, editor.doc.line(0).trim_end_matches('\r').len());
+            editor.set_caret(end, false, window, cx);
+            editor.replace_user_text(end, end, "$", true, EditKind::Typing);
+            assert!(editor.blocks_dirty);
+            editor.replace_bytes(0..2, "* ", window, cx);
+            assert!(editor.blocks_dirty);
+            assert!(editor.deferred_structure);
+            assert!(!editor.deferred_topology);
+            assert!(
+                !editor.deferred_structural_layout(),
+                "same-line marker edits must keep rich visual paint"
+            );
+        });
+        draw(cx);
+        view.read_with(&cx.cx, |editor, _| {
+            assert!(editor.doc.line(0).starts_with("* "));
+        });
+    }
+
+    #[test]
+    fn fold_clear_resets_reveals_and_load_resets_pending_anchor() {
+        let mut folds = FoldLayout {
+            show_disclosures: true,
+            deferred_projection: true,
+            ..Default::default()
+        };
+        folds.revealed_callouts.insert(2);
+        folds.revealed_disclosures.insert(3);
+        folds.clear();
+        assert!(!folds.show_disclosures);
+        assert!(!folds.deferred_projection);
+        assert!(folds.revealed_callouts.is_empty());
+        assert!(folds.revealed_disclosures.is_empty());
+
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.load("one".to_owned(), window, cx);
+            editor.pending_defer_viewport = Some(ViewportAnchor {
+                source_line: 1,
+                intra_row: 0.,
+            });
+            editor.load("two".to_owned(), window, cx);
+            assert!(editor.pending_defer_viewport.is_none());
+        });
+    }
+
+    #[test]
+    fn defer_user_scroll_is_not_undone_by_adopt() {
+        let mut source = String::with_capacity(5 << 20);
+        source.push_str("```text\ncode line\n```\n\n");
+        let mut index = 0usize;
+        while source.len() < (5 << 20) {
+            source.push_str(&format!(
+                "paragraph {index} carries ordinary prose words for wrapping\n\n"
+            ));
+            index += 1;
+        }
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.simulate_resize(size(px(600.), px(440.)));
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.attach_committed_markdown();
+            editor.load(source, window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            editor.set_caret(Pos::new(1, 0), false, window, cx);
+        });
+        draw(cx);
+        draw(cx);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            let start = Pos::new(1, editor.doc.line(1).trim_end_matches('\r').len());
+            editor.set_caret(start, false, window, cx);
+            editor.newline(&Newline, window, cx);
+            assert!(editor.blocks_dirty);
+            let target = editor.native_top_of_line(300).unwrap();
+            editor.set_native_scroll_offset(target, cx);
+        });
+        let expected = view.read_with(&cx.cx, |editor, _| {
+            editor
+                .pending_defer_viewport
+                .expect("scroll anchor")
+                .source_line
+        });
+        assert!(expected >= 200, "the scroll must move the pending anchor");
+        cx.update_window_entity(&view, |editor, _window, cx| {
+            let root = editor.snapshot_committed_markdown(cx);
+            root.build_semantics();
+        });
+        draw(cx);
+        cx.update_window_entity(&view, |editor, _window, cx| {
+            assert!(!editor.blocks_dirty);
+            assert_eq!(
+                editor.viewport_anchor(cx).source_line,
+                expected,
+                "adopt must not snap back to the pre-scroll anchor"
+            );
+        });
+    }
+
+    #[test]
+    fn source_details_opener_edit_does_not_open_rich_disclosure() {
+        let source = "<details>\n<summary>S</summary>\n\nbody text\n\n</details>\n\nTail\n";
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.update_window_entity(&view, |editor, _window, cx| {
+            editor.load(source.to_owned(), _window, cx);
+            editor.set_mode(Mode::Source, _window, cx);
+            assert!(!editor.folds.show_disclosures);
+            editor.replace_bytes(0..1, "X", _window, cx);
+            assert!(editor.folds.revealed_disclosures.is_empty());
+            editor.set_mode(Mode::Rich, _window, cx);
+            assert!(editor.folds.revealed_disclosures.is_empty());
+            assert!(
+                editor.folds.disclosures.iter().all(|details| !details.open),
+                "Source opener edits must not open the Rich disclosure"
+            );
+        });
+    }
+
+    #[test]
+    fn details_summary_unfold_and_caret_reclaim() {
+        let source = "<details>\n<summary>S</summary>\n\nbody\n\n</details>\n\nTail\n";
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.load(source.to_owned(), window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            assert!(editor.folds.row_of(2).is_none());
+            // The summary row is visible; unfolding it must not open details.
+            assert!(!editor.folds.unfold_line(&editor.doc, 1));
+            assert!(!editor.folds.disclosures[0].open);
+            assert!(editor.folds.revealed_disclosures.is_empty());
+            // The hidden opener is a real unfold target.
+            assert!(editor.folds.unfold_line(&editor.doc, 0));
+            assert!(editor.folds.disclosures[0].open);
+            assert!(editor.folds.revealed_disclosures.contains(&1));
+            editor.set_caret(Pos::new(7, 0), false, window, cx);
+            assert!(editor.folds.revealed_disclosures.is_empty());
+            assert!(editor.folds.row_of(0).is_none());
+        });
+    }
+
+    #[test]
+    fn folded_heading_caret_cannot_land_inside_the_hidden_body() {
+        let source = "# Head\n\nhidden body\n\nTail\n";
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.load(source.to_owned(), window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            assert!(editor.set_folded_heading_lines(vec![0], window, cx));
+            assert!(editor.folds.row_of(2).is_none());
+            editor.set_caret(Pos::new(2, 0), false, window, cx);
+            assert!(
+                editor.folds.row_of(editor.cursor.line).is_some(),
+                "the caret must be redirected to a visible line"
+            );
+        });
+    }
+
+    #[test]
+    fn folded_heading_boundary_backspace_does_not_touch_hidden_source() {
+        for (action, kind) in [
+            ("backspace", "backspace"),
+            ("delete", "delete"),
+            ("alt", "word"),
+        ] {
+            let source = "# A\n\nbody\n\n# B\n";
+            let mut app = TestAppContext::single();
+            app.update(super::bind_keys);
+            let (view, cx) = app.add_window_view(Editor::new);
+            cx.update_window_entity(&view, |editor, window, cx| {
+                editor.load(source.to_owned(), window, cx);
+                editor.set_mode(Mode::Rich, window, cx);
+                assert!(editor.set_folded_heading_lines(vec![0], window, cx));
+                let caret = match action {
+                    "backspace" => Pos::new(4, 0),
+                    "delete" => Pos::new(0, editor.doc.line(0).len()),
+                    _ => Pos::new(4, 0),
+                };
+                editor.set_caret(caret, false, window, cx);
+                assert!(editor.folds.row_of(2).is_none());
+            });
+            draw(cx);
+            let keys = match kind {
+                "backspace" => "backspace",
+                "delete" => "delete",
+                _ => "alt-backspace",
+            };
+            cx.simulate_keystrokes(keys);
+            draw(cx);
+            view.read_with(&cx.cx, |editor, cx| {
+                // The boundary delete is allowed only after the hidden range
+                // becomes visible; it must never silently edit hidden source.
+                assert!(
+                    editor.folds.row_of(2).is_some(),
+                    "{action}: the hidden body must be revealed before deleting"
+                );
+                let text = editor.persistable_text(cx);
+                assert!(
+                    text.len() < source.len(),
+                    "{action}: the reveal-then-delete path performs the visible delete"
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn hidden_fold_boundary_reveals_before_deleting_across_it() {
+        let source = "# A\n\nbody\n\n# B\n";
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.load(source.to_owned(), window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            assert!(editor.set_folded_heading_lines(vec![0], window, cx));
+            editor.set_caret(Pos::new(4, 0), false, window, cx);
+            assert!(editor.folds.row_of(2).is_none());
+            assert!(editor.folds.unfold_line(&editor.doc, 2));
+            assert!(editor.folds.row_of(2).is_some());
+        });
+    }
+
+    #[test]
+    fn deferred_anchor_refreshes_on_scrollbar_and_wheel() {
+        let mut source = String::with_capacity(5 << 20);
+        source.push_str("```text\ncode line\n```\n\n");
+        let mut index = 0usize;
+        while source.len() < (5 << 20) {
+            source.push_str(&format!(
+                "paragraph {index} carries ordinary prose words for wrapping\n\n"
+            ));
+            index += 1;
+        }
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.simulate_resize(size(px(600.), px(440.)));
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.attach_committed_markdown();
+            editor.load(source, window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            editor.set_caret(Pos::new(1, 0), false, window, cx);
+        });
+        draw(cx);
+        draw(cx);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            let start = Pos::new(1, editor.doc.line(1).trim_end_matches('\r').len());
+            editor.set_caret(start, false, window, cx);
+            editor.newline(&Newline, window, cx);
+            assert!(editor.blocks_dirty);
+            let before = editor
+                .pending_defer_viewport
+                .map(|anchor| anchor.source_line);
+            editor.set_native_scroll_offset(editor.scroll_y + 4000., cx);
+            let after = editor
+                .pending_defer_viewport
+                .map(|anchor| anchor.source_line);
+            assert_ne!(before, after, "scrollbar scroll must refresh the anchor");
+            let before = after;
+            editor.on_scroll(
+                &ScrollEvent {
+                    position: point(px(10.), px(10.)),
+                    delta: ScrollDelta::Pixels(point(px(0.), px(-4000.))),
+                    ..Default::default()
+                },
+                window,
+                cx,
+            );
+            let after = editor
+                .pending_defer_viewport
+                .map(|anchor| anchor.source_line);
+            assert_ne!(before, after, "wheel scroll must refresh the anchor");
+        });
+        // Source mode must not refresh the pending Rich anchor.
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.set_mode(Mode::Source, window, cx);
+            assert!(editor.pending_defer_viewport.is_none());
+            editor.set_native_scroll_offset(1000., cx);
+            assert!(
+                editor.pending_defer_viewport.is_none(),
+                "Source scrolling must not synthesize a defer anchor"
+            );
+        });
+    }
+
+    #[test]
+    fn deleting_a_heading_line_ending_never_hides_the_heading() {
+        let mut source = String::from("# A\n\nbody\n\n# B\n");
+        while source.len() < DEFER_STRUCTURAL_ENTER_MIN_BYTES + 4096 {
+            source.push_str("filler paragraph with ordinary words for the heading cut\n\n");
+        }
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.simulate_resize(size(px(600.), px(440.)));
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.attach_committed_markdown();
+            editor.load(source.clone(), window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            assert!(editor.set_folded_heading_lines(vec![0], window, cx));
+            let line_end = editor.doc.line_byte_start(0) + editor.doc.line(0).len();
+            editor.select_source_range(line_end..line_end + 1, window, cx);
+            editor.cut(&Cut, window, cx);
+            assert!(editor.blocks_dirty);
+            assert!(
+                editor.folds.row_of(0).is_some(),
+                "the heading row must remain visible after cutting its newline"
+            );
+            assert!(
+                !editor.folds.visible.is_empty(),
+                "the deferred frame must not collapse the whole document"
+            );
+            assert!(
+                editor.doc.text().starts_with("# A\nbody"),
+                "cutting the heading newline merges the following line: {:?}",
+                &editor.doc.text()[..24]
+            );
+        });
+        // Redo/undo through the shared history must preserve the invariant.
+        cx.update_window_entity(&view, |editor, window, cx| {
+            assert!(editor.undo_command(window, cx));
+            assert!(editor.folds.row_of(0).is_some());
+            assert!(editor.redo_command(window, cx));
+            assert!(editor.folds.row_of(0).is_some());
+        });
+    }
+
+    #[test]
+    fn details_without_summary_title_matches_constructor_fallback() {
+        let source = "<details>\nbody\n</details>\n";
+        let doc = LineDoc::new(source);
+        let edge = disclosure_title_range(&doc, 0);
+        assert_eq!(edge, doc.line(0).len()..doc.line(0).len());
+    }
+
+    #[test]
+    fn reuse_committed_index_clears_deferred_flags() {
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.attach_committed_markdown();
+            editor.load("Plain paragraph.\n".to_owned(), window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            let root = editor.snapshot_committed_markdown(cx);
+            root.build_semantics();
+            editor.blocks_dirty = true;
+            editor.deferred_structure = true;
+            editor.deferred_topology = true;
+            editor.folds.deferred_projection = true;
+            editor.pending_defer_viewport = Some(ViewportAnchor {
+                source_line: 0,
+                intra_row: 0.,
+            });
+            assert!(editor.reuse_committed_index(&root));
+            assert!(!editor.blocks_dirty);
+            assert!(!editor.deferred_structure);
+            assert!(!editor.deferred_topology);
+            assert!(!editor.folds.deferred_projection);
+            assert!(editor.pending_defer_viewport.is_none());
+        });
+    }
+
+    #[test]
+    fn deferred_anchor_refreshes_on_jump_reveal_and_typewriter() {
+        fn deferred_editor(
+            app: &mut TestAppContext,
+        ) -> (Entity<Editor>, &mut gpui::VisualTestContext) {
+            let mut source = String::with_capacity(5 << 20);
+            source.push_str("```text\ncode line\n```\n\n");
+            let mut index = 0usize;
+            while source.len() < (5 << 20) {
+                source.push_str(&format!(
+                    "paragraph {index} carries ordinary prose words for wrapping\n\n"
+                ));
+                index += 1;
+            }
+            let (view, cx) = app.add_window_view(Editor::new);
+            cx.simulate_resize(size(px(600.), px(440.)));
+            cx.update_window_entity(&view, |editor, window, cx| {
+                editor.attach_committed_markdown();
+                editor.load(source, window, cx);
+                editor.set_mode(Mode::Rich, window, cx);
+                editor.set_caret(Pos::new(1, 0), false, window, cx);
+                let start = Pos::new(1, editor.doc.line(1).trim_end_matches('\r').len());
+                editor.set_caret(start, false, window, cx);
+                editor.newline(&Newline, window, cx);
+                assert!(editor.blocks_dirty);
+            });
+            (view, cx)
+        }
+
+        let mut app = TestAppContext::single();
+        let (view, cx) = deferred_editor(&mut app);
+        draw(cx);
+        draw(cx);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            let before = editor
+                .pending_defer_viewport
+                .map(|anchor| anchor.source_line);
+            editor.jump_to_line(5000, window, cx);
+            let after = editor
+                .pending_defer_viewport
+                .map(|anchor| anchor.source_line);
+            assert_ne!(before, after, "jump_to_line must refresh the defer anchor");
+            let before = after;
+            editor.reveal_native_caret(12_000., editor.row_height, 400.);
+            let after = editor
+                .pending_defer_viewport
+                .map(|anchor| anchor.source_line);
+            assert_ne!(before, after, "reveal_native_caret must refresh the anchor");
+            let before = after;
+            editor.set_typewriter(true, window, cx);
+            editor.anchor_typewriter_scroll(cx);
+            let after = editor
+                .pending_defer_viewport
+                .map(|anchor| anchor.source_line);
+            assert_ne!(before, after, "typewriter scroll must refresh the anchor");
+        });
+    }
+
+    #[test]
+    fn adopt_rebinds_or_finishes_the_active_table_after_structural_adopt() {
+        let mut source = String::from("|A|B|\n|---|---|\n|1|2|\n\nParagraph words.\n");
+        while source.len() < DEFER_STRUCTURAL_ENTER_MIN_BYTES + 4096 {
+            source.push_str("filler paragraph with ordinary words for the table adopt\n\n");
+        }
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.simulate_resize(size(px(600.), px(440.)));
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.attach_committed_markdown();
+            editor.load(source, window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            // Table moved down by one line: the saved first_line no longer
+            // matches any table block start, so the inline editor must finish.
+            let table_id = editor.blocks.block_at_line(0).expect("table").id;
+            editor.active_table = Some(InlineTable {
+                block_id: table_id,
+                first_line: 0,
+                selected_row: 1,
+                selected_column: 0,
+            });
+            editor.set_caret(Pos::new(2, 1), false, window, cx);
+            editor.replace_bytes(0..0, "\n", window, cx);
+            assert!(editor.blocks_dirty);
+            let root = editor.snapshot_committed_markdown(cx);
+            root.build_semantics();
+            assert!(matches!(
+                editor.prepare_committed_structure(&root),
+                RichPreparation::Ready
+            ));
+            assert!(
+                editor.active_table.is_none(),
+                "a moved table must not rebind to the stale first_line"
+            );
+        });
+    }
+
+    #[test]
+    fn source_round_trip_keeps_the_deferred_rich_viewport_line() {
+        let mut source = String::with_capacity(5 << 20);
+        source.push_str("```text\ncode line\n```\n\n");
+        let mut index = 0usize;
+        while source.len() < (5 << 20) {
+            source.push_str(&format!(
+                "paragraph {index} carries ordinary prose words for wrapping\n\n"
+            ));
+            index += 1;
+        }
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.simulate_resize(size(px(600.), px(440.)));
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.attach_committed_markdown();
+            editor.load(source, window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            editor.set_caret(Pos::new(1, 0), false, window, cx);
+        });
+        draw(cx);
+        draw(cx);
+        let expected = cx.update_window_entity(&view, |editor, window, cx| {
+            let start = Pos::new(1, editor.doc.line(1).trim_end_matches('\r').len());
+            editor.set_caret(start, false, window, cx);
+            editor.newline(&Newline, window, cx);
+            assert!(editor.blocks_dirty);
+            let target = editor.native_top_of_line(300).unwrap();
+            editor.set_native_scroll_offset(target, cx);
+            editor
+                .pending_defer_viewport
+                .expect("defer anchor")
+                .source_line
+        });
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.set_mode(Mode::Source, window, cx);
+            assert!(editor.pending_defer_viewport.is_none());
+            editor.set_mode(Mode::Rich, window, cx);
+        });
+        draw(cx);
+        cx.update_window_entity(&view, |editor, _window, cx| {
+            assert_eq!(
+                editor.viewport_anchor(cx).source_line,
+                expected,
+                "the Source round trip must not reinterpret visual rows as Rich rows"
+            );
+        });
+    }
+
+    #[test]
+    fn undo_into_a_folded_body_reveals_before_writing() {
+        let source = "# A\n\nbody\n\n# B\n";
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.load(source.to_owned(), window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            assert!(editor.set_folded_heading_lines(vec![0], window, cx));
+            let start = editor.doc.line_byte_start(2);
+            editor.replace_bytes(start..start, "X", window, cx);
+            assert!(editor.set_folded_heading_lines(vec![0], window, cx));
+            assert!(editor.folds.row_of(2).is_none());
+            assert!(editor.undo_command(window, cx));
+            assert!(
+                editor.folds.row_of(2).is_some(),
+                "undo must reveal the hidden body before changing its bytes"
+            );
+            assert_eq!(editor.doc.text(), source);
+        });
+    }
+
+    #[test]
+    fn details_without_summary_keeps_opener_editing_normal() {
+        let source = "<details>\nbody\n</details>\n";
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.load(source.to_owned(), window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            let end = editor.doc.line(0).len();
+            editor.folds.disclosures = vec![Disclosure {
+                opener: 0,
+                summary: 0,
+                closer: 2,
+                title: end..end,
+                default_open: false,
+                open: false,
+            }];
+            let details = &editor.folds.disclosures[0];
+            assert!(details.title.is_empty());
+            assert!(
+                !editor
+                    .folds
+                    .is_disclosure_boundary(Pos::new(0, 1), &editor.doc, true)
+            );
+            editor.set_caret(Pos::new(0, 1), false, window, cx);
+            assert_eq!(editor.cursor, Pos::new(0, 1));
+            editor.set_caret(Pos::new(0, 0), false, window, cx);
+            assert_eq!(
+                editor.cursor.line, 0,
+                "Left on a titleless opener must not jump to the previous row"
+            );
+            editor.set_caret(Pos::new(0, 1), false, window, cx);
+            editor.backspace(&Backspace, window, cx);
+            assert_eq!(editor.doc.line(0), "details>");
+        });
+    }
+
+    #[test]
+    fn equal_line_topology_defer_short_circuits_native_layout() {
+        let mut source = String::with_capacity(5 << 20);
+        source.push_str("```text\ncode line\n```\n\n");
+        let mut index = 0usize;
+        while source.len() < (5 << 20) {
+            source.push_str(&format!(
+                "paragraph {index} carries ordinary prose words for wrapping\n\n"
+            ));
+            index += 1;
+        }
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.attach_committed_markdown();
+            editor.load(source, window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            let start = editor.doc.line_byte_start(4);
+            let end = editor.doc.line_byte_start(5);
+            editor.replace_bytes(start..end, "one\ntwo", window, cx);
+            assert!(editor.blocks_dirty);
+            assert!(editor.deferred_topology);
+            assert!(editor.deferred_structural_layout());
+            editor.native_blocks.invalidate_layout();
+            assert!(
+                !editor.ensure_native_layout(),
+                "topology-only defer must not rebuild the whole native layout"
+            );
+        });
+    }
+
+    #[test]
+    fn column_zero_newline_shifts_folded_span_with_its_heading() {
+        let mut source = String::from("# A\n\nbody\n\n# B\n");
+        while source.len() < DEFER_STRUCTURAL_ENTER_MIN_BYTES + 4096 {
+            source.push_str("filler paragraph with ordinary words for the fold shift\n\n");
+        }
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.attach_committed_markdown();
+            editor.load(source, window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            assert!(editor.set_folded_heading_lines(vec![0], window, cx));
+            assert!(editor.folds.row_of(2).is_none());
+            let start = editor.doc.line_byte_start(0);
+            editor.replace_bytes(start..start, "\n", window, cx);
+            assert!(editor.blocks_dirty);
+            let heading = editor.folds.folded_heads.iter().next().copied().unwrap();
+            assert_eq!(heading, 1);
+            assert!(editor.folds.row_of(heading).is_some());
+            let span = editor
+                .folds
+                .spans
+                .iter()
+                .find(|span| span.heading == heading)
+                .expect("span");
+            assert!(span.start > heading, "the span must not hide its heading");
+        });
+    }
+
+    #[test]
+    fn middle_enter_in_a_folded_heading_keeps_the_caret_visible() {
+        let source = "# Alpha\n\nbody\n\nTail\n";
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            window.activate_window();
+            editor.focus_handle.focus(window, cx);
+            editor.load(source.to_owned(), window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            window.activate_window();
+            editor.focus_handle.focus(window, cx);
+            assert!(editor.set_folded_heading_lines(vec![0], window, cx));
+        });
+        draw(cx);
+        cx.run_until_parked();
+        cx.update_window_entity(&view, |editor, window, cx| {
+            assert!(window.is_window_active(), "activation must be observable");
+            window.activate_window();
+            editor.focus_handle.focus(window, cx);
+            let mid = editor.doc.line_byte_start(0) + 4;
+            editor.set_caret(editor.doc.pos_of_byte(mid), false, window, cx);
+            editor.newline(&Newline, window, cx);
+            assert!(
+                editor.folds.row_of(1).is_some(),
+                "the caret row must be painted after a middle Enter"
+            );
+            assert!(!editor.selection_hidden_by_fold());
+            assert!(
+                editor.caret_blink_visible(),
+                "the clamp must not leave the caret blink suppressed"
+            );
+        });
+        draw(cx);
+        view.read_with(&cx.cx, |editor, _| {
+            assert!(
+                editor
+                    .last_rows
+                    .iter()
+                    .any(|row| row.line == editor.cursor.line),
+                "the clamped caret row must be painted"
+            );
+        });
+    }
+
+    #[test]
+    fn summary_line_edit_keeps_the_disclosure_span() {
+        let source = "<details>\n<summary>S</summary>\n\nbody\n\n</details>\n";
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.load(source.to_owned(), window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            assert!(editor.folds.row_of(2).is_none());
+            let spans_before = editor.folds.spans.len();
+            assert!(spans_before > 0);
+            let start = Pos::new(1, 9);
+            let end = Pos::new(1, 10);
+            let edit = editor
+                .capture_fold_edit(start, end, "T")
+                .expect("summary edits must capture a fold edit");
+            editor.doc.replace(start, end, "T");
+            editor.folds.rebase_folded_heads(&edit, &editor.doc);
+            editor
+                .folds
+                .rebase_projection_for_line_edit(&edit, &editor.doc);
+            assert_eq!(editor.folds.spans.len(), spans_before);
+            assert!(editor.folds.row_of(2).is_none());
+        });
+    }
+
+    #[test]
+    fn callout_header_edit_keeps_the_callout_span() {
+        let source = "> [!NOTE]- Title\n> Hidden body\n\nTail\n";
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.load(source.to_owned(), window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            editor.set_caret(Pos::new(3, 0), false, window, cx);
+            assert!(editor.folds.row_of(1).is_none());
+            let spans_before = editor.folds.spans.len();
+            assert!(spans_before > 0);
+            let start = Pos::new(0, 11);
+            let end = Pos::new(0, 12);
+            let edit = editor
+                .capture_fold_edit(start, end, "X")
+                .expect("callout header edits must capture a fold edit");
+            editor.doc.replace(start, end, "X");
+            editor.folds.rebase_folded_heads(&edit, &editor.doc);
+            editor
+                .folds
+                .rebase_projection_for_line_edit(&edit, &editor.doc);
+            assert_eq!(editor.folds.spans.len(), spans_before);
+            assert!(editor.folds.row_of(1).is_none());
+        });
+    }
+
+    #[test]
+    fn source_ignores_rich_deferred_viewport_anchor() {
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            let mut source = String::new();
+            for index in 0..200 {
+                source.push_str(&format!("line {index}\n"));
+            }
+            editor.load(source, window, cx);
+            editor.set_mode(Mode::Source, window, cx);
+            editor.set_native_scroll_offset(120., cx);
+            let before = editor.scroll_y;
+            editor.pending_defer_viewport = Some(ViewportAnchor {
+                source_line: 150,
+                intra_row: 0.,
+            });
+            editor.restore_pending_deferred_viewport(cx);
+            assert_eq!(
+                editor.scroll_y, before,
+                "Source must not apply a Rich source-line anchor"
+            );
+            assert!(editor.pending_defer_viewport.is_some());
+        });
+    }
+
+    #[test]
+    fn deferred_adopt_keeps_a_clamped_caret_visible() {
+        let mut source = String::from("# A\n\nbody\n\n# B\n");
+        while source.len() < DEFER_STRUCTURAL_ENTER_MIN_BYTES + 4096 {
+            source.push_str("filler paragraph with ordinary words for the adopt caret\n\n");
+        }
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.simulate_resize(size(px(600.), px(440.)));
+        cx.update_window_entity(&view, |editor, window, cx| {
+            window.activate_window();
+            editor.focus_handle.focus(window, cx);
+            editor.attach_committed_markdown();
+            editor.load(source.clone(), window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            window.activate_window();
+            editor.focus_handle.focus(window, cx);
+            assert!(editor.set_folded_heading_lines(vec![0], window, cx));
+        });
+        draw(cx);
+        cx.run_until_parked();
+        cx.update_window_entity(&view, |editor, window, cx| {
+            let end = Pos::new(0, editor.doc.line(0).len());
+            editor.set_caret(end, false, window, cx);
+            editor.newline(&Newline, window, cx);
+            assert!(editor.blocks_dirty);
+        });
+        cx.update_window_entity(&view, |editor, _window, cx| {
+            let root = editor.snapshot_committed_markdown(cx);
+            root.build_semantics();
+        });
+        draw(cx);
+        draw(cx);
+        view.read_with(&cx.cx, |editor, _| {
+            assert!(!editor.blocks_dirty);
+            assert!(
+                editor.folds.row_of(editor.cursor.line).is_some(),
+                "adopt must not leave the caret inside the folded body"
+            );
+            assert!(editor.caret_blink_visible());
+        });
+    }
+
+    #[test]
+    fn source_folded_heading_enter_keeps_the_caret_visible() {
+        let source = "# A\n\nbody\n\nTail\n";
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            window.activate_window();
+            editor.focus_handle.focus(window, cx);
+            editor.load(source.to_owned(), window, cx);
+            editor.set_mode(Mode::Source, window, cx);
+            window.activate_window();
+            editor.focus_handle.focus(window, cx);
+            assert!(editor.set_folded_heading_lines(vec![0], window, cx));
+        });
+        draw(cx);
+        cx.run_until_parked();
+        cx.update_window_entity(&view, |editor, window, cx| {
+            let end = Pos::new(0, editor.doc.line(0).len());
+            editor.set_caret(end, false, window, cx);
+            editor.newline(&Newline, window, cx);
+            assert!(editor.folds.row_of(editor.cursor.line).is_some());
+            assert!(editor.caret_blink_visible());
+        });
+    }
+
+    #[test]
+    fn replace_bytes_paste_under_a_fold_keeps_the_caret_visible() {
+        let source = "# A\n\nbody\n\nTail\n";
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            window.activate_window();
+            editor.focus_handle.focus(window, cx);
+            editor.load(source.to_owned(), window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            window.activate_window();
+            editor.focus_handle.focus(window, cx);
+            assert!(editor.set_folded_heading_lines(vec![0], window, cx));
+        });
+        draw(cx);
+        cx.run_until_parked();
+        cx.update_window_entity(&view, |editor, window, cx| {
+            let end_byte = editor.doc.line_byte_start(0) + editor.doc.line(0).len();
+            let end = editor.doc.pos_of_byte(end_byte);
+            editor.set_caret(end, false, window, cx);
+            editor.replace_bytes(end_byte..end_byte, "\n\n![x](y)\n", window, cx);
+            assert!(editor.folds.row_of(editor.cursor.line).is_some());
+            assert!(editor.caret_blink_visible());
+        });
+    }
+
+    #[test]
+    fn inactive_window_suppresses_caret_blink_until_activated() {
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.load("Caret.\n".to_owned(), window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            window.activate_window();
+            editor.focus_handle.focus(window, cx);
+        });
+        cx.run_until_parked();
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.refresh_caret_blink(window, cx);
+            assert!(editor.caret_blink_active);
+            assert!(editor.caret_blink_visible);
+        });
+        // Simulate the OS deactivating the window; the activation observer
+        // must clear the blink timer/visibility.
+        cx.deactivate_window();
+        cx.update_window_entity(&view, |editor, _window, _cx| {
+            assert!(!editor.caret_blink_active);
+            assert!(!editor.caret_blink_visible);
+        });
+    }
+
+    #[test]
+    fn pointer_hidden_caret_is_not_revealed_by_a_gated_edit_refresh() {
+        let source = "# A\n\nbody\n\nTail\n";
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.load(source.to_owned(), window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+            editor.set_caret(Pos::new(2, 0), false, window, cx);
+            assert!(editor.toggle_pointer_heading_fold(0, window, cx));
+            assert!(editor.folds.row_of(editor.cursor.line).is_none());
+            // The caret was already hidden before this refresh; the edit gate
+            // must not unfold the pointer fold.
+            editor.edit_caret_was_visible = false;
+            editor.after_source_edit(window, cx);
+            assert!(editor.folds.row_of(editor.cursor.line).is_none());
+            assert!(editor.folds.folded_heads.contains(&0));
+        });
+    }
+
+    #[test]
+    fn select_all_keeps_the_precise_window_bounded_on_a_large_document() {
+        let mut source = String::with_capacity(5 << 20);
+        let mut index = 0usize;
+        while source.len() < (5 << 20) {
+            source.push_str(&format!(
+                "paragraph {index} with ordinary words for wrapping and selection\n\n"
+            ));
+            index += 1;
+        }
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.simulate_resize(size(px(600.), px(440.)));
+        cx.update_window_entity(&view, |editor, window, cx| {
+            window.activate_window();
+            editor.load(source, window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+        });
+        draw(cx);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            editor.select_all(&SelectAll, window, cx);
+            assert_eq!(editor.cursor.line, editor.doc.line_count() - 1);
+        });
+        let started = Instant::now();
+        cx.simulate_resize(size(px(600.), px(360.)));
+        draw(cx);
+        let elapsed = started.elapsed();
+        view.read_with(&cx.cx, |editor, _| {
+            let visible_len = editor.folds.visible_len(&editor.doc);
+            let precise = editor.precise_estimate_rows(visible_len);
+            assert!(
+                precise.rows().count() < 2_000,
+                "select-all must not mark the whole document precise: {precise:?}"
+            );
+            assert!(
+                precise.viewport.len() < 1_000 && precise.cursor.len() < 1_000,
+                "each precise window must stay screen-bounded"
+            );
+        });
+        assert!(
+            elapsed <= timing_budget(250),
+            "select-all resize took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn source_scroll_refines_rows_entering_the_precise_window() {
+        let text = (0..2_000)
+            .map(|index| format!("source line {index} with enough ordinary words to wrap a little"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.update_window_entity(&view, |editor, _, _| {
+            let doc = LineDoc::new(&text);
+            let folds = FoldLayout::default();
+            let text_system = editor.text_system.clone();
+            let mut rows = SourceRows::default();
+            rows.reset_key(300., editor.typography.size);
+
+            rows.ensure(&folds, &doc, &text_system, 0..20);
+            assert_eq!(rows.precise_estimate_calls(), 20);
+            assert_eq!(rows.full_layout_passes(), 1);
+            // A one-row scroll is throttled and reuses provisional heights.
+            rows.ensure(&folds, &doc, &text_system, 1..21);
+            assert_eq!(rows.precise_estimate_calls(), 20);
+            assert_eq!(rows.full_layout_passes(), 1);
+            // Crossing the stride refines only the newly entered rows.
+            rows.ensure(&folds, &doc, &text_system, 6..26);
+            let refined = rows.precise_estimate_calls();
+            assert_eq!(refined, 26);
+            assert_eq!(
+                rows.full_layout_passes(),
+                1,
+                "scrolling must not reset the complete Fenwick row map"
+            );
+            assert!(
+                refined < doc.line_count() / 10,
+                "scroll refinement must stay bounded, shaped {refined} of {} lines",
+                doc.line_count()
+            );
+        });
+    }
+
+    #[test]
+    fn source_width_change_only_estimates_the_window() {
+        let mut source = String::with_capacity(5 << 20);
+        let mut index = 0usize;
+        while source.len() < (5 << 20) {
+            source.push_str(&format!(
+                "source line {index} with enough ordinary words to wrap a little\n"
+            ));
+            index += 1;
+        }
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.simulate_resize(size(px(600.), px(440.)));
+        cx.update_window_entity(&view, |editor, window, cx| {
+            window.activate_window();
+            editor.load(source, window, cx);
+            editor.set_mode(Mode::Source, window, cx);
+            assert!(editor.doc.line_count() > 10_000);
+        });
+        draw(cx);
+
+        cx.simulate_resize(size(px(480.), px(440.)));
+        draw(cx);
+        cx.update_window_entity(&view, |editor, _, _| {
+            let shaped = editor.source_rows.precise_estimate_calls();
+            assert!(
+                shaped <= 512,
+                "width change wrapped {shaped} lines; the bounded window must stay small"
+            );
+            assert!(
+                shaped < editor.doc.line_count() / 10,
+                "width change must not estimate the full document"
+            );
+        });
+    }
+
+    #[test]
+    fn rich_estimates_offscreen_wrapped_paragraph_height() {
+        let long_text = "Inkling soft wrap estimation 中文段落 tail ".repeat(40);
+        let (source, long_line) = rich_estimation_fixture(&long_text);
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.simulate_resize(size(px(600.), px(440.)));
+        cx.update_window_entity(&view, |editor, window, cx| {
+            window.activate_window();
+            editor.load(source.clone(), window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+        });
+        draw(cx);
+
+        let (estimated, row_height, wrap_rows) =
+            cx.update_window_entity(&view, |editor, window, _| {
+                let estimated = editor.native_height_of_line(long_line);
+                let row_height = editor.row_height.max(1.);
+                let viewport_width = editor.last_viewport.expect("first paint").0;
+                let estimate_width =
+                    prose::content_width(viewport_width, editor.typography.content_width);
+                let wrap_rows = visual_row_count(
+                    window,
+                    &window.text_style().font(),
+                    editor.typography.size,
+                    &long_text,
+                    estimate_width,
+                );
+                (estimated, row_height, wrap_rows)
+            });
+        assert!(wrap_rows > 3, "fixture must wrap several rows");
+        assert!(
+            estimated + 0.5 >= row_height * wrap_rows as f32,
+            "provisional estimate {estimated} must be an upper bound for {wrap_rows} painted rows of {row_height}px"
+        );
+        assert!(
+            estimated > row_height,
+            "an unmeasured long line must not stay at one visual row"
+        );
+
+        cx.update_window_entity(&view, |editor, _, _| {
+            editor.scroll_y = editor.native_top_of_line(long_line).unwrap();
+        });
+        draw(cx);
+        draw(cx);
+        let (layout_height, painted_height) = cx.update_window_entity(&view, |editor, _, _| {
+            let layout_height = editor.native_height_of_line(long_line);
+            let painted = editor
+                .last_rows
+                .iter()
+                .find(|row| row.line == long_line)
+                .expect("long paragraph is visible after scrolling")
+                .height;
+            (layout_height, painted)
+        });
+        assert!(
+            (layout_height - painted_height).abs() < 0.5,
+            "exact paint feedback must replace the estimate: layout {layout_height}, painted {painted_height}"
+        );
+    }
+
+    #[test]
+    fn provisional_estimate_is_at_most_the_reading_estimate() {
+        let cases = [
+            "wide W M @ glyphs 中文段落 ".repeat(40),
+            "emoji 😀🫠 and East Asian 中文 ".repeat(40),
+            "combining e\u{301} grapheme ".repeat(60),
+            "inline `code span` with narrow iijl ".repeat(60),
+        ];
+        let (size, width) = (16., 320.);
+        for text in cases {
+            let editor = preliminary_wrap_rows(&text, size, width, false);
+            let reader = crate::reader::estimated_rows_for_test(&text, size, width);
+            assert!(
+                reader.ceil() as usize >= editor,
+                "Reading estimate {reader} must cover editor estimate {editor} for {:?}",
+                &text[..text.len().min(32)]
+            );
+        }
+    }
+
+    #[test]
+    fn provisional_estimate_counts_leading_and_repeated_whitespace() {
+        let samples = [
+            format!("    {}", "long word ".repeat(80)),
+            format!("word{}word", " ".repeat(60)),
+            format!("\t\t{}", "indented token ".repeat(40)),
+            " ".repeat(60),
+        ];
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.update_window_entity(&view, |editor, window, _| {
+            let width = 300.;
+            let size = editor.typography.size.max(1.);
+            for sample in samples {
+                let doc = LineDoc::new(&sample);
+                let blocks = blocks::BlockIndex::new(&sample);
+                let estimated = if sample.trim().is_empty() {
+                    preliminary_wrap_rows(&sample, size, width, false)
+                } else {
+                    SourceRows::estimate_rich_line_preliminary(&doc, &blocks, 0, width, size)
+                };
+                let painted = visual_row_count(window, &editor.native_font, size, &sample, width);
+                assert!(
+                    estimated >= painted,
+                    "whitespace estimate {estimated} must cover {painted} painted rows for {:?}",
+                    &sample[..sample.len().min(24)]
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn provisional_estimate_accumulates_each_inline_media() {
+        struct Media;
+
+        fn frame(width: u32, height: u32) -> Arc<RenderImage> {
+            Arc::new(RenderImage::new(vec![image::Frame::new(
+                image::RgbaImage::new(width, height),
+            )]))
+        }
+
+        impl MediaProvider for Media {
+            fn display_math(
+                &self,
+                _latex: &str,
+                _document_path: Option<&Path>,
+            ) -> Option<MediaBitmap> {
+                Some(MediaBitmap {
+                    image: frame(280, 40),
+                    width: 280.,
+                    height: 40.,
+                })
+            }
+
+            fn image(
+                &self,
+                _source: &str,
+                _document_path: Option<&Path>,
+            ) -> Option<Arc<RenderImage>> {
+                Some(frame(300, 160))
+            }
+        }
+
+        for target in ["$a$ $b$ $c$ $d$", "![a](a.png) ![b](b.png)"] {
+            let (source, line) = rich_estimation_fixture(target);
+            let mut app = TestAppContext::single();
+            let (view, cx) = app.add_window_view(Editor::new);
+            cx.simulate_resize(size(px(600.), px(440.)));
+            cx.update_window_entity(&view, |editor, window, cx| {
+                window.activate_window();
+                editor.set_media_provider(Media, cx);
+                editor.load(source.clone(), window, cx);
+                editor.set_mode(Mode::Rich, window, cx);
+            });
+            draw(cx);
+            let estimated = view.read_with(&cx.cx, |editor, _| {
+                editor
+                    .native_blocks
+                    .layout()
+                    .height_of_line(line)
+                    .unwrap_or(0.)
+            });
+            let mut painted = 0.;
+            for _ in 0..5 {
+                cx.update_window_entity(&view, |editor, _window, _cx| {
+                    if let Some(top) = editor.native_top_of_line(line) {
+                        editor.scroll_y = top;
+                    }
+                });
+                draw(cx);
+                painted = view.read_with(&cx.cx, |editor, _| {
+                    editor
+                        .last_rows
+                        .iter()
+                        .find(|row| row.line == line)
+                        .map_or(0., |row| row.height)
+                });
+                if painted > 0. {
+                    break;
+                }
+            }
+            assert!(painted > 0., "{target}: media line must paint");
+            assert!(
+                estimated + 0.5 >= painted,
+                "{target}: provisional height {estimated} must cover painted {painted}"
+            );
+            let (laid_out, row_height) = cx.update_window_entity(&view, |editor, _, _| {
+                (
+                    editor.native_height_of_line(line),
+                    editor.row_height.max(1.),
+                )
+            });
+            assert!(
+                (laid_out - painted).abs() < 0.5,
+                "{target}: paint feedback must replace the estimate (layout {laid_out}, painted {painted})"
+            );
+            assert!(
+                estimated - painted <= row_height * 8.,
+                "{target}: resolved media must not keep a gross overestimate ({estimated} vs {painted})"
+            );
+            let rebuilds = view.read_with(&cx.cx, |editor, _| {
+                editor.native_blocks.full_layout_rebuilds()
+            });
+            draw(cx);
+            draw(cx);
+            view.read_with(&cx.cx, |editor, _| {
+                assert_eq!(
+                    editor.native_blocks.full_layout_rebuilds(),
+                    rebuilds,
+                    "{target}: a resolved media row must not invalidate the full row map"
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn provisional_rich_estimate_is_an_upper_bound_for_wide_glyphs() {
+        let samples = [
+            "W".repeat(800),
+            "M".repeat(800),
+            "@".repeat(800),
+            "wide W M @ glyphs ".repeat(300),
+            "中文段落".repeat(400),
+        ];
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.update_window_entity(&view, |editor, window, _| {
+            let width = 420.;
+            let size = editor.typography.size.max(1.);
+            for sample in &samples {
+                let doc = LineDoc::new(sample);
+                let blocks = blocks::BlockIndex::new(sample);
+                let estimated = if sample.trim().is_empty() {
+                    preliminary_wrap_rows(sample, size, width, false)
+                } else {
+                    SourceRows::estimate_rich_line_preliminary(&doc, &blocks, 0, width, size)
+                };
+                let painted =
+                    visual_row_count(window, &editor.native_font, size, sample, width);
+                assert!(
+                    estimated >= painted,
+                    "provisional estimate {estimated} must not undershoot {painted} painted rows for {}",
+                    &sample[..sample.len().min(32)]
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn source_estimates_offscreen_wrapped_line_height() {
+        let long_text = "source soft wrap estimation 中文段落 tail ".repeat(40);
+        let mut source = String::new();
+        for index in 0..80 {
+            source.push_str(&format!("filler {index}\n"));
+        }
+        let long_line = source.matches('\n').count();
+        source.push_str(&long_text);
+        source.push('\n');
+        for index in 0..80 {
+            source.push_str(&format!("tail {index}\n"));
+        }
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.simulate_resize(size(px(600.), px(440.)));
+        cx.update_window_entity(&view, |editor, window, cx| {
+            window.activate_window();
+            editor.load(source.clone(), window, cx);
+            editor.set_mode(Mode::Source, window, cx);
+        });
+        draw(cx);
+
+        let (height, row_height, top, content_height, width, font_size) =
+            cx.update_window_entity(&view, |editor, _, _| {
+                (
+                    editor.native_height_of_line(long_line),
+                    editor.row_height.max(1.),
+                    editor.native_top_of_line(long_line).unwrap(),
+                    editor.native_content_height(),
+                    editor.content_metrics(editor.last_text_bounds.unwrap()).1,
+                    editor.typography.size,
+                )
+            });
+        let wrap_rows = cx.update(|window, _| {
+            visual_row_count(window, &mono_font(), font_size, &long_text, width)
+        });
+        assert!(wrap_rows > 3, "fixture must wrap several rows");
+        assert!(
+            height >= row_height * wrap_rows as f32 * 0.8,
+            "offscreen Source line estimate {height} must cover {wrap_rows} rows"
+        );
+        assert!(height > row_height);
+        assert!(
+            content_height >= top + row_height * wrap_rows as f32 * 0.8,
+            "content height {content_height} must include the estimated extra below {top}"
+        );
+        assert!(
+            view.read_with(&cx.cx, |editor, _| !editor.last_rows.is_empty()),
+            "source paint must render visible rows"
+        );
+    }
+
+    fn anchor_fixture() -> (String, usize) {
+        let paragraph = "anchor paragraph with many soft wrapped words 中文 ".repeat(24);
+        let mut source = String::from("# Anchor\n\n");
+        let anchor_line = 2;
+        source.push_str(&paragraph);
+        source.push_str("\n\n");
+        for index in 0..200 {
+            source.push_str(&format!("tail {index}\n"));
+        }
+        (source, anchor_line)
+    }
+
+    fn capture_anchor(
+        view: &Entity<Editor>,
+        cx: &mut gpui::VisualTestContext,
+        line: usize,
+        intra: f32,
+    ) -> ViewportAnchor {
+        cx.update_window_entity(view, |editor, _, cx| {
+            let top = editor.native_top_of_line(line).unwrap();
+            let height = editor.native_height_of_line(line).max(1.);
+            editor.scroll_y = top + intra * height;
+            editor.viewport_anchor(cx)
+        })
+    }
+
+    #[test]
+    fn rich_width_resize_keeps_the_intra_row_anchor() {
+        let (source, anchor_line) = anchor_fixture();
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.simulate_resize(size(px(640.), px(440.)));
+        cx.update_window_entity(&view, |editor, window, cx| {
+            window.activate_window();
+            editor.load(source.clone(), window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+        });
+        draw(cx);
+        draw(cx);
+        let before = capture_anchor(&view, cx, anchor_line, 0.45);
+        assert_eq!(before.source_line, anchor_line);
+
+        cx.simulate_resize(size(px(420.), px(440.)));
+        draw(cx);
+        draw(cx);
+        let after = cx.update_window_entity(&view, |editor, _, cx| editor.viewport_anchor(cx));
+        assert_eq!(after.source_line, before.source_line);
+        assert!(
+            (after.intra_row - before.intra_row).abs() <= 0.1,
+            "resize must keep the intra-row fraction: before {before:?}, after {after:?}"
+        );
+    }
+
+    #[test]
+    fn rich_font_size_change_keeps_the_intra_row_anchor() {
+        let (source, anchor_line) = anchor_fixture();
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.simulate_resize(size(px(600.), px(440.)));
+        cx.update_window_entity(&view, |editor, window, cx| {
+            window.activate_window();
+            editor.load(source.clone(), window, cx);
+            editor.set_mode(Mode::Rich, window, cx);
+        });
+        draw(cx);
+        draw(cx);
+        let before = capture_anchor(&view, cx, anchor_line, 0.4);
+
+        cx.update_window_entity(&view, |editor, _, cx| {
+            editor.set_typography(20., Typography::default().content_width, cx);
+        });
+        draw(cx);
+        draw(cx);
+        let after = cx.update_window_entity(&view, |editor, _, cx| editor.viewport_anchor(cx));
+        assert_eq!(after.source_line, before.source_line);
+        assert!(
+            (after.intra_row - before.intra_row).abs() <= 0.1,
+            "font size change must keep the intra-row fraction: before {before:?}, after {after:?}"
+        );
+    }
+
+    #[test]
+    fn source_fold_reestimates_hidden_long_line_height() {
+        let long_text = "folded soft wrap estimation 中文段落 tail ".repeat(40);
+        let source = format!("# Folded\n\n{long_text}\n\nbody\n");
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(Editor::new);
+        cx.simulate_resize(size(px(600.), px(440.)));
+        cx.update_window_entity(&view, |editor, window, cx| {
+            window.activate_window();
+            editor.load(source.clone(), window, cx);
+            editor.set_mode(Mode::Source, window, cx);
+        });
+        draw(cx);
+        let (unfolded_height, row_height, wrap_rows, width, font_size) =
+            cx.update_window_entity(&view, |editor, _, _| {
+                (
+                    editor.native_content_height(),
+                    editor.row_height.max(1.),
+                    editor.native_height_of_line(2) / editor.row_height.max(1.),
+                    editor.content_metrics(editor.last_text_bounds.unwrap()).1,
+                    editor.typography.size,
+                )
+            });
+        let expected_rows = cx.update(|window, _| {
+            visual_row_count(window, &mono_font(), font_size, &long_text, width)
+        });
+        assert!(expected_rows > 3);
+        assert!((wrap_rows - expected_rows as f32).abs() < 0.5);
+        assert!(cx.update_window_entity(&view, |editor, window, cx| {
+            editor.toggle_heading_fold(0, window, cx)
+        }));
+        draw(cx);
+        let folded_height =
+            cx.update_window_entity(&view, |editor, _, _| editor.native_content_height());
+        assert!(
+            unfolded_height - folded_height >= row_height * expected_rows as f32 * 0.8,
+            "folding must remove the estimated long line: {} -> {}",
+            unfolded_height,
+            folded_height
+        );
+
+        cx.update_window_entity(&view, |editor, window, cx| {
+            assert!(editor.toggle_heading_fold(0, window, cx));
+        });
+        draw(cx);
+        let restored =
+            cx.update_window_entity(&view, |editor, _, _| editor.native_content_height());
+        assert!(
+            (restored - unfolded_height).abs() < 0.5,
+            "unfolding must restore the same estimated height: {restored} vs {unfolded_height}"
         );
     }
 }

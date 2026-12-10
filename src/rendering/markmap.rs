@@ -384,8 +384,10 @@ fn render_svg(map: &Map, theme: AssetTheme) -> io::Result<String> {
         for (line_index, line) in label.iter().enumerate() {
             push_text(
                 &mut svg,
-                layout.x + layout.width / 2.0,
-                first_y + line_index as f32 * line_height,
+                (
+                    layout.x + layout.width / 2.0,
+                    first_y + line_index as f32 * line_height,
+                ),
                 font,
                 text,
                 if is_root { Some("600") } else { None },

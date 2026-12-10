@@ -1,10 +1,13 @@
 from __future__ import annotations
 
-import importlib.util
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from lib.checker import load_module
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "check-full-integration.py"
@@ -22,12 +25,7 @@ gpui = "0.1"
 
 
 def load_qa_module():
-    spec = importlib.util.spec_from_file_location("inkling_qa_integration_identity", SCRIPT)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
+    return load_module("inkling_qa_integration_identity", SCRIPT)
 
 
 class EditorHarnessIdentityTests(unittest.TestCase):

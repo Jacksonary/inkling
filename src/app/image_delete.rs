@@ -495,7 +495,18 @@ impl Inkling {
         }
         let id = tab.id;
         self.image_restores_inflight += 1;
+        let restore_note = note.clone();
         let restore = cx.background_spawn(async move {
+            // Recovery writes into the same `<note>.assets` directory as
+            // imports; hold the per-directory lock so a concurrent import's
+            // created diff cannot claim this restored file.
+            let asset_dir = restore_note
+                .parent()
+                .map(|parent| parent.join(assets::asset_directory_name(&restore_note)));
+            let dir_lock = asset_dir.as_deref().map(super::image_import_dir_lock);
+            let _guard = dir_lock
+                .as_ref()
+                .map(|lock| lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
             images
                 .into_iter()
                 .filter_map(|mut image| image.restore().err().map(|error| (image, error)))
@@ -690,7 +701,7 @@ fn check_other_notes(root: PathBuf, note: &Path, assets: &mut BTreeSet<PathBuf>)
     Ok(())
 }
 
-fn has_reference(note: &Path, text: &str, asset: &Path) -> bool {
+pub(super) fn has_reference(note: &Path, text: &str, asset: &Path) -> bool {
     scan_reference_sources(text, |source| {
         visit_local_paths(note, source, |path| path == asset)
     })

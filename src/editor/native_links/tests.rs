@@ -30,7 +30,7 @@ fn open<'a>(
     }
 
     app.update(super::super::bind_keys);
-    let (view, cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
+    let (view, cx) = app.add_window_view(Editor::new);
     cx.simulate_resize(size(px(width), px(height)));
     let events: Events = Rc::default();
     let captured = events.clone();
@@ -44,7 +44,6 @@ fn open<'a>(
                 cx,
             );
         }
-        editor.force_native_rich = true;
         editor.set_mode(Mode::Rich, window, cx);
         editor.focus(window, cx);
         assert_eq!(editor.rich_surface(), Some(RichSurface::Native));

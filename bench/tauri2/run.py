@@ -18,7 +18,10 @@ def command(stack, mode, note):
     if stack == "tauri":
         return [ROOT / "target/tauri2/release/inkling-tauri-benchmark", mode, note]
     if mode == "grid":
-        return [ROOT / "target/release/inkling", "--table-bench", note]
+        raise ValueError(
+            "grid mode is only available with --stack tauri; the Native "
+            "--table-bench CLI was removed"
+        )
     app = ROOT / "target/macos/Inkling.app/Contents/MacOS/Inkling"
     return [app, "--probe" if mode == "rich" else "--probe-source", note]
 
@@ -68,6 +71,10 @@ def main():
     args = parser.parse_args()
     if args.runs < 1 or args.timeout < 1:
         parser.error("--runs and --timeout must be positive")
+    if args.stack == "gpui" and args.mode == "grid":
+        parser.error(
+            "--mode grid requires --stack tauri; the Native --table-bench CLI was removed"
+        )
     stacks = ("gpui", "tauri") if args.stack == "both" else (args.stack,)
     modes = {"both": ("source", "rich"), "all": ("source", "live", "rich")}.get(args.mode, (args.mode,))
     notes = args.notes or [ROOT / "target/trial-notes" / name for name in DEFAULT_NOTES]
@@ -75,7 +82,10 @@ def main():
     for note in notes:
         for mode in modes:
             for stack in stacks:
-                if stack == "gpui" and mode == "live":
+                if stack == "gpui" and mode in ("live", "grid"):
+                    # Neither mode has a GPUI entry point: `live` is Tauri-only,
+                    # and the Native grid benchmark used the removed
+                    # `--table-bench` CLI.
                     continue
                 trials = []
                 for _ in range(args.runs):

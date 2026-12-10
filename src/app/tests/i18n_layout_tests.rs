@@ -17,13 +17,7 @@ fn assert_inside(inner: Bounds<Pixels>, outer: Bounds<Pixels>, label: &str) {
 
 #[test]
 fn narrow_command_palette_and_settings_keep_bilingual_language_hit_targets() {
-    let _env_lock = app_data_dir_guard();
-    let data_dir = tempfile::tempdir().unwrap();
-    let previous_data_dir = std::env::var_os("INKLING_DATA_DIR");
-    unsafe {
-        std::env::set_var("INKLING_DATA_DIR", data_dir.path());
-    }
-    let _restore_env = RestoreAppDataDir(previous_data_dir);
+    let _data_dir = ScopedDataDir::new();
 
     let narrow = size(px(520.), px(360.));
     for (
@@ -55,14 +49,16 @@ fn narrow_command_palette_and_settings_keep_bilingual_language_hit_targets() {
         ),
     ] {
         i18n::with_lang(lang, || {
-            let mut test_app = TestAppContext::single();
-            test_app.update(bind_keys);
-            assert_eq!(
-                test_app.update(|cx| window_options(cx).window_min_size),
-                Some(size(px(440.), px(340.)))
-            );
-
-            let (view, mut cx) = test_app.add_window_view(|window, cx| Inkling::new(window, cx));
+            let shell = TestShell::with_bindings_and_setup(|test_app| {
+                assert_eq!(
+                    test_app.update(
+                        |cx| window_options(cx, &mut StartupState::default()).window_min_size
+                    ),
+                    Some(size(px(440.), px(340.)))
+                );
+            });
+            let view = shell.view.clone();
+            let mut cx = shell.cx();
             cx.simulate_resize(narrow);
             cx.dispatch_action(OpenCommandPalette);
             settle_app(&mut cx);

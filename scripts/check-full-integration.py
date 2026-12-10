@@ -26,7 +26,8 @@ network re-resolution:
 Optional probes:
   --exports-only
            verify the full CLI HTML/PDF/Mermaid export suite against the
-           existing release binary; implies --no-build and skips fixture,
+           existing release binary; implies --no-build, fails if that binary
+           is missing or older than the product sources, and skips fixture,
            harness, performance, parity, and GUI probes
   --perf   run the release-profile disposable GPUI editor/performance harness
   --smoke  run the real `inkling --smoke-test` GUI self-check
@@ -43,6 +44,7 @@ import argparse
 import base64
 import hashlib
 import html as html_lib
+import json
 import os
 import platform
 import re
@@ -58,6 +60,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from dist_common import source_manifest_sha256  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent.parent
 TESTS = ROOT / "tests" / "qa"
 EDITOR_HARNESS = TESTS / "editor-harness"
@@ -66,8 +72,54 @@ RENDERING_HARNESS = TESTS / "rendering-harness"
 WORKSPACE_HARNESS = TESTS / "workspace-harness"
 FINDINGS = ROOT / "target" / "parity" / "qa-findings.md"
 CARGO_HOME = Path(os.environ.get("INKLING_QA_CARGO_HOME", ROOT / "target" / "cargo-home"))
-CARGO_TARGET = Path(os.environ.get("INKLING_QA_CARGO_TARGET", ROOT / "target"))
-BINARY = CARGO_TARGET / "release" / ("inkling.exe" if os.name == "nt" else "inkling")
+
+
+def resolve_cargo_target(
+    environ: dict[str, str] | None = None, root: Path | None = None
+) -> Path:
+    """Resolve the Cargo target directory this run must inspect.
+
+    Priority is deliberate: the QA-specific override wins, then the standard
+    ``CARGO_TARGET_DIR`` a developer or CI may have configured, then
+    ``<root>/target``. A relative value is resolved against the repository
+    root, which is also the working directory passed to every Cargo command.
+    """
+
+    environ = os.environ if environ is None else environ
+    root = ROOT if root is None else root
+    configured = environ.get("INKLING_QA_CARGO_TARGET")
+    if configured is None:
+        configured = environ.get("CARGO_TARGET_DIR")
+    path = Path(configured).expanduser() if configured else Path("target")
+    return path if path.is_absolute() else root / path
+
+
+CARGO_TARGET = resolve_cargo_target()
+
+
+def resolve_cargo_binary(
+    environ: dict[str, str] | None = None, root: Path | None = None
+) -> Path:
+    """Resolve the release executable Cargo produces for this environment.
+
+    Cargo writes a cross-compiled artifact under ``<target-dir>/<triple>/
+    release`` when ``CARGO_BUILD_TARGET`` is set. The three bundle scripts use
+    the same layout, so the exports-only freshness gate and identity recorder
+    must inspect the binary that was actually built instead of the host
+    ``release`` path.
+    """
+
+    environ = os.environ if environ is None else environ
+    target = resolve_cargo_target(environ, root)
+    build_target = environ.get("CARGO_BUILD_TARGET", "").strip()
+    if build_target:
+        target = target / build_target
+    return target / "release" / ("inkling.exe" if os.name == "nt" else "inkling")
+
+
+BINARY = resolve_cargo_binary()
+BUILD_IDENTITY_SUFFIX = ".build-identity.json"
+BUILD_IDENTITY_SCHEMA = "inkling-build-identity/v1"
 COMPILED_PROFILE_RE = re.compile(
     rb"INKLING_COMPILED_PROFILE_V1;profile=([A-Za-z0-9_-]+)"
     rb";opt_level=([A-Za-z0-9._-]+);debug=([A-Za-z]+)"
@@ -162,6 +214,91 @@ class Result:
 
 def read_source(relative: str) -> str:
     return (ROOT / relative).read_text(encoding="utf-8")
+
+
+def rust_function_body(source: str, signature: str) -> str | None:
+    """Return a Rust function body by matching the outer braces.
+
+    ``signature`` ends at the opening parenthesis, for example
+    ``"fn selection_range("``. Braces inside strings, char literals, and
+    comments are ignored so a future refactor cannot silently widen the slice.
+    Returns ``None`` when the signature is absent or the braces do not balance.
+    """
+    start = source.find(signature)
+    if start < 0:
+        return None
+    opening = source.find("{", start + len(signature))
+    if opening < 0:
+        return None
+    depth = 0
+    index = opening
+    state = "code"
+    block_depth = 0
+    while index < len(source):
+        char = source[index]
+        following = source[index + 1] if index + 1 < len(source) else ""
+        if state == "code":
+            if char == "/" and following == "/":
+                state = "line-comment"
+                index += 2
+                continue
+            if char == "/" and following == "*":
+                state = "block-comment"
+                block_depth = 1
+                index += 2
+                continue
+            if char == '"':
+                state = "string"
+                index += 1
+                continue
+            if char == "'":
+                # Only treat an apostrophe as a char literal when it closes
+                # soon; otherwise it is a lifetime or loop label.
+                if following == "\\":
+                    end = index + 2
+                    while end < len(source) and source[end] not in "'\n":
+                        end += 1
+                    if end < len(source) and source[end] == "'":
+                        index = end + 1
+                        continue
+                elif index + 2 < len(source) and source[index + 2] == "'":
+                    index += 3
+                    continue
+                index += 1
+                continue
+            if char == "{":
+                depth += 1
+            elif char == "}":
+                depth -= 1
+                if depth == 0:
+                    return source[opening + 1 : index]
+            index += 1
+        elif state == "line-comment":
+            if char == "\n":
+                state = "code"
+            index += 1
+        elif state == "block-comment":
+            if char == "/" and following == "*":
+                block_depth += 1
+                index += 2
+                continue
+            if char == "*" and following == "/":
+                block_depth -= 1
+                index += 2
+                if block_depth == 0:
+                    state = "code"
+                continue
+            index += 1
+        elif state == "string":
+            if char == "\\":
+                index += 2
+                continue
+            if char == '"':
+                state = "code"
+            index += 1
+        else:  # pragma: no cover - defensive; the state machine is closed above
+            return None
+    return None
 
 
 def parse_manifest(cargo: str) -> tuple[dict[str, object] | None, str]:
@@ -498,19 +635,30 @@ def static_checks() -> list[Result]:
         )
     )
 
-    # Root and CLI behavior checks are listed in tests/qa/README.md. This
-    # source check remains until a formatting test exercises the fallback.
-    _, selection_method, selection_body = read_source("src/editor.rs").partition("pub fn selection_range(")
-    selection_fn = selection_body.partition("pub fn replace_bytes(")[0]
-    selection_fallback = selection_method and "rich_selection_fallback" in selection_fn
+    # Root and CLI behavior checks are listed in tests/qa/README.md. Native Rich
+    # edits the same exact source buffer as Source, so selection_range must
+    # resolve through active_source_range(). Parse the exact function body by
+    # matching braces instead of slicing up to the next function, which kept
+    # the check fragile if that neighbor was renamed, removed, or reordered.
+    editor_source = read_source("src/editor.rs")
+    selection_fn = rust_function_body(editor_source, "fn selection_range(")
+    selection_source = (
+        selection_fn is not None
+        and "active_source_range()" in selection_fn
+        and "navigation_selection" not in selection_fn
+    )
+    if selection_fn is None:
+        selection_detail = "could not parse the selection_range function body"
+    elif selection_source:
+        selection_detail = "selection_range resolves through active_source_range()"
+    else:
+        selection_detail = "selection_range no longer resolves through active_source_range()"
     results.append(
         Result(
-            "PASS" if selection_fallback else "FAIL",
+            "PASS" if selection_source else "FAIL",
             "P0",
-            "Rich selection exposes a source fallback (static)",
-            "selection_range references the fallback; formatting after a lossy Zorite selection still needs a behavior test"
-            if selection_fallback
-            else "selection_range no longer exposes the source selection fallback",
+            "Rich selection maps to the active source range (static)",
+            selection_detail,
         )
     )
 
@@ -544,13 +692,40 @@ def pure_table_source() -> tuple[str | None, str]:
         source,
     )
     source, exports = re.subn(
-        r'#\[allow\(unused_imports\)\]\s*\npub use native::\{[^}]*\};\s*\n',
+        r'(?:#\[allow\(unused_imports\)\]\s*\n)?pub use native::\{[^}]*\};\s*\n',
         "",
         source,
     )
     if native != 1 or exports != 1:
         return None, "src/tables.rs layout changed; could not isolate the pure table model"
     return source, ""
+
+
+TABLE_ACCEPTANCE = "pure table source patches"
+TABLE_LOCK_ATTEMPTS = 3
+TABLE_LOCK_RETRY_DELAY_SECONDS = 15.0
+
+
+def cargo_lock_busy(proc: subprocess.CompletedProcess[str]) -> bool:
+    return proc.returncode == 124 and "Blocking waiting for file lock" in proc.stdout
+
+
+def enforce_table_acceptance(results: list[Result]) -> list[Result]:
+    """Table acceptance is a hard gate: a SKIP must never read as a pass."""
+    enforced: list[Result] = []
+    for result in results:
+        if result.name == TABLE_ACCEPTANCE and result.status == "SKIP":
+            enforced.append(
+                Result(
+                    "FAIL",
+                    "P0",
+                    TABLE_ACCEPTANCE,
+                    f"table acceptance was skipped: {result.detail}".strip(),
+                )
+            )
+        else:
+            enforced.append(result)
+    return enforced
 
 
 def table_checks(work: Path, timeout: int) -> list[Result]:
@@ -578,33 +753,40 @@ def table_checks(work: Path, timeout: int) -> list[Result]:
             )
         ]
 
-    proc, note = cargo_run(
-        [
-            "test",
-            "--release",
-            "--manifest-path",
-            str(crate / "Cargo.toml"),
-            "--test",
-            "acceptance",
-            "--no-fail-fast",
-        ],
-        timeout=timeout,
-        target_dir=work / "table-target",
-    )
-    if proc.returncode == 124 and "Blocking waiting for file lock" in proc.stdout:
+    command = [
+        "test",
+        "--release",
+        "--manifest-path",
+        str(crate / "Cargo.toml"),
+        "--test",
+        "acceptance",
+        "--no-fail-fast",
+    ]
+    attempts = 0
+    while True:
+        attempts += 1
+        proc, note = cargo_run(command, timeout=timeout, target_dir=work / "table-target")
+        if not cargo_lock_busy(proc) or attempts >= TABLE_LOCK_ATTEMPTS:
+            break
+        time.sleep(TABLE_LOCK_RETRY_DELAY_SECONDS)
+    if cargo_lock_busy(proc):
         return [
             Result(
-                "SKIP",
-                "P1",
-                "pure table source patches",
-                "Cargo target lock was busy for the whole timeout; rerun when builds settle",
+                "FAIL",
+                "P0",
+                TABLE_ACCEPTANCE,
+                f"Cargo target lock stayed busy after {attempts} attempts; table "
+                "acceptance did not run and cannot be treated as a pass.\n"
+                + last_lines(proc.stdout, 16),
             )
         ]
     detail = "table source probes passed" if proc.returncode == 0 else last_lines(proc.stdout, 16)
+    if attempts > 1:
+        detail += f"\ncargo target lock released after {attempts} attempts"
     detail += f"\n{lock_note}"
     if note:
         detail += f"\n{note}"
-    return [Result("PASS" if proc.returncode == 0 else "FAIL", "P0", "pure table source patches", detail)]
+    return [Result("PASS" if proc.returncode == 0 else "FAIL", "P0", TABLE_ACCEPTANCE, detail)]
 
 
 def syntax_checks(work: Path, timeout: int) -> list[Result]:
@@ -678,6 +860,7 @@ def workspace_checks(work: Path, timeout: int) -> list[Result]:
     for module in ("assets.rs", "document.rs", "durability.rs", "i18n.rs"):
         shutil.copy2(ROOT / "src" / module, crate / "src" / module)
     shutil.copytree(ROOT / "src" / "workspace", crate / "src" / "workspace")
+    shutil.copytree(ROOT / "src" / "platform", crate / "src" / "platform")
     lock_proc, lock_note = prepare_root_pinned_harness_lock(crate, timeout=timeout)
     if lock_proc.returncode != 0:
         return [
@@ -1101,11 +1284,63 @@ def pdf_images(objects: dict[int, bytes]) -> list[dict[str, object]]:
     return images
 
 
+def pdf_smask_reference(body: bytes) -> int | None:
+    match = re.search(rb"/SMask\s+(\d+)\s+\d+\s+R\b", body)
+    return int(match.group(1)) if match else None
+
+
+def pdf_image_alpha(
+    objects: dict[int, bytes],
+    body: bytes,
+    width: int,
+    height: int,
+) -> bytes | None:
+    """Decode the DeviceGray /SMask that carries an image's alpha channel."""
+    mask_id = pdf_smask_reference(body)
+    if mask_id is None:
+        return None
+    mask_body = objects.get(mask_id)
+    if mask_body is None:
+        raise ValueError(f"/SMask {mask_id} 0 R does not resolve to an object")
+    if not re.search(rb"/Subtype\s*/Image\b", mask_body):
+        raise ValueError(f"/SMask {mask_id} 0 R is not an image XObject")
+    if not re.search(rb"/ColorSpace\s*/DeviceGray\b", mask_body):
+        raise ValueError(f"/SMask {mask_id} 0 R is not DeviceGray")
+    alpha = pdf_stream(mask_body)
+    if alpha is None:
+        raise ValueError(f"/SMask {mask_id} 0 R has no decodable stream")
+    expected = width * height
+    if len(alpha) != expected:
+        raise ValueError(f"alpha length {len(alpha)} does not match {width}x{height}")
+    return alpha
+
+
+def composite_rgb_on_white(rgb: bytes, alpha: bytes) -> bytes:
+    """Composite DeviceRGB bytes over white using a DeviceGray alpha mask.
+
+    Transparent pixels carry RGB=(0, 0, 0) in the export, so the raw raster
+    looks black even though the rendered background is white. The PDF viewer
+    applies ``c = m*c + (1-m)*255``; the probe must do the same before judging
+    the visible image structure.
+    """
+    if len(alpha) * 3 != len(rgb):
+        raise ValueError(f"alpha length {len(alpha)} does not match RGB length {len(rgb)}")
+    composited = bytearray(len(rgb))
+    for pixel_index, mask in enumerate(alpha):
+        base = pixel_index * 3
+        for channel in range(3):
+            color = rgb[base + channel]
+            composited[base + channel] = (mask * color + (255 - mask) * 255 + 127) // 255
+    return bytes(composited)
+
+
 def pdf_rgb_image_data(objects: dict[int, bytes]) -> list[dict[str, object]]:
     """Return base DeviceRGB image XObjects and their decoded pixel buffers.
 
-    Alpha masks are separate DeviceGray XObjects and are intentionally skipped;
-    one base image per Mermaid fence proves the PDF's visible raster object.
+    Each DeviceRGB image may reference a separate DeviceGray /SMask holding the
+    alpha channel. The mask is decoded alongside the RGB stream so the caller
+    can composite the visible image. Gray mask objects are not returned as base
+    images; one base image per Mermaid fence proves the PDF's visible raster.
     """
     images: list[dict[str, object]] = []
     for object_id, body in objects.items():
@@ -1119,22 +1354,32 @@ def pdf_rgb_image_data(objects: dict[int, bytes]) -> list[dict[str, object]]:
             continue
         width, height = int(width_match.group(1)), int(height_match.group(1))
         rgb = pdf_stream(body)
-        if rgb is not None:
-            images.append(
-                {
-                    "object": object_id,
-                    "width": width,
-                    "height": height,
-                    "rgb": rgb,
-                }
-            )
+        if rgb is None:
+            continue
+        alpha = pdf_image_alpha(objects, body, width, height)
+        images.append(
+            {
+                "object": object_id,
+                "width": width,
+                "height": height,
+                "rgb": rgb,
+                "alpha": alpha,
+            }
+        )
     return images
 
 
-def rgb_image_structure(width: int, height: int, rgb: bytes) -> dict[str, object]:
+def rgb_image_structure(
+    width: int,
+    height: int,
+    rgb: bytes,
+    alpha: bytes | None = None,
+) -> dict[str, object]:
     expected = width * height * 3
     if width <= 0 or height <= 0 or len(rgb) != expected:
         raise ValueError(f"RGB length {len(rgb)} does not match {width}x{height}x3")
+    if alpha is not None:
+        rgb = composite_rgb_on_white(rgb, alpha)
     sampled = min(width * height, 12_000)
     step = max(1, width * height // sampled)
     colors: set[bytes] = set()
@@ -1903,14 +2148,24 @@ def mermaid_cli_checks(work: Path, timeout: int) -> list[Result]:
         if pdf.is_file():
             data = pdf.read_bytes()
             objects = pdf_objects(data)
-            images = pdf_rgb_image_data(objects)
+            try:
+                images = pdf_rgb_image_data(objects)
+            except ValueError as error:
+                problems.append(f"PDF raster image is malformed: {error}")
+                images = []
             if len(images) != 1:
                 problems.append(f"PDF RGB image count={len(images)}, expected 1")
             else:
                 image = images[0]
                 width, height, rgb = int(image["width"]), int(image["height"]), bytes(image["rgb"])
+                alpha = image["alpha"]
                 try:
-                    structure = rgb_image_structure(width, height, rgb)
+                    structure = rgb_image_structure(
+                        width,
+                        height,
+                        rgb,
+                        None if alpha is None else bytes(alpha),
+                    )
                 except ValueError as error:
                     problems.append(f"PDF raster image is malformed: {error}")
                 else:
@@ -2183,6 +2438,7 @@ def prepare_editor_harness(
     shutil.copy2(ROOT / "src" / "editor.rs", crate / "src" / "editor.rs")
     for module in (
         "assets.rs",
+        "diagnostics.rs",
         "document.rs",
         "durability.rs",
         "i18n.rs",
@@ -2191,11 +2447,7 @@ def prepare_editor_harness(
     ):
         shutil.copy2(ROOT / "src" / module, crate / "src" / module)
     shutil.copytree(ROOT / "src" / "rendering", crate / "src" / "rendering")
-    shutil.copytree(
-        ROOT / "vendor" / "zorite-editor",
-        crate / "vendor" / "zorite-editor",
-        ignore=shutil.ignore_patterns("target", "Cargo.lock"),
-    )
+    shutil.copytree(ROOT / "src" / "platform", crate / "src" / "platform")
     editor_dir = ROOT / "src" / "editor"
     if editor_dir.is_dir():
         shutil.copytree(editor_dir, crate / "src" / "editor")
@@ -2248,13 +2500,21 @@ PERF_BYTE_RANGES = {
     "rich_native_5MiB": (5 << 20, (5 << 20) + 512),
     "source_10MiB": (10 << 20, 11 << 20),
 }
-# Older source probes reported p95 without restating the edit budget. Rich
-# probes have always named their budget, so keep that requirement there.
-PERF_LEGACY_BUDGETLESS_PROBES = {"source_10MiB"}
 # The 5 MiB probe separately accounts for the first ATX-demoting keystroke and
 # the steady-state keystrokes that follow it. Both are product targets.
 PERF_FIRST_KEY_EXPECTATIONS = {
     "rich_native_5MiB": ("5 MiB Native Rich 首键性能", 50.0),
+}
+# Product targets above are reported as GAP, not FAIL, because hosted runners
+# are noisy. A gross regression must still fail, so the 5 MiB class also has
+# deliberately wide hard ceilings. Local baselines are about 23 ms first_key
+# and 3 ms edit p95; these ceilings are 10-100x that baseline and match the
+# hard assertions in tests/qa/editor-harness/tests/rich_perf.rs.
+PERF_REGRESSION_CEILINGS = {
+    "rich_native_5MiB": {
+        "first_key_ms": 500.0,
+        "edit_p95_ms": 300.0,
+    },
 }
 # The structural-newline class is a first-class product target with the
 # stricter r6-local cold/warm p50/p95/max ceilings of 30/75/120 ms. It must
@@ -2262,6 +2522,15 @@ PERF_FIRST_KEY_EXPECTATIONS = {
 # no new parser run, and every sample taking the local rebase. Any miss is a
 # hard CI failure, never a report-only GAP. Candidate-r4's single 50 ms ceiling
 # is intentionally not defined here so the two budgets cannot disagree.
+#
+# Comparisons are inclusive here (`value > ceiling` fails) and must stay in
+# lockstep with the `<=` assertions in tests/qa/editor-harness/tests/rich_perf.rs:
+# a sample exactly at a ceiling passes in both layers.
+PERF_STRUCTURAL_EDIT_CEILINGS_MS = {
+    "p50": 30.0,
+    "p95": 75.0,
+    "max": 120.0,
+}
 PERF_STRUCTURAL_EDIT_SAMPLES = 48
 PERF_COMMON_REQUIRED_FIELDS = (
     "open_p50_ms",
@@ -2560,6 +2829,14 @@ def perf_problem(parsed: dict[str, dict[str, str]]) -> str:
                 continue
             numeric[field] = number
 
+        for field, ceiling in PERF_REGRESSION_CEILINGS.get(probe, {}).items():
+            value = numeric.get(field)
+            if value is not None and value > ceiling:
+                problems.append(
+                    f"{probe} {field}={value:g} ms exceeds the "
+                    f"{ceiling:g} ms regression ceiling"
+                )
+
         try:
             p95_value = float(values["edit_p95_ms"])
         except (KeyError, ValueError):
@@ -2582,7 +2859,7 @@ def perf_problem(parsed: dict[str, dict[str, str]]) -> str:
                 problems.append(
                     f"{probe} reported budget_ms={reported_budget:g}, expected {budget:g}"
                 )
-        elif probe not in PERF_LEGACY_BUDGETLESS_PROBES:
+        else:
             problems.append(f"{probe} has incomplete p95 or budget metrics")
         if p95_value < 0 or p95_value > 60_000:
             problems.append(f"{probe} has an implausible p95={p95_value:g}")
@@ -2624,17 +2901,20 @@ def perf_problem(parsed: dict[str, dict[str, str]]) -> str:
                         f"{probe} reported {prefix} p50/p95/max out of order: "
                         f"{p50:g}/{p95_value:g}/{maximum:g}"
                     )
-                if maximum > 120.0:
+                if maximum > PERF_STRUCTURAL_EDIT_CEILINGS_MS["max"]:
                     problems.append(
-                        f"{probe} {prefix} edit+draw max={maximum:g} ms exceeds 120 ms"
+                        f"{probe} {prefix} edit+draw max={maximum:g} ms exceeds "
+                        f"{PERF_STRUCTURAL_EDIT_CEILINGS_MS['max']:g} ms"
                     )
-                if p50 > 30.0:
+                if p50 > PERF_STRUCTURAL_EDIT_CEILINGS_MS["p50"]:
                     problems.append(
-                        f"{probe} {prefix} edit+draw p50={p50:g} ms exceeds 30 ms"
+                        f"{probe} {prefix} edit+draw p50={p50:g} ms exceeds "
+                        f"{PERF_STRUCTURAL_EDIT_CEILINGS_MS['p50']:g} ms"
                     )
-                if p95_value > 75.0:
+                if p95_value > PERF_STRUCTURAL_EDIT_CEILINGS_MS["p95"]:
                     problems.append(
-                        f"{probe} {prefix} edit+draw p95={p95_value:g} ms exceeds 75 ms"
+                        f"{probe} {prefix} edit+draw p95={p95_value:g} ms exceeds "
+                        f"{PERF_STRUCTURAL_EDIT_CEILINGS_MS['p95']:g} ms"
                     )
             edit_fields = (
                 "structural_edit_p50_ms",
@@ -2659,17 +2939,20 @@ def perf_problem(parsed: dict[str, dict[str, str]]) -> str:
                         f"{probe} reported structural edit p50/p95/max out of order: "
                         f"{edit_p50:g}/{edit_p95:g}/{edit_max:g}"
                     )
-                if edit_max > 120.0:
+                if edit_max > PERF_STRUCTURAL_EDIT_CEILINGS_MS["max"]:
                     problems.append(
-                        f"{probe} structural edit+draw max={edit_max:g} ms exceeds 120 ms"
+                        f"{probe} structural edit+draw max={edit_max:g} ms exceeds "
+                        f"{PERF_STRUCTURAL_EDIT_CEILINGS_MS['max']:g} ms"
                     )
-                if edit_p50 > 30.0:
+                if edit_p50 > PERF_STRUCTURAL_EDIT_CEILINGS_MS["p50"]:
                     problems.append(
-                        f"{probe} structural edit+draw p50={edit_p50:g} ms exceeds 30 ms"
+                        f"{probe} structural edit+draw p50={edit_p50:g} ms exceeds "
+                        f"{PERF_STRUCTURAL_EDIT_CEILINGS_MS['p50']:g} ms"
                     )
-                if edit_p95 > 75.0:
+                if edit_p95 > PERF_STRUCTURAL_EDIT_CEILINGS_MS["p95"]:
                     problems.append(
-                        f"{probe} structural edit+draw p95={edit_p95:g} ms exceeds 75 ms"
+                        f"{probe} structural edit+draw p95={edit_p95:g} ms exceeds "
+                        f"{PERF_STRUCTURAL_EDIT_CEILINGS_MS['p95']:g} ms"
                     )
             try:
                 ui_parsers = int(values["structural_ui_parser_runs"])
@@ -3729,26 +4012,185 @@ def compiled_profile_check() -> Result:
     )
 
 
-def binary_freshness() -> Result:
+def build_identity_path(binary: Path | None = None) -> Path:
+    binary = BINARY if binary is None else binary
+    return binary.with_name(binary.name + BUILD_IDENTITY_SUFFIX)
+
+
+def source_commit(root: Path | None = None) -> str:
+    root = ROOT if root is None else root
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=root,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "unversioned"
+    commit = proc.stdout.strip()
+    return commit if proc.returncode == 0 and commit else "unversioned"
+
+
+# Examples embedded by non-test code and therefore part of the release binary.
+# This is a whitelist, not a directory scan: `examples/full-demo` and its
+# README/assets are test fixtures read only by `#[cfg(test)]` modules, and an
+# untracked-but-really-built file must still be hashed.
+EXAMPLES_BUILD_INPUTS = ("examples/trial.md",)
+
+
+def examples_build_paths(root: Path | None = None) -> list[Path]:
+    """Return the explicit example files that participate in a release build.
+
+    The previous implementation used ``git ls-files -- examples`` and therefore
+    hashed test-only fixtures that are tracked but never compiled into the
+    release binary. It also skipped a real ``include_str!`` input when that
+    file happened to be untracked while another example was tracked. The
+    allowlist names the build inputs directly.
+    """
+
+    root = ROOT if root is None else root
+    return [
+        root / relative
+        for relative in EXAMPLES_BUILD_INPUTS
+        if (root / relative).is_file() and not (root / relative).is_symlink()
+    ]
+
+
+def examples_sha256(root: Path | None = None) -> str:
+    """Digest the examples that Cargo actually builds into the release binary.
+
+    A filesystem walk also hashes untracked scratch files and test-only
+    fixtures, so a stray local file could make a correct release binary look
+    stale. Only the explicit ``EXAMPLES_BUILD_INPUTS`` allowlist of non-test
+    `include_str!` inputs is hashed; the git index is not consulted.
+    """
+
+    root = ROOT if root is None else root
+    digest = hashlib.sha256()
+    for path in examples_build_paths(root):
+        relative = path.relative_to(root).as_posix()
+        digest.update(relative.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def current_build_identity(root: Path | None = None) -> dict[str, str]:
+    """Identity of the source tree that a release binary must have been built from."""
+    root = ROOT if root is None else root
+    return {
+        "schema": BUILD_IDENTITY_SCHEMA,
+        "commit": source_commit(root),
+        "source_manifest_sha256": source_manifest_sha256(root),
+        "examples_sha256": examples_sha256(root),
+    }
+
+
+def write_build_identity(
+    binary: Path | None = None, root: Path | None = None
+) -> Path:
+    """Record the build identity beside a freshly built binary."""
+    path = build_identity_path(binary)
+    identity = current_build_identity(root)
+    path.write_text(
+        json.dumps(identity, ensure_ascii=False, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+def read_build_identity(path: Path) -> dict[str, str] | None:
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def binary_freshness(*, strict: bool = False) -> Result:
+    """Compare the release binary with the product sources.
+
+    A bare ``--no-build`` run may intentionally reuse an artifact and only
+    skips with a loud detail. ``--exports-only`` is a CI export gate, so a
+    missing or stale binary is a failure there: export evidence must never be
+    produced from an artifact older than the checked-out sources. Timestamps
+    alone cannot identify the sources a binary was built from, so a recorded
+    build identity (commit, source-manifest digest, and examples digest) must
+    also match.
+    """
+
     if not BINARY.is_file():
-        return Result("SKIP", "P1", "release binary freshness", "binary is missing")
+        return Result(
+            "FAIL" if strict else "SKIP",
+            "P1",
+            "release binary freshness",
+            "binary is missing; exports-only requires a freshly built release binary"
+            if strict
+            else "binary is missing",
+        )
+    # Build-affecting inputs, not only Rust modules: build.rs emits the
+    # compiled-profile marker, assets are embedded through include_bytes/
+    # include_str, and src/rendering/html.css is included as a string. Missing
+    # entries are skipped so fixtures and partial checkouts still work.
+    inputs = [
+        ROOT / "Cargo.toml",
+        ROOT / "Cargo.lock",
+        ROOT / "build.rs",
+        ROOT / "rust-toolchain.toml",
+    ]
+    for directory in ("src", "assets"):
+        base = ROOT / directory
+        if base.is_dir():
+            inputs.extend(path for path in base.rglob("*") if path.is_file())
+    # Only tracked/embedded example files are build inputs. A stray untracked
+    # file under examples/ must not make a correct binary look stale.
+    inputs.extend(examples_build_paths(ROOT))
     newest = max(
         [BINARY.stat().st_mtime]
-        + [
-            path.stat().st_mtime
-            for path in [ROOT / "Cargo.toml", ROOT / "Cargo.lock", *(ROOT / "src").rglob("*.rs")]
-            if path.is_file()
-        ]
+        + [path.stat().st_mtime for path in inputs if path.is_file()]
     )
     fresh = BINARY.stat().st_mtime + 1.0 >= newest
-    return Result(
-        "PASS" if fresh else "SKIP",
-        "P1",
-        "release binary freshness",
-        "binary is at least as new as Cargo.toml, Cargo.lock, and src/**/*.rs"
-        if fresh
-        else "binary is older than product sources; rebuild without --no-build before trusting export results",
+    if not fresh:
+        detail = (
+            "binary is older than product sources; exports-only refuses to "
+            "produce export evidence from a stale artifact"
+            if strict
+            else "binary is older than product sources; rebuild without --no-build before trusting export results"
+        )
+        return Result("FAIL" if strict else "SKIP", "P1", "release binary freshness", detail)
+
+    identity_path = build_identity_path(BINARY)
+    recorded = read_build_identity(identity_path)
+    expected = current_build_identity(ROOT)
+    if recorded is None:
+        detail = (
+            f"build identity is missing at {identity_path}; record it immediately "
+            "after building the release binary"
+        )
+        return Result("FAIL" if strict else "SKIP", "P1", "release binary freshness", detail)
+    if recorded != expected:
+        detail = (
+            "binary build identity does not match the checked-out sources "
+            f"(recorded commit={recorded.get('commit')!r}, "
+            f"source={recorded.get('source_manifest_sha256')!r}, "
+            f"examples={recorded.get('examples_sha256')!r}; "
+            f"current commit={expected['commit']!r}, "
+            f"source={expected['source_manifest_sha256']!r}, "
+            f"examples={expected['examples_sha256']!r})"
+        )
+        return Result("FAIL" if strict else "SKIP", "P1", "release binary freshness", detail)
+
+    detail = (
+        "binary is at least as new as Cargo.toml, Cargo.lock, build.rs, "
+        "rust-toolchain.toml, and src/, assets/, examples/ inputs and its "
+        f"build identity matches commit {expected['commit']}"
     )
+    return Result("PASS", "P1", "release binary freshness", detail)
 
 
 def build_release(args: argparse.Namespace) -> tuple[Result, bool]:
@@ -3772,6 +4214,12 @@ def build_release(args: argparse.Namespace) -> tuple[Result, bool]:
         timeout=args.build_timeout,
     )
     detail = "release binary built" if proc.returncode == 0 else last_lines(proc.stdout, 30)
+    if proc.returncode == 0:
+        try:
+            identity_path = write_build_identity(BINARY, ROOT)
+            detail += f"\nbuild identity recorded at {identity_path}"
+        except OSError as error:
+            detail += f"\nbuild identity record failed: {error}"
     if note:
         detail += f"\n{note}"
     return (
@@ -3787,7 +4235,6 @@ def main() -> int:
         action="store_true",
         help="skip the product release build and CLI exports; still run table, syntax, and workspace harnesses",
     )
-    parser.add_argument("--render", action="store_true", help="accepted for compatibility; CLI render checks are default")
     parser.add_argument(
         "--ui",
         "--perf",
@@ -3800,12 +4247,21 @@ def main() -> int:
     parser.add_argument("--strict-parity", action="store_true", help="treat known parity gaps as failures")
     parser.add_argument("--no-build", action="store_true", help="use the existing release binary")
     parser.add_argument(
+        "--record-build-identity",
+        action="store_true",
+        help=(
+            "record the current commit and source-manifest digest beside the "
+            "release binary, then exit; run it immediately after CI builds the "
+            "binary so --exports-only can prove which sources it came from"
+        ),
+    )
+    parser.add_argument(
         "--exports-only",
         action="store_true",
         help=(
             "check the full CLI HTML/PDF/Mermaid export suite against the existing "
-            "release binary; implies --no-build and skips fixture, harness, "
-            "performance, parity, and GUI probes"
+            "release binary; implies --no-build, fails on a missing or stale "
+            "binary, and skips fixture, harness, performance, parity, and GUI probes"
         ),
     )
     parser.add_argument("--keep", action="store_true", help="keep temporary exports and harness artifacts")
@@ -3815,6 +4271,26 @@ def main() -> int:
     parser.add_argument("--perf-timeout", type=int, default=1200, help="GPUI performance probe timeout in seconds")
     parser.add_argument("--smoke-timeout", type=int, default=180, help="GUI smoke timeout in seconds")
     args = parser.parse_args()
+    if args.record_build_identity:
+        if (
+            args.exports_only
+            or args.quick
+            or args.perf
+            or args.smoke
+            or args.all
+            or args.no_build
+        ):
+            parser.error("--record-build-identity cannot be combined with other modes")
+        if not BINARY.is_file():
+            print(f"FAIL release binary is missing at {BINARY}", file=sys.stderr)
+            return 1
+        try:
+            path = write_build_identity(BINARY, ROOT)
+        except (OSError, ValueError) as error:
+            print(f"FAIL could not record build identity: {error}", file=sys.stderr)
+            return 1
+        print(f"Recorded build identity at {path}")
+        return 0
     if args.all:
         args.perf = True
         args.smoke = True
@@ -3841,7 +4317,13 @@ def main() -> int:
                 profile = compiled_profile_check()
                 results.append(profile)
                 binary_ok = binary_ok and profile.status == "PASS"
-            results.append(binary_freshness())
+            freshness = binary_freshness(strict=args.exports_only)
+            results.append(freshness)
+            if args.exports_only:
+                # Exports-only is a release evidence gate: a stale artifact
+                # must stop the export probes instead of producing green
+                # output for sources that were never compiled.
+                binary_ok = binary_ok and freshness.status == "PASS"
 
         results.extend(static_checks())
 
@@ -3856,7 +4338,7 @@ def main() -> int:
             gaps: list[Result] = []
         else:
             results.extend(fixture_checks(args.timeout))
-            results.extend(table_checks(work, args.harness_timeout))
+            results.extend(enforce_table_acceptance(table_checks(work, args.harness_timeout)))
             results.extend(syntax_checks(work, args.harness_timeout))
             results.extend(workspace_checks(work, args.harness_timeout))
 

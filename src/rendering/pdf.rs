@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     io::{self, Cursor, Write},
     path::Path,
 };
@@ -21,7 +21,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use super::{
     AssetFormat, AssetKind, Block, Document, FrontMatter, Inline, REMOTE_IMAGE_OMITTED_EN,
     TokenKind,
-    font::{FontFace, PreparedFont, bitmap_font},
+    font::{FontFace, PreparedFont, bitmap_font, is_cjk_required},
     graphics, html, remote_image_description, remote_image_omitted_label, syntax,
 };
 
@@ -35,6 +35,8 @@ const CONTENT_H: f32 = PAGE_H - MARGIN_TOP - MARGIN_BOTTOM;
 // Preserve room for text even when several kinds of container are nested.
 const MAX_BLOCK_INDENT: f32 = MARGIN_X + CONTENT_W / 2.0;
 const BODY_SIZE: f32 = 10.5;
+/// Table cells use the smallest normal text size, so they bound inline math.
+const TABLE_TEXT_SIZE: f32 = 8.8;
 const PARAGRAPH_GAP: f32 = 3.0;
 const DISPLAY_MATH_PADDING_EM: f32 = 0.35;
 const MAX_DISPLAY_MATH_HEIGHT: f32 = 270.0;
@@ -61,12 +63,25 @@ pub(super) fn render(
 ) -> io::Result<Vec<u8>> {
     let mut used = BTreeSet::new();
     collect_document_chars(document, &mut used);
-    let face = FontFace::discover_for(&used)?;
+    // Preload first: a locally rendered image or diagram replaces its alt text
+    // or source, so those characters are drawable fallback material but are not
+    // mandatory. `used` keeps them for font preparation and fallback.
     let mut images = preload_images(document, base);
+    // Font metrics must be ready before the required-character pass: the
+    // collector measures table columns through the same `sample` rule the
+    // layout uses, so both sides always agree on a cell's real content width.
+    // `used` already lists every document character, so preparation does not
+    // depend on the narrowed set.
+    let face = FontFace::discover_for(&used)?;
+    // Callout labels are generated copy too. Add their glyphs to `used` so font
+    // preparation and fallback patches can draw them, but keep them out of the
+    // required set so a missing label degrades instead of failing the export.
+    // They also stay out of primary discovery, which follows document text.
+    collect_optional_label_chars(&document.blocks, &mut used);
     used.extend(" •—·☑☐0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz?[]".chars());
     if images.omits_remote_images {
-        // Translated export copy is optional when a PDF font cannot display it;
-        // it must not make a document with otherwise supported text fail.
+        // Add the translated export copy so it renders when a CJK face is
+        // available; a missing glyph degrades like any other optional label.
         used.extend(remote_image_omitted_label().chars());
         used.insert(':');
     }
@@ -89,8 +104,32 @@ pub(super) fn render(
         .into_iter()
         .filter(|&c| fonts.find(c, false).is_none())
         .collect::<BTreeSet<_>>();
+    // Emoji advances take part in table measurement, so prepare them before
+    // collecting required glyphs; the collector then sees the same widths the
+    // layout will use.
     images.prepare_emoji(&missing);
+    let mut required = BTreeSet::new();
+    collect_required_chars(document, &images, Some(&fonts), &mut required);
+    // Only the document's own CJK characters are mandatory. Optional generated
+    // labels stay out of `required`, so on a machine without a CJK font they
+    // must not turn an otherwise-English export into an error.
+    let document_cjk: BTreeSet<char> = required
+        .iter()
+        .copied()
+        .filter(|&c| is_cjk_required(c))
+        .collect();
+    if let Some(character) = unsupported_cjk(&missing, &document_cjk) {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            trf!(
+                "本机 PDF 字体无法显示「{character}」。请安装 Noto Sans CJK，或用 INKLING_PDF_FONT 指定含该字符的字体",
+                "The local PDF fonts cannot display “{character}”. Install Noto Sans CJK, or point INKLING_PDF_FONT at a font that contains it",
+                character = character
+            ),
+        ));
+    }
     let mut layout = PdfLayout::new(&fonts, &images);
+    layout.footnotes = super::footnotes::footnote_numbers(&document.blocks);
     layout.blocks(&document.blocks, MARGIN_X);
     let (pages, anchors) = layout.finish();
     let title = metadata
@@ -128,6 +167,18 @@ impl FontSet {
 
 fn invisible_format(c: char) -> bool {
     matches!(c, '\u{200b}'..='\u{200d}' | '\u{fe0e}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}')
+}
+
+/// A document CJK character (letter or punctuation) with no font after
+/// fallback would otherwise be painted as `?`; return it so the caller can
+/// report an actionable font error instead. Optional generated labels are
+/// deliberately excluded.
+fn unsupported_cjk(missing: &BTreeSet<char>, document_cjk: &BTreeSet<char>) -> Option<char> {
+    document_cjk
+        .iter()
+        .copied()
+        .filter(|&character| is_cjk_required(character) && !character.is_whitespace())
+        .find(|character| missing.contains(character))
 }
 
 struct ImageInfo {
@@ -235,7 +286,7 @@ fn collect_images(blocks: &[Block], base: Option<&Path>, images: &mut Images) {
             Block::Heading { inlines, .. } | Block::Paragraph(inlines) => {
                 collect_inline_images(inlines, base, images);
             }
-            Block::CodeBlock { language, text } => {
+            Block::Code { language, text } => {
                 if let Some(kind) = AssetKind::from_fence(language.as_deref()) {
                     add_image(images, kind, text, base);
                 }
@@ -310,15 +361,15 @@ fn add_image(images: &mut Images, kind: AssetKind, source: &str, base: Option<&P
     let Some(mut image) = decode_pdf_image(&asset.bytes) else {
         return;
     };
-    // Keep the logical formula dimensions even if the raster was supersampled
-    // for sharpness or reduced again to fit the PDF image budget.
-    if kind == AssetKind::Math {
-        let pixels_per_unit = asset.pixel_scale.max(0.01);
-        image.logical_size = Some((
-            asset.width as f32 / pixels_per_unit,
-            asset.height as f32 / pixels_per_unit,
-        ));
-    }
+    // Keep the logical dimensions even if the raster was supersampled for
+    // sharpness or reduced again to fit the PDF image budget. Diagrams rasterize
+    // at 2x by default, so their raster pixels must not be treated as points;
+    // formula layout also scales from this same logical size.
+    let pixels_per_unit = asset.pixel_scale.max(0.01);
+    image.logical_size = Some((
+        asset.width as f32 / pixels_per_unit,
+        asset.height as f32 / pixels_per_unit,
+    ));
     let index = images.data.len();
     images.total_pixels = images.total_pixels.saturating_add(pixels);
     images.by_source.insert(key, index);
@@ -397,9 +448,11 @@ fn compress_pdf_pixels(dynamic: DynamicImage) -> io::Result<ImageInfo> {
                 has_transparency |= a != 255;
                 alpha_row.push(a);
             }
-            let blend =
-                |channel: u8| ((channel as u16 * a as u16 + 255 * (255 - a as u16)) / 255) as u8;
-            rgb_row.extend_from_slice(&[blend(r), blend(g), blend(b)]);
+            // The alpha channel is written as a separate SMask, so the color
+            // samples stay unpremultiplied: viewers composite the mask against
+            // the page background themselves. Blending to white here as well
+            // would lighten every translucent pixel twice.
+            rgb_row.extend_from_slice(&[r, g, b]);
         }
         rgb.write_all(&rgb_row)?;
         if let Some(alpha) = &mut alpha {
@@ -443,26 +496,360 @@ fn bounded_image_dimensions(width: u32, height: u32) -> (u32, u32) {
     (target_width, target_height)
 }
 
+/// Collect every character the document mentions, whether or not an asset
+/// replaces it at paint time. These glyphs are kept for font preparation and
+/// fallback; [`collect_required_chars`] narrows them to what is actually drawn.
 fn collect_document_chars(document: &Document, used: &mut BTreeSet<char>) {
-    collect_block_chars(&document.blocks, used);
+    collect_block_chars(&document.blocks, used, None, None, MARGIN_X);
 }
 
-fn collect_block_chars(blocks: &[Block], used: &mut BTreeSet<char>) {
+/// Collect the characters paint will actually need, using preloaded images to
+/// tell an alt text or diagram source from the image that replaces it. Must run
+/// after [`preload_images`] so successful assets are known.
+///
+/// `fonts` supplies the same metrics [`PdfLayout::table_widths`] samples, so a
+/// formula next to measured columns is classified exactly as layout will paint
+/// it. Callers without prepared metrics pass `None` and fall back to the shared
+/// baseline preference.
+fn collect_required_chars(
+    document: &Document,
+    images: &Images,
+    fonts: Option<&FontSet>,
+    required: &mut BTreeSet<char>,
+) {
+    collect_block_chars(&document.blocks, required, Some(images), fonts, MARGIN_X);
+}
+
+/// Whether a preloaded formula can be painted as `latex_plain` source text
+/// instead of its raster image in the context it occupies.
+///
+/// [`PdfLayout::append_math_tokens`] paints the image only when both scaled
+/// axes exceed [`MIN_INLINE_MEDIA_PT`]; otherwise it falls back to the source
+/// text. The collector runs before layout, but the container geometry comes
+/// from the same block tree layout walks, so each context passes the
+/// width/height budget its `append_inline_tokens` call actually receives.
+fn math_falls_back_to_text(images: &Images, source: &str, context: MathContext) -> bool {
+    let Some(index) = images.key(AssetKind::Math, source) else {
+        return false;
+    };
+    let Some((width, height)) = images.data.get(index).and_then(|image| image.logical_size) else {
+        return false;
+    };
+    let (size, max_width, max_height) = match context {
+        // Fenced math is laid out at body size with at least half the content
+        // width (`MAX_BLOCK_INDENT`) and at most `MAX_DISPLAY_MATH_HEIGHT`.
+        MathContext::Fenced => (BODY_SIZE, CONTENT_W / 2.0, MAX_DISPLAY_MATH_HEIGHT),
+        // Inline math is measured against its real container (paragraph,
+        // heading, summary, or table cell), mirroring the style size and height
+        // ceiling `append_math_tokens` applies.
+        MathContext::Inline { display, budget } => {
+            let max_height = budget.image_max_height.min(if display {
+                MAX_DISPLAY_MATH_HEIGHT
+            } else {
+                budget.size * 3.2
+            });
+            (budget.size, budget.max_width, max_height)
+        }
+    };
+    let scale = (size / graphics::MATH_BASE_FONT_SIZE as f32)
+        .min(max_width / width)
+        .min(max_height / height);
+    below_inline_media_minimum(width * scale, height * scale)
+}
+
+/// Smallest extent an inline image or formula may paint at. Layout emits the
+/// alt/source fallback whenever either axis lands at or below this value, so
+/// the collector must make the same call.
+const MIN_INLINE_MEDIA_PT: f32 = 0.1;
+
+/// Shared fallback test for a rasterized inline asset after clamping.
+fn below_inline_media_minimum(width: f32, height: f32) -> bool {
+    width <= MIN_INLINE_MEDIA_PT || height <= MIN_INLINE_MEDIA_PT
+}
+
+/// Painted size of one inline image in the flow, or `None` when the clamped
+/// size falls below [`MIN_INLINE_MEDIA_PT`] and layout paints the alt text
+/// instead.
+///
+/// [`PdfLayout::append_inline_tokens`] and the required-character collector
+/// both call this, so a silently un-painted image can never keep its alt text
+/// out of the required glyph set.
+fn inline_image_paint_size(
+    image: &ImageInfo,
+    size: f32,
+    max_width: f32,
+    image_max_height: f32,
+) -> Option<(f32, f32)> {
+    let (natural_width, natural_height) = image_natural_points(image);
+    if natural_width <= 0.0 || natural_height <= 0.0 {
+        return None;
+    }
+    let mut height = (size * 2.2).min(natural_height).min(image_max_height);
+    let mut width = natural_width * height / natural_height;
+    if width > max_width {
+        width = max_width;
+        height = natural_height * width / natural_width;
+    }
+    (!below_inline_media_minimum(width, height)).then_some((width, height))
+}
+
+/// Intrinsic image box in PDF points.
+///
+/// `logical_size` is the CSS-pixel box recorded by [`add_image`], which already
+/// divided raster pixels by `pixel_scale`. Markdown/HTML sizes are CSS pixels
+/// while PDF draws in points, so convert at 96 DPI. A raw raster without a
+/// recorded scale is likewise assumed to be 96 DPI.
+fn image_natural_points(image: &ImageInfo) -> (f32, f32) {
+    let (natural_width, natural_height) = image
+        .logical_size
+        .unwrap_or((image.width as f32, image.height as f32));
+    (natural_width * 72.0 / 96.0, natural_height * 72.0 / 96.0)
+}
+
+/// Layout budget for inline content in one container, mirroring the arguments
+/// `append_inline_tokens` receives.
+#[derive(Clone, Copy)]
+struct InlineBudget {
+    /// Style size before emphasis or sub/superscript scaling; math scales from
+    /// this value.
+    size: f32,
+    /// Available line width in points.
+    max_width: f32,
+    /// Height ceiling passed as `image_max_height`.
+    image_max_height: f32,
+}
+
+/// Where a formula is laid out, used by [`math_falls_back_to_text`] to mirror
+/// the clamping done by `append_math_tokens`.
+#[derive(Clone, Copy)]
+enum MathContext {
+    /// A fenced (```` ```math ````) block, painted through `fenced_math_lines`.
+    Fenced,
+    /// Inline or `$$` math, painted through `append_inline_tokens` in the given
+    /// container budget.
+    Inline { display: bool, budget: InlineBudget },
+}
+
+/// Padding `PdfLayout::table` reserves around every table cell.
+fn table_padding(width: f32, columns: usize) -> f32 {
+    (width / columns.max(1) as f32 * 0.15).clamp(1.5, 5.0)
+}
+
+/// Split a table's total width across `columns`, where `preferred` holds each
+/// column's preferred width including padding.
+///
+/// This is the single allocation rule shared by `PdfLayout::table_widths` and
+/// the required-character collector: every column first receives `floor`, then
+/// the remaining width is shared in proportion to `preferred`.
+fn distribute_table_widths(width: f32, columns: usize, preferred: &[f32]) -> Vec<f32> {
+    let columns = columns.max(1);
+    let floor = (width / columns as f32 * 0.42).min(33.0);
+    let available = (width - floor * columns as f32).max(0.0);
+    let total = preferred.iter().sum::<f32>();
+    debug_assert!(
+        total > 0.0,
+        "table columns always have a positive preference"
+    );
+    preferred
+        .iter()
+        .map(|value| floor + available * value / total)
+        .collect()
+}
+
+/// Per-column preferred widths used by both [`PdfLayout::table_widths`] and
+/// [`table_cell_content_widths`].
+///
+/// `size` is the table text size, so both callers start from the same
+/// `size * 3` baseline. `measured` carries widths derived from font metrics
+/// when they are available; it can only raise a column above the baseline.
+/// The required-character collector passes the metrics sample produced by the
+/// exact same helper the layout uses; when metrics are not prepared yet it
+/// passes `None` and the shared baseline applies to both sides. A committed
+/// author width (from the editor) overrides either choice and makes the
+/// allocation exact.
+fn table_preferred_widths(
+    columns: usize,
+    size: f32,
+    measured: Option<&[f32]>,
+    committed: Option<&[f32]>,
+) -> Vec<f32> {
+    let mut preferred = vec![size * 3.0; columns];
+    if let Some(measured) = measured {
+        for (preferred, measured) in preferred.iter_mut().zip(measured) {
+            if measured.is_finite() {
+                *preferred = preferred.max(*measured);
+            }
+        }
+    }
+    if let Some(committed) = committed {
+        for (preferred, requested) in preferred.iter_mut().zip(committed) {
+            if requested.is_finite() && *requested > 0.0 {
+                *preferred = *requested * 72.0 / 96.0;
+            }
+        }
+    }
+    preferred
+}
+
+/// Narrowest width `layout_cell` gives each table column as content, in
+/// points.
+///
+/// The collector shares [`table_preferred_widths`] and
+/// [`distribute_table_widths`] with `PdfLayout::table_widths`, so both agree on
+/// the allocation. When font metrics are prepared the collector calls
+/// `PdfLayout::table_widths` directly (same measurement and row sampling).
+/// This baseline helper covers the metric-less pass, where the layout would
+/// start from the same baseline preference. A committed width (from the
+/// editor) overrides it and makes the allocation exact. Either way a normally
+/// drawn formula is no longer mistaken for a fallback the way the old
+/// floor-only budget did.
+fn table_cell_content_widths(width: f32, columns: usize, committed: Option<&[f32]>) -> Vec<f32> {
+    let columns = columns.max(1);
+    let padding = table_padding(width, columns);
+    let preferred = table_preferred_widths(columns, TABLE_TEXT_SIZE, None, committed);
+    distribute_table_widths(width, columns, &preferred)
+        .into_iter()
+        .map(|value| (value - padding * 2.0).max(1.0))
+        .collect()
+}
+
+/// Metric-aware counterpart of [`table_cell_content_widths`], used when the
+/// required-character collector already has prepared fonts.
+///
+/// This calls [`PdfLayout::table_widths`] itself, so the collection pass sees
+/// exactly the measurement inputs, row sampling and allocation the layout will
+/// apply. There is no separate sampling rule left to drift.
+fn table_cell_content_widths_with_metrics(
+    layout: &PdfLayout<'_>,
+    headers: &[Vec<Inline>],
+    rows: &[Vec<Vec<Inline>>],
+    committed: Option<&[f32]>,
+    columns: usize,
+    width: f32,
+) -> Vec<f32> {
+    let columns = columns.max(1);
+    let padding = table_padding(width, columns);
+    layout
+        .table_widths(
+            headers,
+            rows,
+            committed,
+            columns,
+            width,
+            TABLE_TEXT_SIZE,
+            padding,
+        )
+        .into_iter()
+        .map(|value| (value - padding * 2.0).max(1.0))
+        .collect()
+}
+
+fn collect_block_chars(
+    blocks: &[Block],
+    used: &mut BTreeSet<char>,
+    images: Option<&Images>,
+    fonts: Option<&FontSet>,
+    indent: f32,
+) {
+    // Mirror `PdfLayout::block`: every container clamps indentation to
+    // `MAX_BLOCK_INDENT` and hands inline content the resulting column width.
+    let indent = indent.min(MAX_BLOCK_INDENT);
+    let width = CONTENT_W - (indent - MARGIN_X);
     for block in blocks {
         match block {
-            Block::Heading { inlines, .. } | Block::Paragraph(inlines) => {
-                collect_inline_chars(inlines, used);
+            Block::Heading { level, inlines, .. } => collect_inline_chars(
+                inlines,
+                used,
+                images,
+                InlineBudget {
+                    size: heading_size(*level),
+                    max_width: width,
+                    image_max_height: 160.0,
+                },
+            ),
+            Block::Paragraph(inlines) => {
+                // `PdfLayout::block` paints a paragraph that is just one local
+                // image as a block figure, not through the inline token flow.
+                // A preloaded block figure ignores the inline 0.1pt minimum and
+                // replaces the alt text; only a missing asset falls back to the
+                // alt text (painted as a code-style block).
+                if let Some(images) = images
+                    && let Some((kind, source, fallback, _)) = block_media(inlines)
+                {
+                    if images.key(kind, source).is_none() {
+                        used.extend(clean_text(fallback).chars());
+                    }
+                } else {
+                    collect_inline_chars(
+                        inlines,
+                        used,
+                        images,
+                        InlineBudget {
+                            size: BODY_SIZE,
+                            max_width: width,
+                            image_max_height: 220.0,
+                        },
+                    );
+                }
             }
-            Block::CodeBlock { language, text } => {
-                used.extend(clean_text(text).chars());
-                if let Some(language) = language {
+            Block::Code { language, text } => {
+                // Mermaid/PlantUML/markmap/math fences paint the rendered image
+                // when preload succeeded; only the source fallback is text.
+                let kind = AssetKind::from_fence(language.as_deref());
+                let drawn_as_image = images
+                    .is_some_and(|images| kind.and_then(|kind| images.key(kind, text)).is_some());
+                // A rendered formula too small to paint falls back to
+                // `latex_plain(text)` in `append_math_tokens`, so its source is
+                // text after all.
+                let painted_as_text = !drawn_as_image
+                    || (kind == Some(AssetKind::Math)
+                        && images.is_some_and(|images| {
+                            math_falls_back_to_text(images, text, MathContext::Fenced)
+                        }));
+                if painted_as_text {
+                    used.extend(clean_text(text).chars());
+                }
+                // The fence language is metadata rather than painted text:
+                // `PdfLayout::code` uses it only to pick highlight colors and
+                // never draws it. Keep it in `used` (the `images.is_none()`
+                // pass) for font preparation/fallback, but never make it
+                // mandatory.
+                if let Some(language) = language
+                    && images.is_none()
+                {
                     used.extend(language.chars());
                 }
             }
-            Block::Quote { blocks, .. } | Block::Footnote { blocks, .. } => {
-                collect_block_chars(blocks, used)
-            }
-            Block::List { items, .. } => {
+            Block::Quote { blocks, .. } => collect_block_chars(
+                blocks,
+                used,
+                images,
+                fonts,
+                (indent + 16.0).min(MAX_BLOCK_INDENT),
+            ),
+            Block::Footnote { blocks, .. } => collect_block_chars(
+                blocks,
+                used,
+                images,
+                fonts,
+                (indent + 20.0).min(MAX_BLOCK_INDENT),
+            ),
+            Block::List {
+                ordered,
+                start,
+                items,
+            } => {
+                // `block` sizes list bodies from the measured marker width. Fonts
+                // are unavailable here, so bound each marker character at one em:
+                // that can only narrow the budget, which keeps a formula the
+                // layout must clamp mandatory.
+                let marker_width = if *ordered {
+                    let last = start.saturating_add(items.len().saturating_sub(1) as u64);
+                    format!("{last}.").chars().count() as f32 * BODY_SIZE
+                } else {
+                    0.0
+                };
+                let body_indent = (indent + (marker_width + 7.0).max(20.0)).min(MAX_BLOCK_INDENT);
                 for item in items {
                     used.extend(
                         if item.checked == Some(true) {
@@ -472,26 +859,115 @@ fn collect_block_chars(blocks: &[Block], used: &mut BTreeSet<char>) {
                         }
                         .chars(),
                     );
-                    collect_block_chars(&item.blocks, used);
+                    collect_block_chars(&item.blocks, used, images, fonts, body_indent);
                 }
             }
-            Block::Table { headers, rows, .. } => {
-                for cell in headers.iter().chain(rows.iter().flatten()) {
-                    collect_inline_chars(cell, used);
+            Block::Table {
+                headers,
+                rows,
+                column_widths,
+                ..
+            } => {
+                let columns = headers
+                    .len()
+                    .max(rows.iter().map(Vec::len).max().unwrap_or(0))
+                    .max(1);
+                let cell_widths = match (fonts, images) {
+                    // With prepared metrics the collector runs the exact same
+                    // measurement and row sampling as `PdfLayout::table`, so
+                    // the fallback decision cannot diverge.
+                    (Some(fonts), Some(images)) => table_cell_content_widths_with_metrics(
+                        &PdfLayout::new(fonts, images),
+                        headers,
+                        rows,
+                        column_widths.as_deref(),
+                        columns,
+                        width,
+                    ),
+                    // No metrics yet (`collect_document_chars`): both sides
+                    // start from the shared baseline preference.
+                    _ => table_cell_content_widths(width, columns, column_widths.as_deref()),
+                };
+                let budget = |column: usize| InlineBudget {
+                    size: TABLE_TEXT_SIZE,
+                    max_width: cell_widths.get(column).copied().unwrap_or(1.0),
+                    image_max_height: 72.0,
+                };
+                for (column, cell) in headers.iter().enumerate() {
+                    collect_inline_chars(cell, used, images, budget(column));
+                }
+                for row in rows {
+                    for (column, cell) in row.iter().enumerate() {
+                        collect_inline_chars(cell, used, images, budget(column));
+                    }
                 }
             }
             Block::Details {
                 summary, blocks, ..
             } => {
-                collect_inline_chars(summary, used);
-                collect_block_chars(blocks, used);
+                collect_inline_chars(
+                    summary,
+                    used,
+                    images,
+                    InlineBudget {
+                        size: BODY_SIZE,
+                        max_width: width,
+                        image_max_height: 160.0,
+                    },
+                );
+                collect_block_chars(blocks, used, images, fonts, indent + 12.0);
             }
             Block::Rule => {}
         }
     }
 }
 
-fn collect_inline_chars(inlines: &[Inline], used: &mut BTreeSet<char>) {
+/// Collect characters from optional generated copy: callout labels and footnote
+/// markers.
+///
+/// These glyphs join `used` for font preparation and fallback, but callers must
+/// compute `document_cjk` before this pass: a label that no installed face can
+/// draw degrades to the usual missing-glyph path instead of failing the export.
+/// Traversal mirrors `collect_block_chars` so nested quotes in lists,
+/// footnotes, and disclosures are found too.
+fn collect_optional_label_chars(blocks: &[Block], used: &mut BTreeSet<char>) {
+    for block in blocks {
+        match block {
+            Block::Quote { kind, blocks } => {
+                if let Some(kind) = kind {
+                    used.extend(kind.chars());
+                }
+                collect_optional_label_chars(blocks, used);
+            }
+            Block::Footnote { label, blocks } => {
+                // The painted marker is the document-order number, but the
+                // label remains part of the anchor id and optional metadata.
+                used.extend(label.chars());
+                collect_optional_label_chars(blocks, used);
+            }
+            Block::Details { blocks, .. } => {
+                collect_optional_label_chars(blocks, used);
+            }
+            Block::List { items, .. } => {
+                for item in items {
+                    collect_optional_label_chars(&item.blocks, used);
+                }
+            }
+            Block::Heading { .. }
+            | Block::Paragraph(_)
+            | Block::Code { .. }
+            | Block::Table { .. }
+            | Block::Rule => {}
+        }
+    }
+}
+
+fn collect_inline_chars(
+    inlines: &[Inline],
+    used: &mut BTreeSet<char>,
+    images: Option<&Images>,
+    budget: InlineBudget,
+) {
     for inline in inlines {
         match inline {
             Inline::Text(text) | Inline::Code(text) | Inline::Footnote(text) => {
@@ -500,13 +976,55 @@ fn collect_inline_chars(inlines: &[Inline], used: &mut BTreeSet<char>) {
             Inline::Emphasis(children)
             | Inline::Strong(children)
             | Inline::Strikethrough(children)
-            | Inline::Subscript(children)
-            | Inline::Superscript(children) => collect_inline_chars(children, used),
-            Inline::Link { children, .. } => collect_inline_chars(children, used),
-            Inline::Image { url, alt, .. } => {
-                used.extend(remote_image_description(url, alt).unwrap_or(alt).chars())
+            | Inline::Link { children, .. } => collect_inline_chars(children, used, images, budget),
+            // `append_inline_tokens` shrinks sub/superscript style size, which
+            // scales nested math too.
+            Inline::Subscript(children) | Inline::Superscript(children) => {
+                let next = InlineBudget {
+                    size: budget.size * 0.72,
+                    ..budget
+                };
+                collect_inline_chars(children, used, images, next)
             }
-            Inline::Math { source, .. } => used.extend(latex_plain(source).chars()),
+            Inline::Image { url, alt, .. } => {
+                // A remote image is replaced by its description label, so the
+                // description is painted. A local image that preloaded replaces
+                // its alt text entirely — unless layout finds its clamped size
+                // too small and paints the alt text instead. That decision comes
+                // from the same `inline_image_paint_size` helper layout uses.
+                let description = remote_image_description(url, alt);
+                let drawn_as_image = description.is_none()
+                    && images.is_some_and(|images| {
+                        images
+                            .key(AssetKind::Image, url)
+                            .and_then(|index| images.data.get(index))
+                            .is_some_and(|image| {
+                                inline_image_paint_size(
+                                    image,
+                                    budget.size,
+                                    budget.max_width,
+                                    budget.image_max_height,
+                                )
+                                .is_some()
+                            })
+                    });
+                if !drawn_as_image {
+                    used.extend(description.unwrap_or(alt).chars());
+                }
+            }
+            Inline::Math { source, display } => {
+                let context = MathContext::Inline {
+                    display: *display,
+                    budget,
+                };
+                let painted_as_text = images.is_none_or(|images| {
+                    images.key(AssetKind::Math, source).is_none()
+                        || math_falls_back_to_text(images, source, context)
+                });
+                if painted_as_text {
+                    used.extend(latex_plain(source).chars());
+                }
+            }
             Inline::Anchor(_) => {}
             Inline::SoftBreak | Inline::HardBreak => {
                 used.insert(' ');
@@ -663,6 +1181,8 @@ struct PdfLayout<'a> {
     anchors: BTreeMap<String, (usize, f32)>,
     list_markers: Vec<(f32, String)>,
     figure_height_limit: Option<f32>,
+    /// Document-order footnote numbers shared with Reading and HTML export.
+    footnotes: HashMap<String, usize>,
 }
 
 impl<'a> PdfLayout<'a> {
@@ -677,6 +1197,7 @@ impl<'a> PdfLayout<'a> {
             anchors: BTreeMap::new(),
             list_markers: Vec::new(),
             figure_height_limit: None,
+            footnotes: HashMap::new(),
         }
     }
 
@@ -854,7 +1375,7 @@ impl<'a> PdfLayout<'a> {
                 let (kind, source, _, requested) = block_media(inlines)?;
                 (kind, source, requested.map(|width| width * 72.0 / 96.0))
             }
-            Block::CodeBlock { language, text } => (
+            Block::Code { language, text } => (
                 AssetKind::from_fence(language.as_deref())?,
                 text.as_str(),
                 None,
@@ -893,13 +1414,13 @@ impl<'a> PdfLayout<'a> {
                     })
             }
             Block::Table { .. } => 48.0,
-            Block::CodeBlock { language, text }
+            Block::Code { language, text }
                 if AssetKind::from_fence(language.as_deref()) == Some(AssetKind::Math) =>
             {
                 let lines = self.fenced_math_lines(text, width);
                 first_lines_height(&lines, 1)
             }
-            Block::CodeBlock { .. } => 32.0,
+            Block::Code { .. } => 32.0,
             _ => BODY_SIZE * 1.6,
         }
     }
@@ -919,7 +1440,11 @@ impl<'a> PdfLayout<'a> {
             } => {
                 let size = heading_size(*level);
                 let lines = self.heading_lines(*level, inlines, width);
-                self.ensure(heading_gap(*level) + first_lines_height(&lines, 1));
+                // `draw_lines` performs its own per-line `ensure` with a 0.5pt
+                // pad. Reserve that same pad here so a heading in that narrow
+                // window is not flushed after the anchor was recorded on the
+                // previous page.
+                self.ensure(heading_gap(*level) + first_lines_height(&lines, 1) + 0.5);
                 self.gap(heading_gap(*level));
                 self.record_anchor(id, self.y + size * 0.8);
                 self.draw_lines(&lines, indent, width, None, 0.0);
@@ -935,13 +1460,36 @@ impl<'a> PdfLayout<'a> {
             }
             Block::Paragraph(inlines) => {
                 if let Some((kind, source, fallback, image_width)) = block_media(inlines) {
+                    // A block figure bypasses the inline token flow, so any
+                    // anchor that shares the paragraph (for example
+                    // `<a id="figure"></a>![diagram](...)`) must be recorded
+                    // here or internal links to it lose their destination.
+                    // The anchor belongs at the figure's top, not at `self.y`
+                    // after painting (which is a full figure + gap lower), or
+                    // `[back](#fig)` scrolls past the image.
+                    let anchors = inlines.iter().filter_map(|inline| match inline {
+                        Inline::Anchor(id) => Some(id.as_str()),
+                        _ => None,
+                    });
                     if let Some(index) = self.images.key(kind, source) {
                         // Markdown and HTML specify logical pixels, while PDF
                         // dimensions are points.
                         let width_in_points = image_width.map(|width| width * 72. / 96.);
-                        self.draw_indexed_image(index, indent, width, width_in_points);
+                        let top = self.draw_indexed_image(index, indent, width, width_in_points);
+                        for id in anchors {
+                            self.record_anchor(id, top);
+                        }
                     } else {
-                        self.code(None, fallback, indent, width);
+                        // `code_anchored` ensures the first code page and only
+                        // then records the anchor, before any line is painted.
+                        let anchors = inlines
+                            .iter()
+                            .filter_map(|inline| match inline {
+                                Inline::Anchor(id) => Some(id.as_str()),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>();
+                        self.code_anchored(None, fallback, indent, width, &anchors);
                     }
                 } else {
                     let lines = self.paragraph_lines(inlines, width);
@@ -949,8 +1497,7 @@ impl<'a> PdfLayout<'a> {
                     self.gap(PARAGRAPH_GAP);
                 }
             }
-            Block::CodeBlock { language, text } => match AssetKind::from_fence(language.as_deref())
-            {
+            Block::Code { language, text } => match AssetKind::from_fence(language.as_deref()) {
                 Some(AssetKind::Math) if self.images.key(AssetKind::Math, text).is_some() => {
                     let lines = self.fenced_math_lines(text, width);
                     self.draw_lines(&lines, indent, width, None, 0.0);
@@ -967,8 +1514,15 @@ impl<'a> PdfLayout<'a> {
                 let start_page = self.page_index();
                 let start_y = self.y;
                 if let Some(kind) = kind {
+                    // The label is generated copy. If its localized glyphs are
+                    // unavailable, prefer the English copy over `?` boxes.
+                    let label = if kind.chars().all(|c| self.fonts.find(c, false).is_some()) {
+                        (*kind).to_string()
+                    } else {
+                        callout_label_fallback(kind).unwrap_or(*kind).to_string()
+                    };
                     let tokens = self.inline_tokens(
-                        &[Inline::Text((*kind).to_string())],
+                        &[Inline::Text(label)],
                         TextStyle::new(9.5).bold(),
                         width,
                         80.0,
@@ -1063,7 +1617,12 @@ impl<'a> PdfLayout<'a> {
                 self.ensure(keep + 1.0);
                 let id = html::footnote_id(label);
                 self.record_anchor(&id, self.y);
-                let mark = format!("{label}.");
+                let number = self
+                    .footnotes
+                    .get(&label.to_lowercase())
+                    .copied()
+                    .unwrap_or(1);
+                let mark = format!("{number}.");
                 let marker_width = self.text_width(&mark, BODY_SIZE);
                 let marker_x = indent.min(body_indent - marker_width - 4.0).max(MARGIN_X);
                 self.list_markers.push((marker_x, mark));
@@ -1188,15 +1747,9 @@ impl<'a> PdfLayout<'a> {
                         text_tokens(&format!("[{label}: {description}]"), style, self, tokens);
                     } else if let Some(index) = self.images.key(AssetKind::Image, url) {
                         let image = &self.images.data[index];
-                        let mut height = (style.size * 2.2)
-                            .min(image.height as f32)
-                            .min(image_max_height);
-                        let mut width = image.width as f32 * height / image.height as f32;
-                        if width > max_width {
-                            width = max_width;
-                            height = image.height as f32 * width / image.width as f32;
-                        }
-                        if width > 0.1 && height > 0.1 {
+                        if let Some((width, height)) =
+                            inline_image_paint_size(image, style.size, max_width, image_max_height)
+                        {
                             tokens.push(FlowToken {
                                 kind: FlowKind::Image {
                                     index,
@@ -1232,7 +1785,12 @@ impl<'a> PdfLayout<'a> {
                     next.rise = style.rise + style.size * 0.34;
                     next.link = Some(LinkTarget::Anchor(html::footnote_id(label)));
                     next.underline = true;
-                    text_tokens(&format!("[{label}]"), &next, self, tokens);
+                    let number = self
+                        .footnotes
+                        .get(&label.to_lowercase())
+                        .copied()
+                        .unwrap_or(1);
+                    text_tokens(&format!("[{number}]"), &next, self, tokens);
                 }
                 Inline::Anchor(id) => tokens.push(FlowToken {
                     kind: FlowKind::Anchor(id.clone()),
@@ -1281,6 +1839,12 @@ impl<'a> PdfLayout<'a> {
             return;
         };
         let image = &self.images.data[index];
+        // Invariant: `Images::by_source` is populated only by `add_image`,
+        // which records `logical_size` from the rendered asset's pixel scale.
+        // Emoji rasters are stored in `Images::emoji` and are never reachable
+        // through `Images::key(AssetKind::Math, _)`, so a math image always
+        // carries a logical box here. Keep the assertion rather than silently
+        // dropping a formula if a future asset source breaks that contract.
         let (logical_width, logical_height) = image.logical_size.expect("math has a logical size");
         let scale = style.size / graphics::MATH_BASE_FONT_SIZE as f32;
         let max_height = if display {
@@ -1293,7 +1857,7 @@ impl<'a> PdfLayout<'a> {
             .min(max_height / logical_height);
         let width = logical_width * scale;
         let height = logical_height * scale;
-        if width <= 0.1 || height <= 0.1 {
+        if below_inline_media_minimum(width, height) {
             text_tokens(&latex_plain(source), style, self, tokens);
             return;
         }
@@ -1671,6 +2235,22 @@ impl<'a> PdfLayout<'a> {
     }
 
     fn code(&mut self, language: Option<&str>, text: &str, indent: f32, width: f32) {
+        self.code_anchored(language, text, indent, width, &[]);
+    }
+
+    /// Paints a code block and returns the top of its first page.
+    ///
+    /// `anchors` are recorded after the initial page fit but before the first
+    /// line is painted, so an anchor that shares a block-media paragraph keeps
+    /// the first code page.
+    fn code_anchored(
+        &mut self,
+        language: Option<&str>,
+        text: &str,
+        indent: f32,
+        width: f32,
+        anchors: &[&str],
+    ) -> f32 {
         let size = 9.2;
         let leading = size * 1.45;
         let inner_width = (width - 16.0).max(1.0);
@@ -1682,6 +2262,10 @@ impl<'a> PdfLayout<'a> {
             lines.push(Vec::new());
         }
         self.ensure(leading + 3.0);
+        let top = self.y;
+        for id in anchors {
+            self.record_anchor(id, top);
+        }
         for line in lines {
             self.ensure(leading + 3.0);
             self.page
@@ -1705,6 +2289,7 @@ impl<'a> PdfLayout<'a> {
             self.y -= leading;
         }
         self.gap(5.0);
+        top
     }
 
     fn wrap_code_line(
@@ -1784,11 +2369,14 @@ impl<'a> PdfLayout<'a> {
         indent: f32,
         max_width: f32,
         width_in_points: Option<f32>,
-    ) {
+    ) -> f32 {
         let image = &self.images.data[index];
         let max_height = self.figure_height_limit.take().unwrap_or(CONTENT_H - 18.0);
         let (width, height) = image_size(image, max_width, width_in_points, max_height);
         self.ensure(height + FIGURE_AFTER);
+        // The ensured top of the figure. Callers that share a paragraph with an
+        // anchor must record it here, not at the post-paint `self.y`.
+        let top = self.y;
         self.paint_list_markers(self.y - BODY_SIZE * 1.15);
         let x = indent + (max_width - width) / 2.0;
         let y = self.y - height;
@@ -1799,6 +2387,7 @@ impl<'a> PdfLayout<'a> {
         self.page.content.restore_state();
         self.y = y - FIGURE_AFTER;
         self.has_page_content = true;
+        top
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1815,8 +2404,8 @@ impl<'a> PdfLayout<'a> {
             .len()
             .max(rows.iter().map(Vec::len).max().unwrap_or(0))
             .max(1);
-        let size = 8.8;
-        let padding = (width / columns as f32 * 0.15).clamp(1.5, 5.0);
+        let size = TABLE_TEXT_SIZE;
+        let padding = table_padding(width, columns);
         let widths = self.table_widths(headers, rows, committed, columns, width, size, padding);
         let layout_row = |this: &Self, cells: &[Vec<Inline>], header| {
             widths
@@ -1877,7 +2466,7 @@ impl<'a> PdfLayout<'a> {
         size: f32,
         padding: f32,
     ) -> Vec<f32> {
-        let mut preferred = vec![size * 3.0; columns];
+        let mut measured_columns: Vec<f32> = vec![0.0; columns];
         let mut sample = |cells: &[Vec<Inline>], header| {
             let mut style = TextStyle::new(size);
             style.bold = header;
@@ -1888,7 +2477,7 @@ impl<'a> PdfLayout<'a> {
                     .map(|token| token.width)
                     .sum::<f32>()
                     .min(170.0);
-                preferred[column] = preferred[column].max(measured + padding * 2.0);
+                measured_columns[column] = measured_columns[column].max(measured + padding * 2.0);
             }
         };
         sample(headers, true);
@@ -1898,20 +2487,8 @@ impl<'a> PdfLayout<'a> {
         if let Some(last) = rows.last() {
             sample(last, false);
         }
-        if let Some(committed) = committed {
-            for (preferred, requested) in preferred.iter_mut().zip(committed) {
-                if requested.is_finite() && *requested > 0.0 {
-                    *preferred = *requested * 72.0 / 96.0;
-                }
-            }
-        }
-        let floor = (width / columns as f32 * 0.42).min(33.0);
-        let available = width - floor * columns as f32;
-        let total = preferred.iter().sum::<f32>();
-        preferred
-            .into_iter()
-            .map(|value| floor + available * value / total)
-            .collect()
+        let preferred = table_preferred_widths(columns, size, Some(&measured_columns), committed);
+        distribute_table_widths(width, columns, &preferred)
     }
 
     fn layout_cell(
@@ -2125,7 +2702,7 @@ fn block_is_display_math(block: &Block) -> bool {
             matches!(inlines.next(), Some(Inline::Math { display: true, .. }))
                 && inlines.next().is_none()
         }
-        Block::CodeBlock { language, .. } => {
+        Block::Code { language, .. } => {
             AssetKind::from_fence(language.as_deref()) == Some(AssetKind::Math)
         }
         _ => false,
@@ -2138,10 +2715,14 @@ fn image_size(
     width_in_points: Option<f32>,
     max_height: f32,
 ) -> (f32, f32) {
-    let requested = width_in_points.unwrap_or(image.width as f32);
-    let scale =
-        (requested.min(max_width) / image.width as f32).min(max_height / image.height as f32);
-    (image.width as f32 * scale, image.height as f32 * scale)
+    // Markdown/HTML sizes are CSS pixels while PDF draws in points. The logical
+    // size (derived from `pixel_scale`) is the intrinsic CSS box; a raw raster
+    // without a recorded scale is assumed to be 96 DPI. The old code treated
+    // the 2x diagram raster as points, painting diagrams ~2x too large.
+    let (natural_width, natural_height) = image_natural_points(image);
+    let requested = width_in_points.unwrap_or(natural_width);
+    let scale = (requested.min(max_width) / natural_width).min(max_height / natural_height);
+    (natural_width * scale, natural_height * scale)
 }
 
 /// Retain a source line containing only an inline formula without forcing
@@ -2161,6 +2742,22 @@ fn adjacent_inline_formula(inlines: &[Inline], position: usize) -> bool {
         formula
     }
     formula_only(inlines[..position].iter().rev()) || formula_only(inlines[position + 1..].iter())
+}
+
+/// English copy for a localized callout label whose glyphs are missing.
+///
+/// The AST stores the localized string rather than the original
+/// `BlockQuoteKind`, so this reverse table is the narrowest way to recover an
+/// ASCII fallback without changing the parser-facing block type.
+fn callout_label_fallback(kind: &str) -> Option<&'static str> {
+    Some(match kind {
+        "备注" | "Note" => "Note",
+        "提示" | "Tip" => "Tip",
+        "重要" | "Important" => "Important",
+        "警告" | "Warning" => "Warning",
+        "谨慎" | "Caution" => "Caution",
+        _ => return None,
+    })
 }
 
 fn block_media(inlines: &[Inline]) -> Option<(AssetKind, &str, &str, Option<f32>)> {
@@ -2419,12 +3016,11 @@ fn push_text(items: &mut Vec<PlacedItem>, text: String, style: TextStyle, x: f32
         width: previous_width,
         ..
     }) = items.last_mut()
+        && *previous_style == style
     {
-        if *previous_style == style {
-            previous.push_str(&text);
-            *previous_width += width;
-            return;
-        }
+        previous.push_str(&text);
+        *previous_width += width;
+        return;
     }
     items.push(PlacedItem::Text {
         text,
@@ -2440,7 +3036,7 @@ fn finish_line(items: &mut Vec<PlacedItem>, cursor: &mut f32, lines: &mut Vec<Ri
         if trimmed.len() == text.len() {
             break;
         }
-        *width = *width * (trimmed.len() as f32 / text.len().max(1) as f32);
+        *width *= trimmed.len() as f32 / text.len().max(1) as f32;
         text.truncate(trimmed.len());
         if text.is_empty() {
             items.pop();
@@ -2501,16 +3097,34 @@ fn build_line(items: Vec<PlacedItem>) -> RichLine {
     }
 }
 
-fn font_ref(index: usize) -> Ref {
-    Ref::new(700 + 5 * index as i32)
+/// Allocates indirect object ids for one PDF. Every object in the file must
+/// come from this allocator so `Pdf::finish` never sees a duplicate id.
+struct RefAllocator(Ref);
+
+impl RefAllocator {
+    fn new() -> Self {
+        // `Ref::new` rejects zero, and zero is reserved for the free entry.
+        Self(Ref::new(1))
+    }
+
+    fn alloc(&mut self) -> Ref {
+        self.0.bump()
+    }
 }
 
-fn write_font(pdf: &mut Pdf, index: usize, face: &FontFace, font: &PreparedFont, mono: bool) {
-    let font_id = font_ref(index);
-    let cid_font_id = font_id.next();
-    let descriptor_id = cid_font_id.next();
-    let font_file_id = descriptor_id.next();
-    let to_unicode_id = font_file_id.next();
+fn write_font(
+    pdf: &mut Pdf,
+    refs: &mut RefAllocator,
+    index: usize,
+    face: &FontFace,
+    font: &PreparedFont,
+    mono: bool,
+) -> Ref {
+    let font_id = refs.alloc();
+    let cid_font_id = refs.alloc();
+    let descriptor_id = refs.alloc();
+    let font_file_id = refs.alloc();
+    let to_unicode_id = refs.alloc();
     let base_name = format!("INKL{}A+{}", (b'A' + index as u8) as char, face.base_name);
     let base_bytes = base_name.as_bytes();
     let cid_subtype = if font.is_cff {
@@ -2586,6 +3200,31 @@ fn write_font(pdf: &mut Pdf, index: usize, face: &FontFace, font: &PreparedFont,
         }
     }
     pdf.stream(to_unicode_id, cmap.finish().as_slice());
+    font_id
+}
+
+/// Resolved destination for a link annotation. Unresolved internal anchors
+/// (missing IDs, or an anchor whose page was never laid out) are rejected
+/// before the annotation object is allocated, so no `/Annots` entry can point
+/// at an object that is never written.
+enum ResolvedLink<'a> {
+    Uri(&'a [u8]),
+    Anchor(Ref, f32),
+}
+
+fn resolve_link<'a>(
+    link: &'a LinkAnnot,
+    anchors: &BTreeMap<String, (usize, f32)>,
+    page_ids: &[Ref],
+) -> Option<ResolvedLink<'a>> {
+    match &link.target {
+        LinkTarget::Uri(url) => Some(ResolvedLink::Uri(url.as_bytes())),
+        LinkTarget::Anchor(anchor) => {
+            let (page_index, y) = anchors.get(anchor)?;
+            let page = page_ids.get(*page_index).copied()?;
+            Some(ResolvedLink::Anchor(page, *y))
+        }
+    }
 }
 
 fn write_pdf(
@@ -2597,41 +3236,50 @@ fn write_pdf(
     metadata: &FrontMatter,
 ) -> io::Result<Vec<u8>> {
     let mut pdf = Pdf::new();
-    let catalog_id = Ref::new(1);
-    let pages_id = Ref::new(2);
-    let info_id = Ref::new(8);
+    let mut refs = RefAllocator::new();
+    let catalog_id = refs.alloc();
+    let pages_id = refs.alloc();
+    let info_id = refs.alloc();
 
     pdf.catalog(catalog_id).pages(pages_id);
-    let page_ids: Vec<Ref> = (0..pages.len())
-        .map(|index| Ref::new(1000 + index as i32))
-        .collect();
+    let page_ids: Vec<Ref> = pages.iter().map(|_| refs.alloc()).collect();
     pdf.pages(pages_id)
         .kids(page_ids.iter().copied())
         .count(page_ids.len() as i32);
 
-    for (index, (face, prepared)) in fonts.faces.iter().enumerate() {
-        write_font(&mut pdf, index, face, prepared, fonts.mono == Some(index));
-    }
+    let font_ids: Vec<Ref> = fonts
+        .faces
+        .iter()
+        .enumerate()
+        .map(|(index, (face, prepared))| {
+            write_font(
+                &mut pdf,
+                &mut refs,
+                index,
+                face,
+                prepared,
+                fonts.mono == Some(index),
+            )
+        })
+        .collect();
 
-    let image_refs_start = 100;
-    let image_count = images.data.len();
-    let mask_refs_start = image_refs_start + image_count as i32;
-    for (index, image) in images.data.into_iter().enumerate() {
-        let mut image_object = pdf.image_xobject(
-            Ref::new(image_refs_start + index as i32),
-            &image.compressed_rgb,
-        );
+    let mut image_ids = Vec::with_capacity(images.data.len());
+    for image in images.data {
+        let image_id = refs.alloc();
+        let mut image_object = pdf.image_xobject(image_id, &image.compressed_rgb);
         image_object.filter(pdf_writer::Filter::FlateDecode);
         image_object.width(image.width as i32);
         image_object.height(image.height as i32);
         image_object.color_space().device_rgb();
         image_object.bits_per_component(8);
-        if image.compressed_alpha.is_some() {
-            image_object.s_mask(Ref::new(mask_refs_start + index as i32));
+        let mask_id = image.compressed_alpha.as_ref().map(|_| refs.alloc());
+        if let Some(mask_id) = mask_id {
+            image_object.s_mask(mask_id);
         }
         image_object.finish();
         if let Some(alpha) = image.compressed_alpha {
-            let mut mask = pdf.image_xobject(Ref::new(mask_refs_start + index as i32), &alpha);
+            let mask_id = mask_id.expect("alpha stream has a mask id");
+            let mut mask = pdf.image_xobject(mask_id, &alpha);
             mask.filter(pdf_writer::Filter::FlateDecode);
             mask.width(image.width as i32);
             mask.height(image.height as i32);
@@ -2639,11 +3287,12 @@ fn write_pdf(
             mask.bits_per_component(8);
             mask.finish();
         }
+        image_ids.push(image_id);
     }
 
     let mut annotations = Vec::new();
-    for (index, (page_id, page_data)) in page_ids.iter().zip(pages.into_iter()).enumerate() {
-        let content_id = Ref::new(2000 + index as i32);
+    for (page_id, page_data) in page_ids.iter().zip(pages) {
+        let content_id = refs.alloc();
         let mut page = pdf.page(*page_id);
         page.media_box(Rect::new(0.0, 0.0, PAGE_W, PAGE_H));
         page.parent(pages_id);
@@ -2651,23 +3300,30 @@ fn write_pdf(
         if !page_data.links.is_empty() {
             let mut ids = Vec::with_capacity(page_data.links.len());
             for link in &page_data.links {
-                let id = Ref::new(10_000 + annotations.len() as i32);
+                // Resolve before allocating: a link whose anchor is missing
+                // must contribute neither an object nor an `/Annots` entry.
+                if resolve_link(link, anchors, &page_ids).is_none() {
+                    continue;
+                }
+                let id = refs.alloc();
                 ids.push(id);
                 annotations.push((id, *page_id, link.clone()));
             }
-            page.annotations(ids);
+            if !ids.is_empty() {
+                page.annotations(ids);
+            }
         }
         let mut resources = page.resources();
         let mut font_resources = resources.fonts();
-        for index in 0..fonts.faces.len() {
+        for (index, font_id) in font_ids.iter().enumerate() {
             let name = format!("F{}", index + 1);
-            font_resources.pair(Name(name.as_bytes()), font_ref(index));
+            font_resources.pair(Name(name.as_bytes()), *font_id);
         }
         font_resources.finish();
         let mut objects = resources.x_objects();
-        for image_index in 0..image_count {
+        for (image_index, image_id) in image_ids.iter().enumerate() {
             let name = format!("Im{image_index}").into_bytes();
-            objects.pair(Name(&name), Ref::new(image_refs_start + image_index as i32));
+            objects.pair(Name(&name), *image_id);
         }
         objects.finish();
         resources.finish();
@@ -2676,37 +3332,27 @@ fn write_pdf(
     }
 
     for (id, page_id, link) in annotations {
-        let target = match &link.target {
-            LinkTarget::Uri(url) => Some((ActionType::Uri, url.as_bytes(), None)),
-            LinkTarget::Anchor(anchor) => anchors.get(anchor).map(|(page_index, y)| {
-                (
-                    ActionType::GoTo,
-                    &b""[..],
-                    Some((page_ids.get(*page_index).copied(), *y)),
-                )
-            }),
-        };
-        let Some((action_type, url, destination)) = target else {
-            continue;
-        };
+        let target =
+            resolve_link(&link, anchors, &page_ids).expect("unresolvable links are not queued");
         let mut annotation = pdf.annotation(id);
         annotation
             .subtype(AnnotationType::Link)
             .rect(link.rect)
             .border(0.0, 0.0, 0.0, None)
             .page(page_id);
-        if let Some((dest_page, y)) = destination {
-            if let Some(dest_page) = dest_page {
+        match target {
+            ResolvedLink::Anchor(dest_page, y) => {
                 let mut action = annotation.action();
-                action.action_type(action_type);
+                action.action_type(ActionType::GoTo);
                 action.destination().page(dest_page).xyz(0.0, y, None);
                 action.finish();
             }
-        } else {
-            let mut action = annotation.action();
-            action.action_type(action_type);
-            action.uri(Str(url));
-            action.finish();
+            ResolvedLink::Uri(url) => {
+                let mut action = annotation.action();
+                action.action_type(ActionType::Uri);
+                action.uri(Str(url));
+                action.finish();
+            }
         }
         annotation.finish();
     }
@@ -2734,6 +3380,847 @@ mod tests {
 
     use super::super::parse_document_with_metadata;
     use super::*;
+
+    #[test]
+    fn remaining_missing_cjk_character_is_reported() {
+        let document_cjk = BTreeSet::from(['界']);
+        assert_eq!(
+            unsupported_cjk(&BTreeSet::from(['😀', '界', '?']), &document_cjk),
+            Some('界')
+        );
+        // Non-CJK leftovers keep the emoji/`?` degradation path.
+        assert_eq!(
+            unsupported_cjk(&BTreeSet::from(['😀', '?']), &document_cjk),
+            None
+        );
+        // A CJK glyph used only by an optional generated label is not fatal.
+        assert_eq!(
+            unsupported_cjk(&BTreeSet::from(['界']), &BTreeSet::new()),
+            None
+        );
+        assert_eq!(unsupported_cjk(&BTreeSet::new(), &document_cjk), None);
+    }
+
+    /// Mirrors `render`'s mandatory-CJK pass so the collector tests do not need
+    /// a renderable document or an installed font.
+    fn required_cjk(used: &BTreeSet<char>) -> BTreeSet<char> {
+        used.iter()
+            .copied()
+            .filter(|&c| is_cjk_required(c))
+            .collect()
+    }
+
+    #[test]
+    fn optional_callout_labels_are_collected_for_fonts_but_not_required() {
+        let document = Document {
+            title: None,
+            blocks: vec![Block::Quote {
+                kind: Some("备注"),
+                blocks: vec![Block::Paragraph(vec![Inline::Text("正文".into())])],
+            }],
+        };
+        let mut used = BTreeSet::new();
+        collect_document_chars(&document, &mut used);
+        // `render` computes `document_cjk` at this point, before the optional
+        // label pass.
+        let document_cjk = required_cjk(&used);
+        assert!(!document_cjk.contains(&'备'));
+        assert!(!document_cjk.contains(&'注'));
+        assert!(document_cjk.contains(&'正'));
+
+        collect_optional_label_chars(&document.blocks, &mut used);
+        assert!(used.contains(&'备'));
+        assert!(used.contains(&'注'));
+        // The label is available to prepare/fallback but still not mandatory.
+        assert!(!document_cjk.contains(&'备'));
+        assert!(!document_cjk.contains(&'注'));
+    }
+
+    #[test]
+    fn optional_footnote_labels_are_collected_but_not_required() {
+        let document = Document {
+            title: None,
+            blocks: vec![Block::Footnote {
+                label: "註".into(),
+                blocks: vec![Block::Paragraph(vec![Inline::Text("正文".into())])],
+            }],
+        };
+        let mut used = BTreeSet::new();
+        collect_document_chars(&document, &mut used);
+        let document_cjk = required_cjk(&used);
+        assert!(!document_cjk.contains(&'註'));
+        collect_optional_label_chars(&document.blocks, &mut used);
+        assert!(
+            used.contains(&'註'),
+            "a non-ASCII footnote label is drawable after the optional pass"
+        );
+        assert!(!document_cjk.contains(&'註'));
+    }
+
+    #[test]
+    fn optional_callout_labels_are_found_in_nested_containers() {
+        fn label(kind: &'static str) -> Block {
+            Block::Quote {
+                kind: Some(kind),
+                blocks: vec![Block::Paragraph(vec![Inline::Text("body".into())])],
+            }
+        }
+        let document = Document {
+            title: None,
+            blocks: vec![
+                label("备注"),
+                Block::List {
+                    ordered: false,
+                    start: 1,
+                    items: vec![crate::rendering::ListItem {
+                        checked: None,
+                        blocks: vec![label("提示")],
+                    }],
+                },
+                Block::Footnote {
+                    label: "壹".into(),
+                    blocks: vec![label("警告")],
+                },
+                Block::Details {
+                    open: false,
+                    summary: vec![Inline::Text("summary".into())],
+                    blocks: vec![label("谨慎")],
+                },
+                Block::Table {
+                    alignments: Vec::new(),
+                    headers: vec![vec![Inline::Text("header".into())]],
+                    rows: Vec::new(),
+                    source_range: None,
+                    column_widths: None,
+                },
+            ],
+        };
+        let mut used = BTreeSet::new();
+        collect_optional_label_chars(&document.blocks, &mut used);
+        for character in ['备', '注', '提', '示', '警', '告', '谨', '慎', '壹'] {
+            assert!(
+                used.contains(&character),
+                "missing nested label char {character}"
+            );
+        }
+    }
+
+    fn indexed_images(keys: &[(AssetKind, &str)]) -> Images {
+        Images {
+            by_source: keys
+                .iter()
+                .enumerate()
+                .map(|(index, (kind, source))| ((*kind, source.trim().to_string()), index))
+                .collect(),
+            // Real preloads always pair every `by_source` entry with decoded
+            // data. Use a comfortably large raster so an indexed image paints
+            // rather than falling back to its alt text.
+            data: keys
+                .iter()
+                .map(|_| ImageInfo {
+                    width: 400,
+                    height: 400,
+                    logical_size: Some((200.0, 50.0)),
+                    compressed_rgb: Vec::new(),
+                    compressed_alpha: None,
+                })
+                .collect(),
+            total_pixels: 0,
+            omits_remote_images: false,
+            emoji: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn document_cjk_collector_requires_only_text_that_is_painted() {
+        let mermaid = "graph TD\nA[节点]-->B";
+        let math = "根号";
+        let document = Document {
+            title: None,
+            blocks: vec![
+                Block::Paragraph(vec![Inline::Text("正文，结束。".into())]),
+                Block::Code {
+                    language: Some("mermaid".into()),
+                    text: mermaid.into(),
+                },
+                Block::Code {
+                    language: Some("math".into()),
+                    text: math.into(),
+                },
+                // This local image preloaded, so its alt text is never painted.
+                Block::Paragraph(vec![Inline::Image {
+                    url: "asset.png".into(),
+                    title: String::new(),
+                    alt: "本地资源".into(),
+                    width: None,
+                    source_id: None,
+                }]),
+                // This local image failed to preload, so the alt text is the
+                // code-style fallback and must remain drawable.
+                Block::Paragraph(vec![Inline::Image {
+                    url: "missing.png".into(),
+                    title: String::new(),
+                    alt: "缺漏档案".into(),
+                    width: None,
+                    source_id: None,
+                }]),
+                // Remote images are replaced by their description label.
+                Block::Paragraph(vec![Inline::Image {
+                    url: "https://example.com/diagram.png".into(),
+                    title: String::new(),
+                    alt: "远程图片".into(),
+                    width: None,
+                    source_id: None,
+                }]),
+                Block::Table {
+                    alignments: Vec::new(),
+                    headers: vec![vec![Inline::Text("表头".into())]],
+                    rows: vec![vec![vec![Inline::Text("单元格".into())]]],
+                    source_range: None,
+                    column_widths: None,
+                },
+            ],
+        };
+        let images = indexed_images(&[
+            (AssetKind::Mermaid, mermaid),
+            (AssetKind::Math, math),
+            (AssetKind::Image, "asset.png"),
+        ]);
+        let mut used = BTreeSet::new();
+        collect_document_chars(&document, &mut used);
+        let mut required = BTreeSet::new();
+        collect_required_chars(&document, &images, None, &mut required);
+        let document_cjk = required_cjk(&required);
+        for character in [
+            '正', '文', '，', '。', // paragraph text and CJK punctuation
+            '缺', '漏', '档', '案', // alt text of an image that did not preload
+            '远', '程', '图', '片', // remote-image description label
+            '表', '头', '单', '元', '格', // table cells
+        ] {
+            assert!(
+                document_cjk.contains(&character),
+                "{character} should be required CJK"
+            );
+        }
+        // Rendered diagrams/math and a preloaded image replace their source or
+        // alt text, so those characters must not force a CJK font.
+        for character in ['节', '点', '根', '号', '本', '地', '资', '源'] {
+            assert!(
+                !document_cjk.contains(&character),
+                "{character} is not painted and must not be required"
+            );
+        }
+        // They still stay in `used` for font preparation and fallback.
+        for character in ['节', '点', '根', '号', '本', '地', '资', '源'] {
+            assert!(
+                used.contains(&character),
+                "{character} should remain available to font preparation"
+            );
+        }
+        // ASCII punctuation is never promoted to the CJK requirement.
+        assert!(!document_cjk.contains(&','));
+        assert!(!document_cjk.contains(&'.'));
+    }
+
+    #[test]
+    fn code_fence_language_is_never_required() {
+        let drawn = "graph TD\nA-->B";
+        let missing = "graph TD\nC-->D";
+        let document = Document {
+            title: None,
+            blocks: vec![
+                Block::Code {
+                    language: Some("mermaid".into()),
+                    text: drawn.into(),
+                },
+                Block::Code {
+                    language: Some("乙".into()),
+                    text: missing.into(),
+                },
+            ],
+        };
+        let images = indexed_images(&[(AssetKind::Mermaid, drawn)]);
+        let mut used = BTreeSet::new();
+        collect_document_chars(&document, &mut used);
+        let mut required = BTreeSet::new();
+        collect_required_chars(&document, &images, None, &mut required);
+        // `used` keeps every fence language for font preparation/fallback.
+        assert!(used.contains(&'m') && used.contains(&'乙'));
+        // The language only selects highlight colors and is never painted, so
+        // it must not become mandatory for either fence.
+        assert!(
+            !required.contains(&'m'),
+            "a drawn fence's language is metadata, not painted text"
+        );
+        assert!(
+            !required.contains(&'乙'),
+            "a source fence's language is metadata, not painted text"
+        );
+    }
+
+    #[test]
+    fn cjk_code_fence_language_survives_without_a_cjk_font() {
+        // The info string is not drawn; only the ASCII body is painted.
+        let document = Document {
+            title: None,
+            blocks: vec![Block::Code {
+                language: Some("中文".into()),
+                text: "plain ascii\n".into(),
+            }],
+        };
+        let images = indexed_images(&[]);
+        let mut required = BTreeSet::new();
+        collect_required_chars(&document, &images, None, &mut required);
+        let mut used = BTreeSet::new();
+        collect_document_chars(&document, &mut used);
+        assert!(
+            required_cjk(&required).is_empty(),
+            "an undrawn fence language must not require a CJK font"
+        );
+        // It still stays available to font preparation and fallback.
+        assert!(used.contains(&'中') && used.contains(&'文'));
+    }
+
+    fn images_with_math(entries: &[(&str, (f32, f32))]) -> Images {
+        let mut by_source = BTreeMap::new();
+        let mut data = Vec::new();
+        for (index, (source, logical)) in entries.iter().enumerate() {
+            by_source.insert((AssetKind::Math, source.trim().to_string()), index);
+            data.push(ImageInfo {
+                width: 1,
+                height: 1,
+                logical_size: Some(*logical),
+                compressed_rgb: Vec::new(),
+                compressed_alpha: None,
+            });
+        }
+        Images {
+            by_source,
+            data,
+            total_pixels: 0,
+            omits_remote_images: false,
+            emoji: BTreeMap::new(),
+        }
+    }
+
+    /// Local raster images with the given pixel dimensions. The collector only
+    /// needs `width`/`height` to reproduce layout's clamped paint size.
+    fn images_with_raster(entries: &[(&str, u32, u32)]) -> Images {
+        let mut by_source = BTreeMap::new();
+        let mut data = Vec::new();
+        for (index, (source, width, height)) in entries.iter().enumerate() {
+            by_source.insert((AssetKind::Image, source.trim().to_string()), index);
+            data.push(ImageInfo {
+                width: *width,
+                height: *height,
+                logical_size: None,
+                compressed_rgb: Vec::new(),
+                compressed_alpha: None,
+            });
+        }
+        Images {
+            by_source,
+            data,
+            total_pixels: 0,
+            omits_remote_images: false,
+            emoji: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn tiny_inline_images_keep_alt_cjk_required_only_beside_text() {
+        let alt = "示意图";
+        let url = "tiny.png";
+        let image = || Inline::Image {
+            url: url.into(),
+            title: String::new(),
+            alt: alt.into(),
+            width: None,
+            source_id: None,
+        };
+        // Layout paints an inline image at `min(size * 2.2, ...)`, so a square
+        // source would still exceed the minimum. A 1x1000000 source clamps to a
+        // height of at least 1pt but a derived width far below it, forcing the
+        // alt fallback while it flows beside text.
+        let tiny = images_with_raster(&[(url, 1, 1_000_000)]);
+        let budget = InlineBudget {
+            size: BODY_SIZE,
+            max_width: CONTENT_W,
+            image_max_height: 220.0,
+        };
+        assert!(
+            inline_image_paint_size(
+                &tiny.data[0],
+                budget.size,
+                budget.max_width,
+                budget.image_max_height
+            )
+            .is_none(),
+            "the fixture must fall below the painted inline minimum"
+        );
+        let inline = Document {
+            title: None,
+            blocks: vec![Block::Paragraph(vec![
+                Inline::Text("前".into()),
+                image(),
+                Inline::Text("后".into()),
+            ])],
+        };
+        let mut required = BTreeSet::new();
+        collect_required_chars(&inline, &tiny, None, &mut required);
+        for character in alt.chars() {
+            assert!(
+                required.contains(&character),
+                "{character} is painted as the inline image's alt fallback and must be required"
+            );
+        }
+
+        // A standalone local image paragraph is painted through `block_media`
+        // as a block figure, which has no inline 0.1pt minimum: the image is
+        // drawn and its alt text stays optional (R9-RD-5).
+        let standalone = Document {
+            title: None,
+            blocks: vec![Block::Paragraph(vec![image()])],
+        };
+        let mut not_required = BTreeSet::new();
+        collect_required_chars(&standalone, &tiny, None, &mut not_required);
+        for character in alt.chars() {
+            assert!(
+                !not_required.contains(&character),
+                "{character} is drawn as a block figure and must not be required"
+            );
+        }
+
+        // A normally sized image is drawn in either context, so its alt text
+        // is never painted.
+        let large = images_with_raster(&[(url, 400, 400)]);
+        let mut not_required = BTreeSet::new();
+        collect_required_chars(&inline, &large, None, &mut not_required);
+        for character in alt.chars() {
+            assert!(
+                !not_required.contains(&character),
+                "{character} is drawn as an image and must not be required"
+            );
+        }
+    }
+
+    #[test]
+    fn tiny_math_images_keep_source_cjk_required() {
+        let inline = "根号";
+        let fenced = "公式";
+        let document = Document {
+            title: None,
+            blocks: vec![
+                Block::Paragraph(vec![Inline::Math {
+                    source: inline.into(),
+                    display: false,
+                }]),
+                Block::Code {
+                    language: Some("math".into()),
+                    text: fenced.into(),
+                },
+            ],
+        };
+        // `append_math_tokens` falls back to `latex_plain` whenever an axis,
+        // even at the largest heading scale, cannot exceed 0.1pt.
+        let tiny = images_with_math(&[(inline, (0.02, 0.02)), (fenced, (0.02, 0.02))]);
+        let mut required = BTreeSet::new();
+        collect_required_chars(&document, &tiny, None, &mut required);
+        for character in ['根', '号', '公', '式'] {
+            assert!(
+                required.contains(&character),
+                "{character} is painted as fallback math text and must be required"
+            );
+        }
+        // A normally sized formula is painted as an image, so its source is
+        // not mandatory.
+        let large = images_with_math(&[(inline, (200.0, 50.0)), (fenced, (200.0, 50.0))]);
+        let mut not_required = BTreeSet::new();
+        collect_required_chars(&document, &large, None, &mut not_required);
+        for character in ['根', '号', '公', '式'] {
+            assert!(
+                !not_required.contains(&character),
+                "{character} is drawn as an image and must not be required"
+            );
+        }
+    }
+
+    /// A table whose first column is committed to one logical pixel, so the
+    /// layout itself makes that cell narrow instead of relying on the old 1pt
+    /// document-wide worst case.
+    fn table_with_narrow_first_column(math: Inline) -> Block {
+        let mut row = vec![Vec::new(); 12];
+        row[0] = vec![math];
+        let mut committed = vec![400.0; 12];
+        committed[0] = 1.0;
+        Block::Table {
+            alignments: Vec::new(),
+            headers: vec![Vec::new(); 12],
+            rows: vec![row],
+            source_range: None,
+            column_widths: Some(committed),
+        }
+    }
+
+    #[test]
+    fn wide_paragraph_math_does_not_require_its_source_cjk() {
+        let source = r"\text{中文} + a_1 + \cdots + a_{60}";
+        let document = Document {
+            title: None,
+            blocks: vec![Block::Paragraph(vec![Inline::Math {
+                source: source.into(),
+                display: false,
+            }])],
+        };
+        // A ~25:1 formula preloaded at its logical size fits the paragraph
+        // column, so layout paints the image and never draws the source text.
+        let images = images_with_math(&[(source, (500.0, 20.0))]);
+        let mut required = BTreeSet::new();
+        collect_required_chars(&document, &images, None, &mut required);
+        let document_cjk = required_cjk(&required);
+        assert!(
+            !document_cjk.contains(&'中') && !document_cjk.contains(&'文'),
+            "a paragraph formula drawn as an image must not require its source CJK"
+        );
+        // Simulate fonts that cannot draw the source CJK: no painted glyph uses
+        // them, so the export must not fail.
+        assert_eq!(
+            unsupported_cjk(&BTreeSet::from(['中', '文']), &document_cjk),
+            None
+        );
+    }
+
+    /// A 30-column table without committed widths. Layout gives each column
+    /// `TABLE_TEXT_SIZE * 3` plus a proportional share, not just the old floor,
+    /// so a 25:1 formula is painted as an image. The collector must use the
+    /// same baseline or it would demand CJK source glyphs that are never drawn.
+    #[test]
+    fn wide_uncommitted_table_math_does_not_require_its_source_cjk() {
+        let source = r"\text{中文} + a_1 + \cdots + a_{60}";
+        let columns = 30;
+        let table = |column_widths: Option<Vec<f32>>| -> Block {
+            let mut row = vec![Vec::new(); columns];
+            row[0] = vec![Inline::Math {
+                source: source.into(),
+                display: false,
+            }];
+            Block::Table {
+                alignments: Vec::new(),
+                headers: vec![Vec::new(); columns],
+                rows: vec![row],
+                source_range: None,
+                column_widths,
+            }
+        };
+        let document = Document {
+            title: None,
+            blocks: vec![table(None)],
+        };
+        let images = images_with_math(&[(source, (500.0, 20.0))]);
+        let context = |max_width| MathContext::Inline {
+            display: false,
+            budget: InlineBudget {
+                size: TABLE_TEXT_SIZE,
+                max_width,
+                image_max_height: 72.0,
+            },
+        };
+        let budgets = table_cell_content_widths(CONTENT_W, columns, None);
+        assert!(
+            !math_falls_back_to_text(&images, source, context(budgets[0])),
+            "the collector's shared allocation clears the fallback threshold"
+        );
+        // Layout adds the formula's own measured width and other columns may
+        // shrink because they measured wide. Even cap-sized neighbors leave
+        // enough room to paint the image.
+        let padding = table_padding(CONTENT_W, columns);
+        let mut widest_neighbors = vec![170.0 + padding * 2.0; columns];
+        widest_neighbors[0] = TABLE_TEXT_SIZE * 3.0;
+        let width =
+            distribute_table_widths(CONTENT_W, columns, &widest_neighbors)[0] - padding * 2.0;
+        assert!(
+            !math_falls_back_to_text(&images, source, context(width)),
+            "even with maximum measured neighbors the layout paints this formula"
+        );
+        let mut required = BTreeSet::new();
+        collect_required_chars(&document, &images, None, &mut required);
+        let document_cjk = required_cjk(&required);
+        assert!(
+            !document_cjk.contains(&'中') && !document_cjk.contains(&'文'),
+            "an image-painted formula must not require its source CJK"
+        );
+        // Simulate fonts that cannot draw the source CJK: no painted glyph
+        // needs them, so the export must not fail.
+        assert_eq!(
+            unsupported_cjk(&BTreeSet::from(['中', '文']), &document_cjk),
+            None
+        );
+
+        // The same table with a genuinely narrow committed first column:
+        // layout clamps the formula and paints its source, so the collector
+        // must keep those glyphs mandatory.
+        let mut committed = vec![400.0; columns];
+        committed[0] = 1.0;
+        let budgets = table_cell_content_widths(CONTENT_W, columns, Some(&committed));
+        assert!(
+            math_falls_back_to_text(&images, source, context(budgets[0])),
+            "a one-pixel committed column really falls back to source text"
+        );
+        let narrow = Document {
+            title: None,
+            blocks: vec![table(Some(committed))],
+        };
+        let mut required = BTreeSet::new();
+        collect_required_chars(&narrow, &images, None, &mut required);
+        assert!(
+            required.contains(&'中') && required.contains(&'文'),
+            "narrow cells that paint latex_plain must require the source CJK"
+        );
+    }
+
+    /// The collector and the real layout must reach the same image/text
+    /// decision for an uncommitted multi-column table with a wide formula.
+    /// With prepared metrics both sides call the same `table_widths`
+    /// measurement and row-sampling path, so even a table whose sampled
+    /// neighbors consume most of a narrow budget cannot drift.
+    #[test]
+    fn table_collector_and_layout_agree_on_uncommitted_wide_math() {
+        let source = r"\text{中文} + a_1 + \cdots + a_{60}";
+        let columns = 30;
+        let headers = vec![Vec::new(); columns];
+        let mut row = vec![Vec::new(); columns];
+        row[0] = vec![Inline::Math {
+            source: source.into(),
+            display: false,
+        }];
+        let rows = vec![row];
+        let document = Document {
+            title: None,
+            blocks: vec![Block::Table {
+                alignments: Vec::new(),
+                headers: headers.clone(),
+                rows: rows.clone(),
+                source_range: None,
+                column_widths: None,
+            }],
+        };
+        let images = images_with_math(&[(source, (500.0, 20.0))]);
+
+        // `table_widths` only measures the formula's image token here, so no
+        // real font faces are needed; an empty set keeps the test hermetic.
+        let fonts = FontSet {
+            faces: Vec::new(),
+            mono: None,
+        };
+        let layout = PdfLayout::new(&fonts, &images);
+        let padding = table_padding(CONTENT_W, columns);
+        let layout_widths = layout.table_widths(
+            &headers,
+            &rows,
+            None,
+            columns,
+            CONTENT_W,
+            TABLE_TEXT_SIZE,
+            padding,
+        );
+        let layout_budgets: Vec<f32> = layout_widths
+            .iter()
+            .map(|width| (width - padding * 2.0).max(1.0))
+            .collect();
+        let collector_budgets = table_cell_content_widths_with_metrics(
+            &layout, &headers, &rows, None, columns, CONTENT_W,
+        );
+        let context = |max_width| MathContext::Inline {
+            display: false,
+            budget: InlineBudget {
+                size: TABLE_TEXT_SIZE,
+                max_width,
+                image_max_height: 72.0,
+            },
+        };
+        let collector_fallback =
+            math_falls_back_to_text(&images, source, context(collector_budgets[0]));
+        let layout_fallback = math_falls_back_to_text(&images, source, context(layout_budgets[0]));
+        assert_eq!(
+            collector_budgets, layout_budgets,
+            "the collector must sample the same preferences the layout does"
+        );
+        assert_eq!(
+            collector_fallback, layout_fallback,
+            "collector and layout disagree: collector {collector_budgets:?}, layout {layout_budgets:?}"
+        );
+        assert!(
+            !collector_fallback,
+            "a wide formula in a multi-column table is painted as an image"
+        );
+
+        // The production collector path (with metrics) mirrors that decision.
+        let mut required = BTreeSet::new();
+        collect_required_chars(&document, &images, Some(&fonts), &mut required);
+        let document_cjk = required_cjk(&required);
+        assert!(
+            !document_cjk.contains(&'中') && !document_cjk.contains(&'文'),
+            "the metric-aware collector must not require source CJK for an image-painted formula"
+        );
+    }
+
+    /// A sampled wide neighbor can shrink the formula column below the point
+    /// where its image is paintable. The metric-aware collector must follow
+    /// the layout into the text fallback and keep the source CJK mandatory,
+    /// even though the metric-less baseline would still paint an image.
+    #[test]
+    fn table_collector_follows_sampled_neighbors_into_the_math_fallback() {
+        let source = r"\text{中文}";
+        let columns = 80;
+        let mut headers = vec![Vec::new(); columns];
+        headers[0] = vec![Inline::Math {
+            source: source.into(),
+            display: false,
+        }];
+        for header in &mut headers[1..] {
+            *header = vec![Inline::Text(
+                "wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww".into(),
+            )];
+        }
+        let rows = vec![vec![Vec::new(); columns]];
+        let document = Document {
+            title: None,
+            blocks: vec![Block::Table {
+                alignments: Vec::new(),
+                headers: headers.clone(),
+                rows: rows.clone(),
+                source_range: None,
+                column_widths: None,
+            }],
+        };
+        let images = images_with_math(&[(source, (500.0, 20.0))]);
+        let fonts = FontSet {
+            faces: Vec::new(),
+            mono: None,
+        };
+        let layout = PdfLayout::new(&fonts, &images);
+        let context = |max_width| MathContext::Inline {
+            display: false,
+            budget: InlineBudget {
+                size: TABLE_TEXT_SIZE,
+                max_width,
+                image_max_height: 72.0,
+            },
+        };
+        // Without metrics the formula column keeps the equal baseline share and
+        // looks paintable; the measured preference pushes it into fallback.
+        let baseline_budgets = table_cell_content_widths(CONTENT_W, columns, None);
+        assert!(
+            !math_falls_back_to_text(&images, source, context(baseline_budgets[0])),
+            "the metric-less baseline is the old, diverging prediction"
+        );
+        let collector_budgets = table_cell_content_widths_with_metrics(
+            &layout, &headers, &rows, None, columns, CONTENT_W,
+        );
+        let padding = table_padding(CONTENT_W, columns);
+        let layout_widths = layout.table_widths(
+            &headers,
+            &rows,
+            None,
+            columns,
+            CONTENT_W,
+            TABLE_TEXT_SIZE,
+            padding,
+        );
+        let layout_budget = (layout_widths[0] - padding * 2.0).max(1.0);
+        assert_eq!(collector_budgets[0], layout_budget);
+        assert!(
+            math_falls_back_to_text(&images, source, context(collector_budgets[0])),
+            "the measured neighbors must push the formula into latex_plain"
+        );
+        let mut required = BTreeSet::new();
+        collect_required_chars(&document, &images, Some(&fonts), &mut required);
+        assert!(
+            required.contains(&'中') && required.contains(&'文'),
+            "the collector must require the CJK source it will paint as fallback"
+        );
+    }
+
+    #[test]
+    fn narrow_cell_math_fallbacks_keep_source_cjk_required() {
+        let inline = "宽窄";
+        let fenced = "长高";
+        let document = Document {
+            title: None,
+            blocks: vec![
+                table_with_narrow_first_column(Inline::Math {
+                    source: inline.into(),
+                    display: false,
+                }),
+                Block::Code {
+                    language: Some("math".into()),
+                    text: fenced.into(),
+                },
+            ],
+        };
+        // The narrow committed cell clamps the formula, which falls back to
+        // source text even though it fits a fenced block.
+        let wide = images_with_math(&[(inline, (500.0, 5.0)), (fenced, (500.0, 5.0))]);
+        let mut required = BTreeSet::new();
+        collect_required_chars(&document, &wide, None, &mut required);
+        assert!(
+            required.contains(&'宽') && required.contains(&'窄'),
+            "inline math clamped by a narrow cell must require its source"
+        );
+        assert!(
+            !required.contains(&'长') && !required.contains(&'高'),
+            "the same wide formula still paints inside a fenced block"
+        );
+        // A formula with almost no width is clamped until its height collapses.
+        let tall = images_with_math(&[(inline, (1.0, 300.0)), (fenced, (1.0, 300.0))]);
+        let mut required = BTreeSet::new();
+        collect_required_chars(&document, &tall, None, &mut required);
+        assert!(
+            required.contains(&'宽') && required.contains(&'窄'),
+            "inline math clamped by a narrow cell must require its source"
+        );
+    }
+
+    #[test]
+    fn unsupported_cjk_reports_missing_cjk_punctuation() {
+        let document_cjk = BTreeSet::from(['。', '，', '！', '（', '：']);
+        for character in ['。', '，', '！', '（', '：'] {
+            assert_eq!(
+                unsupported_cjk(&BTreeSet::from([character]), &document_cjk),
+                Some(character),
+                "{character} should be reported when no font covers it"
+            );
+        }
+        // Non-CJK sets passed in defensively are ignored.
+        assert_eq!(
+            unsupported_cjk(&BTreeSet::from([',', '.']), &BTreeSet::from([',', '.']),),
+            None
+        );
+        // U+3000 is whitespace, not mandatory CJK content.
+        assert_eq!(
+            unsupported_cjk(&BTreeSet::from(['\u{3000}']), &BTreeSet::from(['\u{3000}'])),
+            None
+        );
+    }
+
+    #[test]
+    fn callout_labels_fall_back_to_english_copy() {
+        for (label, english) in [
+            ("备注", "Note"),
+            ("提示", "Tip"),
+            ("重要", "Important"),
+            ("警告", "Warning"),
+            ("谨慎", "Caution"),
+            ("Note", "Note"),
+            ("Custom", ""),
+        ] {
+            assert_eq!(
+                callout_label_fallback(label).unwrap_or(""),
+                english,
+                "unexpected fallback for {label}"
+            );
+        }
+    }
 
     fn acceptance_fixture() -> String {
         format!(
@@ -2813,7 +4300,9 @@ mod tests {
             .read_to_end(&mut pixels)
             .unwrap();
         assert_eq!(pixels.len(), 512 * 512 * 3);
-        assert_eq!(&pixels[..6], &[180, 74, 52, 127, 127, 127]);
+        // The alpha channel travels in the SMask, so RGB stays unpremultiplied:
+        // a translucent black pixel is stored as black, not blended to white.
+        assert_eq!(&pixels[..6], &[180, 74, 52, 0, 0, 0]);
         let mut alpha = Vec::new();
         flate2::read::ZlibDecoder::new(compressed_alpha.as_slice())
             .read_to_end(&mut alpha)
@@ -2882,6 +4371,58 @@ mod tests {
                 "expected both diagrams to be drawn from image objects"
             );
         }
+    }
+
+    #[test]
+    fn render_reports_missing_document_cjk_with_a_controlled_font_fixture() {
+        if std::env::var_os("INKLING_PDF_FONT").is_some() {
+            eprintln!(
+                "skipping render_reports_missing_document_cjk_with_a_controlled_font_fixture: INKLING_PDF_FONT overrides discovery"
+            );
+            return;
+        }
+        // A controlled candidate list keeps fontconfig and system fallback out
+        // of the test; a thread-local override avoids process-wide env vars.
+        #[cfg(target_os = "macos")]
+        let fixture = "/System/Library/Fonts/Supplemental/Verdana.ttf";
+        #[cfg(target_os = "windows")]
+        let fixture = r"C:\Windows\Fonts\arial.ttf";
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let fixture = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf";
+        let fixture = std::path::PathBuf::from(fixture);
+        if !fixture.is_file() {
+            eprintln!(
+                "skipping render_reports_missing_document_cjk_with_a_controlled_font_fixture: {} is not installed",
+                fixture.display()
+            );
+            return;
+        }
+        // Confirm the fixture is a usable Latin-only face before asserting on
+        // render's failure path; otherwise a subsetting failure would look like
+        // the missing-CJK error this test targets.
+        let usable = super::super::font::with_font_candidates(vec![(fixture.clone(), 0)], || {
+            FontFace::discover()
+                .ok()
+                .filter(|face| face.gid('界').is_none())
+                .is_some_and(|face| face.prepare(&"Hello 界".chars().collect()).is_ok())
+        });
+        if !usable {
+            eprintln!(
+                "skipping render_reports_missing_document_cjk_with_a_controlled_font_fixture: {} is not a usable Latin-only face",
+                fixture.display()
+            );
+            return;
+        }
+        let parsed = parse_document_with_metadata("Hello 界");
+        let result = super::super::font::with_font_candidates(vec![(fixture, 0)], || {
+            render(&parsed.document, &parsed.front_matter, None)
+        });
+        let error = result.expect_err("a Latin-only fixture must not cover 界");
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        assert!(
+            error.to_string().contains('界'),
+            "the error should name the unsupported character: {error}"
+        );
     }
 
     #[test]
@@ -2973,6 +4514,179 @@ mod tests {
     }
 
     #[test]
+    fn svg_natural_size_paints_at_logical_points_not_raster_pixels() {
+        let base = tempfile::tempdir().unwrap();
+        fs::write(
+            base.path().join("diagram.svg"),
+            br##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="5"><rect width="10" height="5" fill="#b44b35"/></svg>"##,
+        )
+        .unwrap();
+        let parsed = parse_document_with_metadata("![diagram](diagram.svg)\nAfter");
+        let images = preload_images(&parsed.document, Some(base.path()));
+        let image = &images.data[0];
+        // The SVG rasterizes at 2x for sharpness; its logical box stays 10x5.
+        assert_eq!((image.width, image.height), (20, 10));
+        assert_eq!(image.logical_size, Some((10.0, 5.0)));
+        let face = FontFace::discover().unwrap();
+        let font = face.prepare(&"After".chars().collect()).unwrap();
+        let fonts = FontSet {
+            faces: vec![(face, font)],
+            mono: None,
+        };
+        let mut layout = PdfLayout::new(&fonts, &images);
+        layout.blocks(&parsed.document.blocks, MARGIN_X);
+        let (mut pages, _) = layout.finish();
+        let painted = pages.remove(0).content.finish();
+        // 10x5 CSS pixels are 7.5x3.75 pt, not the 20x10 raster pixels.
+        assert!(
+            painted.starts_with(b"q\n7.5 0 0 3.75 "),
+            "{:?}",
+            &painted[..80.min(painted.len())]
+        );
+    }
+
+    #[test]
+    fn diagram_asset_scale_maps_raster_pixels_to_logical_points() {
+        // Mermaid/PlantUML/Markmap and local SVGs rasterize at pixel_scale 2.
+        let diagram = ImageInfo {
+            width: 20,
+            height: 10,
+            logical_size: Some((10.0, 5.0)),
+            compressed_rgb: Vec::new(),
+            compressed_alpha: None,
+        };
+        assert_eq!(
+            image_size(&diagram, CONTENT_W, None, CONTENT_H),
+            (7.5, 3.75)
+        );
+        // An explicit `{width=200}` is already converted to 150 pt by the
+        // caller, so the logical aspect ratio must drive the height.
+        assert_eq!(
+            image_size(&diagram, CONTENT_W, Some(150.0), CONTENT_H),
+            (150.0, 75.0)
+        );
+        // A raw raster without a recorded scale keeps the same 96 DPI rule.
+        let raster = ImageInfo {
+            width: 20,
+            height: 10,
+            logical_size: None,
+            compressed_rgb: Vec::new(),
+            compressed_alpha: None,
+        };
+        assert_eq!(image_size(&raster, CONTENT_W, None, CONTENT_H), (15.0, 7.5));
+    }
+
+    #[test]
+    fn exif_rotated_jpeg_uses_oriented_pdf_dimensions() {
+        let base = tempfile::tempdir().unwrap();
+        fs::write(
+            base.path().join("rotated.jpg"),
+            jpeg_with_orientation(40, 20, 6),
+        )
+        .unwrap();
+        let parsed = parse_document_with_metadata("![](rotated.jpg)");
+        let images = preload_images(&parsed.document, Some(base.path()));
+        let image = &images.data[0];
+        // decode_pdf_image applies the EXIF rotation before compression; the
+        // recorded logical box must match that oriented raster, not the 40x20
+        // JPEG header, or the painted image stretches.
+        assert_eq!((image.width, image.height), (20, 40));
+        assert_eq!(image.logical_size, Some((20.0, 40.0)));
+        // 20x40 CSS pixels are 15x30 pt and keep the 1:2 ratio.
+        assert_eq!(image_size(image, CONTENT_W, None, CONTENT_H), (15.0, 30.0));
+    }
+
+    /// Builds a JPEG whose first metadata segment is an Exif APP1 block with
+    /// the given orientation tag (a minimal little-endian TIFF IFD).
+    fn jpeg_with_orientation(width: u32, height: u32, orientation: u8) -> Vec<u8> {
+        let image = DynamicImage::new_rgb8(width, height);
+        let mut encoded = Cursor::new(Vec::new());
+        image.write_to(&mut encoded, ImageFormat::Jpeg).unwrap();
+        let jpeg = encoded.into_inner();
+        assert_eq!(&jpeg[..2], [0xFF, 0xD8]);
+        let mut exif = Vec::new();
+        exif.extend_from_slice(b"Exif\0\0");
+        exif.extend_from_slice(b"II");
+        exif.extend_from_slice(&42u16.to_le_bytes());
+        exif.extend_from_slice(&8u32.to_le_bytes());
+        exif.extend_from_slice(&1u16.to_le_bytes());
+        exif.extend_from_slice(&0x0112u16.to_le_bytes());
+        exif.extend_from_slice(&3u16.to_le_bytes());
+        exif.extend_from_slice(&1u32.to_le_bytes());
+        exif.extend_from_slice(&u32::from(orientation).to_le_bytes());
+        exif.extend_from_slice(&0u32.to_le_bytes());
+        let mut app1 = Vec::with_capacity(exif.len() + 2);
+        app1.extend_from_slice(&((exif.len() + 2) as u16).to_be_bytes());
+        app1.extend_from_slice(&exif);
+        let mut rotated = Vec::with_capacity(jpeg.len() + app1.len() + 2);
+        rotated.extend_from_slice(&jpeg[..2]);
+        rotated.extend_from_slice(&[0xFF, 0xE1]);
+        rotated.extend_from_slice(&app1);
+        rotated.extend_from_slice(&jpeg[2..]);
+        rotated
+    }
+
+    #[test]
+    fn inline_image_height_uses_logical_points_not_raster_pixels() {
+        // A 2x SVG raster is 40x20 pixels for a 20x10 CSS-pixel box. Inline
+        // layout must cap at 15x7.5 pt, not the raw raster's 40x20.
+        let diagram = ImageInfo {
+            width: 40,
+            height: 20,
+            logical_size: Some((20.0, 10.0)),
+            compressed_rgb: Vec::new(),
+            compressed_alpha: None,
+        };
+        assert_eq!(
+            inline_image_paint_size(&diagram, 10.0, CONTENT_W, CONTENT_H),
+            Some((15.0, 7.5))
+        );
+        // A raw raster without a recorded scale is still 96 DPI.
+        let raster = ImageInfo {
+            width: 40,
+            height: 20,
+            logical_size: None,
+            compressed_rgb: Vec::new(),
+            compressed_alpha: None,
+        };
+        assert_eq!(
+            inline_image_paint_size(&raster, 10.0, CONTENT_W, CONTENT_H),
+            Some((30.0, 15.0))
+        );
+    }
+
+    #[test]
+    fn heading_anchor_stays_on_the_page_that_paints_the_heading() {
+        let parsed = parse_document_with_metadata("# Anchor window\n\nBody text");
+        let face = FontFace::discover().unwrap();
+        let mut used = BTreeSet::new();
+        collect_document_chars(&parsed.document, &mut used);
+        let prepared = face.prepare(&used).unwrap();
+        let fonts = FontSet {
+            faces: vec![(face, prepared)],
+            mono: None,
+        };
+        let images = preload_images(&parsed.document, None);
+        let mut layout = PdfLayout::new(&fonts, &images);
+        let Block::Heading { level, inlines, .. } = &parsed.document.blocks[0] else {
+            panic!("expected a heading");
+        };
+        let lines = layout.heading_lines(*level, inlines, CONTENT_W);
+        let first = first_lines_height(&lines, 1);
+        // Enough room for `ensure(gap + line)` but not for `draw_lines`'s
+        // `line + 0.5` pad: the heading is flushed to the next page.
+        layout.has_page_content = true;
+        layout.y = MARGIN_BOTTOM + heading_gap(*level) + first + 0.25;
+        layout.blocks(&parsed.document.blocks, MARGIN_X);
+        let (pages, anchors) = layout.finish();
+        assert!(pages.len() >= 2);
+        assert_eq!(
+            anchors["anchor-window"].0, 1,
+            "the heading anchor must follow the flushed heading"
+        );
+    }
+
+    #[test]
     fn obsidian_embed_width_and_internal_wiki_link_reach_pdf() {
         let base = tempfile::tempdir().unwrap();
         image::RgbaImage::from_pixel(40, 20, image::Rgba([100, 129, 38, 255]))
@@ -3047,14 +4761,13 @@ mod tests {
             .arg("-list")
             .arg(&path)
             .output()
+            && output.status.success()
         {
-            if output.status.success() {
-                let list = String::from_utf8_lossy(&output.stdout);
-                assert!(
-                    list.contains("image"),
-                    "pdfimages did not list images:\n{list}"
-                );
-            }
+            let list = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                list.contains("image"),
+                "pdfimages did not list images:\n{list}"
+            );
         }
         let _ = fs::remove_file(path);
     }
@@ -3081,17 +4794,16 @@ mod tests {
             .arg("-list")
             .arg(&path)
             .output()
+            && output.status.success()
         {
-            if output.status.success() {
-                let list = String::from_utf8_lossy(&output.stdout);
-                assert!(
-                    list.lines()
-                        .filter(|line| line.split_whitespace().nth(2) == Some("image"))
-                        .count()
-                        >= 1,
-                    "inline math image missing:\n{list}"
-                );
-            }
+            let list = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                list.lines()
+                    .filter(|line| line.split_whitespace().nth(2) == Some("image"))
+                    .count()
+                    >= 1,
+                "inline math image missing:\n{list}"
+            );
         }
         let _ = fs::remove_file(path);
     }
@@ -3128,6 +4840,79 @@ mod tests {
     }
 
     #[test]
+    fn anchor_in_a_block_figure_paragraph_keeps_its_link_target() {
+        // The paragraph is painted as a block figure, not through the inline
+        // token flow, so the anchor must still be recorded for `[back](#fig)`.
+        let parsed = parse_document_with_metadata(
+            "<a id=\"fig\"></a>![diagram](missing-diagram.png)\n\n[back](#fig)\n",
+        );
+        let bytes = render(&parsed.document, &parsed.front_matter, None).unwrap();
+        assert!(
+            bytes.windows(5).any(|window| window == b"/GoTo"),
+            "an anchor in a block-media paragraph must resolve internal links"
+        );
+    }
+
+    #[test]
+    fn block_figure_anchor_records_the_top_not_the_painted_bottom() {
+        // Both the drawn-image path and the code fallback paint a block figure
+        // below `self.y`. Recording the post-paint `y` would place the GoTo
+        // destination under the image, so `[back](#fig)` would show the gap
+        // instead of the figure. The anchor must stay at the figure's top.
+        let image = Inline::Image {
+            url: "diagram.png".into(),
+            title: String::new(),
+            alt: "diagram".into(),
+            width: None,
+            source_id: None,
+        };
+        let document = |image: Inline| Document {
+            title: None,
+            blocks: vec![Block::Paragraph(vec![Inline::Anchor("fig".into()), image])],
+        };
+        let face = FontFace::discover().unwrap();
+        let font = face.prepare(&"diagram".chars().collect()).unwrap();
+        let fonts = FontSet {
+            faces: vec![(face, font)],
+            mono: None,
+        };
+
+        for (label, images, document) in [
+            (
+                "drawn image",
+                images_with_raster(&[("diagram.png", 400, 200)]),
+                document(image.clone()),
+            ),
+            ("code fallback", images_with_raster(&[]), document(image)),
+        ] {
+            let mut layout = PdfLayout::new(&fonts, &images);
+            layout.blocks(&document.blocks, MARGIN_X);
+            let (_pages, anchors) = layout.finish();
+            let (page, y) = anchors["fig"];
+            assert_eq!(page, 0, "{label}: figure starts on the first page");
+            assert!(
+                (y - (PAGE_H - MARGIN_TOP)).abs() < 0.5,
+                "{label}: anchor y {y} must sit at the figure top {}",
+                PAGE_H - MARGIN_TOP
+            );
+        }
+    }
+
+    #[test]
+    fn unresolved_internal_anchor_leaves_no_dangling_annotation() {
+        let parsed = parse_document_with_metadata("[missing](#no-such-anchor)");
+        let bytes = render(&parsed.document, &parsed.front_matter, None).unwrap();
+        assert!(
+            !bytes.windows(7).any(|window| window == b"/Annots"),
+            "an unresolved internal anchor must not produce an /Annots entry"
+        );
+        assert!(
+            !bytes.windows(6).any(|window| window == b"/GoTo"),
+            "an unresolved internal anchor must not produce a GoTo action"
+        );
+    }
+
+    #[test]
     fn pdf_list_and_footnote_markers_share_the_body_baseline() {
         let markdown = "- Parent item\n  - Nested item\n- [x] Checked item\n\nReference[^1].\n\n[^1]: Note body.\n";
         let parsed = parse_document_with_metadata(markdown);
@@ -3156,6 +4941,54 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    #[test]
+    fn pdf_numbers_named_footnotes_in_document_order() {
+        let markdown = "Reference[^note].\n\n[^other]: Other body.\n\n[^note]: Note body.\n";
+        let parsed = parse_document_with_metadata(markdown);
+        let bytes = render(&parsed.document, &parsed.front_matter, None).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("named-footnotes.pdf");
+        fs::write(&path, bytes).unwrap();
+        let Some(output) = pdftotext(&path, &["-layout"]) else {
+            return;
+        };
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.contains("[1]"), "{text}");
+        assert!(text.contains("1.") && text.contains("Note body."), "{text}");
+        assert!(
+            text.contains("2.") && text.contains("Other body."),
+            "{text}"
+        );
+        assert!(
+            !text.contains("[note]") && !text.contains("[other]"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn pdf_mixed_case_footnote_labels_share_numbering_and_anchors() {
+        let markdown = "A[^note] and B[^Other].\n\n[^Note]: Note body.\n\n[^other]: Other body.\n";
+        let parsed = parse_document_with_metadata(markdown);
+        let bytes = render(&parsed.document, &parsed.front_matter, None).unwrap();
+        assert!(
+            bytes.windows(5).any(|window| window == b"/GoTo"),
+            "mixed-case footnote anchors must resolve to an internal destination"
+        );
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("mixed-case-footnotes.pdf");
+        fs::write(&path, bytes).unwrap();
+        let Some(output) = pdftotext(&path, &["-layout"]) else {
+            return;
+        };
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.contains("[1]") && text.contains("[2]"), "{text}");
+        assert!(text.contains("1.") && text.contains("Note body."), "{text}");
+        assert!(
+            text.contains("2.") && text.contains("Other body."),
+            "{text}"
+        );
     }
 
     #[test]
@@ -3350,5 +5183,60 @@ mod tests {
             );
         }
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn indirect_refs_are_allocated_monotonically_and_uniquely() {
+        let mut refs = RefAllocator::new();
+        let ids: Vec<i32> = (0..4096).map(|_| refs.alloc().get()).collect();
+        assert_eq!(ids[0], 1, "zero is reserved for the PDF free entry");
+        assert!(
+            ids.windows(2).all(|pair| pair[1] == pair[0] + 1),
+            "allocator must be monotonic"
+        );
+        assert_eq!(
+            ids.iter().copied().collect::<BTreeSet<_>>().len(),
+            ids.len(),
+            "allocator must never repeat an id"
+        );
+    }
+
+    #[test]
+    fn pdf_with_more_than_a_thousand_pages_finishes_with_unique_ids() {
+        // Fixed per-kind id ranges used to collide once the page count reached
+        // 1001 (`Ref(2000)` was both a content stream and a page object).
+        let pages: Vec<Page> = (0..1001).map(|_| Page::default()).collect();
+        let fonts = FontSet {
+            faces: Vec::new(),
+            mono: None,
+        };
+        let bytes = write_pdf(
+            &fonts,
+            indexed_images(&[]),
+            pages,
+            &BTreeMap::new(),
+            "large document",
+            &FrontMatter::default(),
+        )
+        .expect("PDF write");
+        assert!(bytes.starts_with(b"%PDF-"));
+
+        // Cross-reference tables and streams contain binary bytes; object
+        // headers are still ASCII and survive a lossy decode.
+        let text = String::from_utf8_lossy(&bytes);
+        let mut ids = text
+            .lines()
+            .filter_map(|line| {
+                let mut fields = line.split_whitespace();
+                let id = fields.next()?.parse::<i32>().ok()?;
+                (fields.next() == Some("0") && fields.next() == Some("obj")).then_some(id)
+            })
+            .collect::<Vec<_>>();
+        // pdf-writer panics on duplicates before returning, but assert the
+        // emitted object table independently as well.
+        assert!(ids.len() >= 1002, "expected at least one object per page");
+        ids.sort_unstable();
+        let unique = ids.iter().copied().collect::<BTreeSet<_>>();
+        assert_eq!(ids.len(), unique.len(), "object ids must be unique");
     }
 }

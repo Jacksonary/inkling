@@ -227,6 +227,68 @@ fn display_key(key: &str, mac: bool) -> String {
     }
 }
 
+/// Convert a GPUI binding (`ctrl-shift-b`, `cmd-alt-enter`) into the ARIA
+/// `keyshortcuts` syntax (`Control+Shift+B`, `Meta+Alt+Enter`).
+fn aria_binding(binding: &str) -> String {
+    let mut rest = binding;
+    let mut control = false;
+    let mut alt = false;
+    let mut shift = false;
+    let mut meta = false;
+
+    loop {
+        if let Some(next) = rest.strip_prefix("ctrl-") {
+            control = true;
+            rest = next;
+        } else if let Some(next) = rest.strip_prefix("cmd-") {
+            meta = true;
+            rest = next;
+        } else if let Some(next) = rest.strip_prefix("alt-") {
+            alt = true;
+            rest = next;
+        } else if let Some(next) = rest.strip_prefix("shift-") {
+            shift = true;
+            rest = next;
+        } else {
+            break;
+        }
+    }
+
+    let key = match rest {
+        "enter" => "Enter".to_owned(),
+        "space" => "Space".to_owned(),
+        "escape" => "Escape".to_owned(),
+        "tab" => "Tab".to_owned(),
+        "backspace" => "Backspace".to_owned(),
+        "delete" => "Delete".to_owned(),
+        "pageup" => "PageUp".to_owned(),
+        "pagedown" => "PageDown".to_owned(),
+        "minus" | "-" => "-".to_owned(),
+        _ if rest.len() == 1 && rest.as_bytes()[0].is_ascii_alphabetic() => {
+            rest.to_ascii_uppercase()
+        }
+        _ => rest.to_owned(),
+    };
+    format!("{}{key}", modifier_prefix(control, alt, shift, meta))
+}
+
+fn modifier_prefix(control: bool, alt: bool, shift: bool, meta: bool) -> String {
+    let mut prefix = String::new();
+    if control {
+        prefix.push_str("Control+");
+    }
+    if alt {
+        prefix.push_str("Alt+");
+    }
+    if meta {
+        prefix.push_str("Meta+");
+    }
+    if shift {
+        prefix.push_str("Shift+");
+    }
+    prefix
+}
+
 struct CommandSpec {
     command: Command,
     label: fn() -> &'static str,
@@ -332,7 +394,7 @@ define_commands! {
         shortcut: Shortcut::with_alternate("ctrl-shift-tab", "ctrl-shift-tab", "cmd-shift-[", "ctrl-pageup"),
         availability: MultipleTabs,
     },
-    CommandPalette {
+    OpenPalette {
         label: || tr!("命令面板", "Command Palette"),
         group: Edit,
         shortcut: Shortcut::new("cmd-shift-p", "ctrl-shift-p"),
@@ -713,6 +775,64 @@ define_commands! {
 }
 
 impl Command {
+    /// Resolve a menu action back to its palette metadata entry. The self-drawn
+    /// Windows/Linux menu uses this for shortcut labels and accessibility
+    /// metadata so it does not need a second command table.
+    pub(super) fn for_action(action: &dyn gpui::Action) -> Option<Self> {
+        macro_rules! map_actions {
+            ($($command:ident => $action:ident),+ $(,)?) => {
+                $(
+                    if action.partial_eq(&crate::actions::$action) {
+                        return Some(Self::$command);
+                    }
+                )+
+            };
+        }
+        map_actions! {
+            NewNote => NewNote,
+            OpenFile => OpenNote,
+            OpenFolder => OpenFolder,
+            QuickOpen => QuickOpen,
+            OpenRecent => OpenRecent,
+            Save => SaveNote,
+            SaveAs => SaveCopy,
+            CloseTab => CloseNote,
+            QuitApp => QuitApp,
+            ExportHtml => ExportHtml,
+            ExportPdf => ExportPdf,
+            Print => PrintDocument,
+            Undo => UndoDocument,
+            Redo => RedoDocument,
+            OpenPalette => OpenCommandPalette,
+            Find => FindInDocument,
+            Replace => ReplaceInDocument,
+            SearchFiles => FocusSearch,
+            Bold => FormatBold,
+            Italic => FormatItalic,
+            Strikethrough => FormatStrike,
+            InlineCode => FormatCode,
+            Link => FormatLink,
+            Heading1 => Heading1,
+            Heading2 => Heading2,
+            Heading3 => Heading3,
+            Quote => Quote,
+            BulletList => BulletList,
+            NumberedList => NumberedList,
+            TaskList => TaskList,
+            InsertTable => InsertTable,
+            InsertImage => InsertImage,
+            RichMode => RichMode,
+            SourceMode => SourceMode,
+            ReadingMode => ReadingMode,
+            ToggleOutline => ToggleOutline,
+            ToggleFocus => ToggleFocusMode,
+            ToggleTypewriter => ToggleTypewriterMode,
+            ToggleSidebar => ToggleSidebar,
+            Preferences => OpenPreferences,
+        }
+        None
+    }
+
     fn spec(self) -> &'static CommandSpec {
         Self::SPECS
             .iter()
@@ -726,6 +846,20 @@ impl Command {
 
     pub(super) fn shortcut(self) -> String {
         self.spec().shortcut.display()
+    }
+
+    /// ARIA `keyshortcuts` form. Unlike the display label this is normalized
+    /// (`Control+Shift+B`) and alternates are space-separated.
+    pub(super) fn aria_shortcut(self) -> String {
+        let shortcut = self.spec().shortcut;
+        let mut bindings = Vec::new();
+        if let Some(binding) = shortcut.binding() {
+            bindings.push(aria_binding(binding));
+        }
+        if let Some(binding) = shortcut.alternate_binding() {
+            bindings.push(aria_binding(binding));
+        }
+        bindings.join(" ")
     }
 
     pub(super) fn key_binding(
@@ -793,6 +927,89 @@ mod tests {
                 .count();
             assert_eq!(records, 1, "{command:?}");
         }
+    }
+
+    #[test]
+    fn every_menu_action_has_command_metadata() {
+        use super::super::menus::{NativeMenuState, app_menus};
+        use gpui::MenuItem;
+
+        fn walk(items: &[MenuItem], missing: &mut Vec<&'static str>, allowlist: &[&'static str]) {
+            for item in items {
+                match item {
+                    MenuItem::Action { action, .. } => {
+                        if Command::for_action(action.as_ref()).is_none()
+                            && !allowlist.contains(&action.name())
+                        {
+                            missing.push(action.name());
+                        }
+                    }
+                    MenuItem::Submenu(menu) => walk(&menu.items, missing, allowlist),
+                    _ => {}
+                }
+            }
+        }
+
+        let mut missing = Vec::new();
+        // Menu-only actions that intentionally have no palette metadata would
+        // be listed here. The current menu is fully covered.
+        for menu in app_menus(NativeMenuState::default()) {
+            walk(&menu.items, &mut missing, &[]);
+        }
+        assert!(missing.is_empty(), "unmapped menu actions: {missing:?}");
+    }
+
+    #[test]
+    fn menu_actions_map_to_the_same_command_metadata() {
+        assert_eq!(
+            Command::for_action(&crate::actions::ToggleSidebar),
+            Some(Command::ToggleSidebar)
+        );
+        assert_eq!(
+            Command::for_action(&crate::actions::SaveNote),
+            Some(Command::Save)
+        );
+        assert_eq!(
+            Command::for_action(&crate::actions::OpenNote),
+            Some(Command::OpenFile)
+        );
+        assert_eq!(
+            Command::for_action(&crate::actions::UndoDocument),
+            Some(Command::Undo)
+        );
+        assert_eq!(
+            Command::for_action(&super::super::OpenPreferences),
+            Some(Command::Preferences)
+        );
+    }
+
+    #[test]
+    fn aria_shortcuts_use_canonical_keyshortcut_tokens() {
+        assert_eq!(
+            Command::Bold.aria_shortcut(),
+            if cfg!(target_os = "macos") {
+                "Meta+B"
+            } else {
+                "Control+B"
+            }
+        );
+        assert_eq!(
+            Command::ToggleSidebar.aria_shortcut(),
+            if cfg!(target_os = "macos") {
+                "Meta+Shift+B"
+            } else {
+                "Control+Shift+B"
+            }
+        );
+        assert_eq!(
+            Command::NextTab.aria_shortcut(),
+            if cfg!(target_os = "macos") {
+                "Control+Tab Meta+Shift+]"
+            } else {
+                "Control+Tab Control+PageDown"
+            }
+        );
+        assert_eq!(Command::Strikethrough.aria_shortcut(), "");
     }
 
     #[test]

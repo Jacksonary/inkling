@@ -54,7 +54,7 @@ fn quote_prefix(line: &str, start: usize, blocks: &[Block], owner: u32) -> (Rang
             depth += 1;
             continue;
         }
-        if let Some((len, _, _, _)) = zorite_editor::list_prefix(trimmed)
+        if let Some((len, _, _, _)) = super::list_syntax::list_prefix(trimmed)
             && path(blocks, owner).any(|block| {
                 matches!(block.payload, BlockPayload::ListItem { marker: item, .. } if item == start + marker)
             })

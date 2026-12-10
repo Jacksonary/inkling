@@ -1,7 +1,7 @@
 //! Release acceptance and performance probes using offscreen GPUI windows.
 //!
 //! This file includes the production `src/editor.rs` directly so it exercises
-//! the same GPUI surface, Zorite dependency, and source model without touching
+//! the same GPUI surface and source model without touching
 //! the application's data directory or opening a visible window.
 //!
 //! These probes assert exact text fidelity. Timings are synchronous offscreen
@@ -17,7 +17,9 @@ use std::time::{Duration, Instant};
 
 use gpui::{Entity, EntityInputHandler, Focusable, TestAppContext, VisualContext};
 use inkling_qa_editor::editor::harness_observation::{EditorProof, ObservedBlockKind};
-use inkling_qa_editor::editor::{Editor, InlineFormat, Mode, RichSurface, ViewportAnchor};
+use inkling_qa_editor::editor::{
+    Editor, FindOptions, InlineFormat, Mode, RichSurface, SelectDocStart, ViewportAnchor,
+};
 
 const RICH_100K_BUDGET_MS: f64 = 33.0;
 const RICH_1M_BUDGET_MS: f64 = 50.0;
@@ -31,12 +33,23 @@ const REPEATED_HEADING_DEMOTIONS: usize = 8;
 /// Structural newlines exclude the first sample and retain candidate-r4's 48
 /// measured samples. The 30/75/120 ms p50/p95/max ceilings are the stricter
 /// r6-local contract; a 50 ms single ceiling must not reappear beside them.
+/// Keep the inclusive `<=` comparisons next to the assertions in sync with
+/// PERF_STRUCTURAL_EDIT_CEILINGS_MS in scripts/check-full-integration.py.
 const STRUCTURAL_EDIT_SAMPLES: usize = 48;
 const STRUCTURAL_EDIT_P50_BUDGET_MS: f64 = 30.0;
 const STRUCTURAL_EDIT_P95_BUDGET_MS: f64 = 75.0;
 const RICH_5M_TARGET_P50_MS: f64 = 10.0;
 const RICH_5M_FIRST_KEY_BUDGET_MS: f64 = 50.0;
 const RICH_5M_TARGET_P95_MS: f64 = 50.0;
+/// Hard regression ceilings, separate from the product targets above. The
+/// product targets are reported as GAP by `check-full-integration.py` so
+/// shared-runner noise does not fail every run. These ceilings are deliberately
+/// wide (local baseline is roughly 23 ms first_key and 3 ms edit p95) but
+/// finite: a 10-100x regression must fail the harness instead of silently
+/// passing as a GAP. Keep these in sync with PERF_REGRESSION_CEILINGS in
+/// scripts/check-full-integration.py.
+const RICH_5M_FIRST_KEY_CEILING_MS: f64 = 500.0;
+const RICH_5M_EDIT_P95_CEILING_MS: f64 = 300.0;
 
 fn draw(cx: &mut gpui::VisualTestContext) {
     cx.update(|window, cx| {
@@ -138,7 +151,6 @@ fn rss_fields() -> String {
 
 fn surface_name(surface: Option<RichSurface>) -> &'static str {
     match surface {
-        Some(RichSurface::Zorite) => "zorite",
         Some(RichSurface::Native) => "native",
         None => "none",
     }
@@ -158,12 +170,10 @@ fn type_text_once(
     surface: RichSurface,
     text: &str,
 ) {
-    match surface {
-        RichSurface::Zorite => cx.simulate_input(text),
-        RichSurface::Native => cx.update_window_entity(view, |ed, window, cx| {
-            EntityInputHandler::replace_text_in_range(ed, None, text, window, cx);
-        }),
-    }
+    let RichSurface::Native = surface;
+    cx.update_window_entity(view, |ed, window, cx| {
+        EntityInputHandler::replace_text_in_range(ed, None, text, window, cx);
+    });
     draw(cx);
 }
 
@@ -429,7 +439,7 @@ fn reversed_selection_survives_modes_and_rich_uses_native() {
         EntityInputHandler::set_selected_text_range(ed, end_utf16..end_utf16, window, cx);
     });
     let focus = view.read_with(cx, |ed, app| ed.focus_handle(app));
-    cx.update(|window, cx| focus.dispatch_action(&zorite_editor::SelectDocStart, window, cx));
+    cx.update(|window, cx| focus.dispatch_action(&SelectDocStart, window, cx));
     draw(cx);
     let expected = 0..end_utf16;
     let selected = cx.update_window_entity(&view, |ed, window, cx| {
@@ -512,7 +522,7 @@ fn native_wrap_selection_survives_entering_source_without_a_frame_flush() {
     // Keep the formatting and mode switch in one update. Source must reuse
     // the selection from the formatting transaction before the next draw.
     cx.update_window_entity(&view, |ed, window, cx| {
-        assert!(ed.find_text(query, window, cx));
+        assert!(ed.find_text(query, FindOptions::default(), window, cx));
         ed.toggle_inline_format(InlineFormat::Bold, window, cx);
         assert_eq!(
             EntityInputHandler::selected_text_range(ed, false, window, cx)
@@ -738,12 +748,24 @@ fn native_rich_five_mib_typing_is_exact_and_measured() {
         &first_before,
         &first_after,
     );
+    // The product first-key target is 50 ms and is reported as a GAP by the
+    // Python runner. This hard ceiling only catches a gross regression that
+    // must not be allowed to pass as an informational gap.
+    assert!(
+        first_demotion <= Duration::from_millis(RICH_5M_FIRST_KEY_CEILING_MS as u64),
+        "5 MiB Native Rich first key exceeded the {RICH_5M_FIRST_KEY_CEILING_MS} ms regression ceiling: {first_demotion:?}"
+    );
 
     let edit = measure_typing(cx, &view, surface, NORMAL_EDIT_SAMPLES);
     assert!(
         edit.samples >= 40,
         "the 5 MiB normal-edit class needs at least 40 samples; got {}",
         edit.samples
+    );
+    assert!(
+        edit.p95 <= Duration::from_millis(RICH_5M_EDIT_P95_CEILING_MS as u64),
+        "5 MiB Native Rich steady-state edit p95 exceeded the {RICH_5M_EDIT_P95_CEILING_MS} ms regression ceiling: {:?}",
+        edit.p95
     );
     assert_eq!(
         view.read_with(cx, |ed, app| ed.text(app)),
@@ -1107,18 +1129,21 @@ fn native_rich_five_mib_typing_is_exact_and_measured() {
             "{name} structural timing needs at least 40 samples; got {}",
             summary.samples
         );
+        // Keep these comparisons inclusive, matching the `>` checks in
+        // PERF_STRUCTURAL_EDIT_CEILINGS_MS in scripts/check-full-integration.py:
+        // a sample exactly at 30/75/120 ms passes in both layers.
         assert!(
-            summary.max < Duration::from_millis(120),
+            summary.max <= Duration::from_millis(120),
             "{name} structural edit+draw max exceeded the 120 ms regression ceiling: {:?}",
             summary.max
         );
         assert!(
-            summary.p50 < Duration::from_millis(30),
+            summary.p50 <= Duration::from_millis(30),
             "{name} structural edit+draw p50 exceeded the 30 ms local-path budget: {:?}",
             summary.p50
         );
         assert!(
-            summary.p95 < Duration::from_millis(75),
+            summary.p95 <= Duration::from_millis(75),
             "{name} structural edit+draw p95 exceeded the 75 ms regression ceiling: {:?}",
             summary.p95
         );
@@ -1472,7 +1497,7 @@ fn native_leading_blank_incremental_layout_matches_fresh_with_table_and_eof() {
             .find(|(candidate, _, _)| *candidate == line)
             .unwrap_or_else(|| panic!("layout row for line {line}"))
     };
-    let blank_height = font_size * zorite_editor::prose::BODY_LINE_RATIO;
+    let blank_height = font_size * inkling_qa_editor::editor::prose::BODY_LINE_RATIO;
     let paragraph_before = row(&before_rows, target_line);
     let paragraph_after = row(&incremental_rows, target_line + 1);
     let table_before = row(&before_rows, table_line);

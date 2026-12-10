@@ -1,12 +1,21 @@
 #!/usr/bin/env python3
 """Repeatable crash-recovery verification for Inkling's production StateStore.
 
-Each round creates an ordinary note and a dirty draft in a disposable tree,
-runs a distinct child process that writes the draft through the production
-`StateStore`, SIGKILLs that exact child, then starts another child that reads
-the snapshot through the production startup path. The recovered UTF-8 bytes
-must equal the draft bytes exactly while the original note bytes and metadata
-stay unchanged.
+Each round seeds a known previous snapshot, then runs a distinct child process
+that writes a dirty draft through the production `StateStore`. The child
+publishes a pre-write marker and a completion marker; the parent watches the
+state directory. Round one waits for completion and then SIGKILLs that exact
+child, so the complete new snapshot's encoding and decoding are always
+exercised. Later rounds SIGKILL at the first observable write activity, so the
+signal lands inside the atomic-write window. Another child then reads the
+snapshot through the production startup path.
+
+After the kill the target snapshot must decode to either the previous draft or
+the new draft. A truncated or half-written target (what an in-place truncate
+write would leave behind) fails the round. At least one round must recover the
+complete new draft; otherwise the new-snapshot encoding, decoding, and
+byte-fidelity path was never exercised and the whole run fails. The original
+note metadata and bytes must stay unchanged.
 
 The core gate needs only a Rust toolchain on POSIX macOS/Linux. It does not
 open a window, use a desktop session, read real Inkling state, or accept input
@@ -41,9 +50,37 @@ PRODUCTION_FILES = (
     "src/document.rs",
     "src/durability.rs",
     "src/i18n.rs",
+    "src/platform/mod.rs",
+    "src/platform/fs.rs",
+    "src/platform/paths.rs",
+    "src/platform/font.rs",
 )
 RECOVERY_FILE = "recovery.recover"
 DRAFT_FIXTURE_NONCE = "inkling-crash-recovery-v1"
+# The largest round writes this much text. The size keeps the copy window wide
+# enough for the parent to observe write activity and land SIGKILL inside it;
+# it stays below the production 64 MiB recovery limit.
+WRITE_WINDOW_DRAFT_BYTES = 16 * 1024 * 1024
+# A write this large leaves the atomic temporary file visible long enough that
+# changing the target without ever creating one proves a truncate-in-place
+# implementation, even if that write managed to run to completion before the
+# kill.
+ATOMIC_WITNESS_MIN_DRAFT_BYTES = 1 * 1024 * 1024
+# An atomic rename can change the target between two polls, and the child only
+# publishes its completion marker afterwards. Before treating that observation
+# as a truncate-in-place regression, keep re-checking the completion marker
+# while the target is stable; a rename changes the target once, whereas an
+# in-place write keeps changing it. Only a target that has remained stable for
+# this whole window with no completion marker counts as a failure.
+IN_PLACE_CONFIRMATION_POLLS = 12
+IN_PLACE_CONFIRMATION_SECONDS = 1.0
+# Fallback for callers that cannot supply the seeded target's inode: a
+# truncate-and-write produces at most two observable target states, so one or
+# two identity changes are not conclusive. Only a target rewritten repeatedly
+# changes three times. When the inode is available a same-inode size change is
+# already deterministic evidence, so this count is not consulted.
+IN_PLACE_CONFIRMATION_CHANGES = 3
+POLL_INTERVAL_SECONDS = 0.0005
 DISK_NOTE = (
     b"\xef\xbb\xbf# Ordinary note\r\n"
     b"\r\n"
@@ -168,8 +205,19 @@ def draft_payload(round_number: int) -> bytes:
         )
     else:
         line = "round three repeated prose 精确恢复 \u03bb \U0001f9ec\r\n"
-        text = "# Large dirty draft\n\n" + line * 4096 + "tail-without-newline"
+        repeats = WRITE_WINDOW_DRAFT_BYTES // len(line.encode("utf-8"))
+        text = "# Large dirty draft\n\n" + line * repeats + "tail-without-newline"
     return text.encode("utf-8")
+
+
+def old_draft_payload(round_number: int) -> bytes:
+    """A distinct, valid snapshot that the crash must preserve or replace."""
+    return (
+        f"# Previous snapshot {round_number}\n"
+        "\n"
+        "This snapshot was persisted before the crash round started.\n"
+        f"previous-round={round_number}\n"
+    ).encode("utf-8")
 
 
 def stat_identity(path: Path) -> tuple[int, int, int, int]:
@@ -177,20 +225,32 @@ def stat_identity(path: Path) -> tuple[int, int, int, int]:
     return (stat.st_size, stat.st_mtime_ns, stat.st_mode, stat.st_ino)
 
 
+def parse_marker(path: Path) -> dict[str, str] | None:
+    try:
+        contents = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeDecodeError):
+        return None
+    values: dict[str, str] = {}
+    for line in contents.splitlines():
+        key, separator, value = line.partition("=")
+        if separator:
+            values[key] = value
+    return values
+
+
 def wait_for_ready(proc: subprocess.Popen[str], ready: Path, nonce: str, timeout: float) -> dict[str, str]:
     deadline = time.monotonic() + timeout
+    required = {"protocol", "pid", "nonce", "bytes", "phase"}
     while time.monotonic() < deadline:
         if proc.poll() is not None:
             output = proc.stdout.read() if proc.stdout else ""
             raise VerificationError(
                 f"write child exited before the kill point with {proc.returncode}:\n{output}"
             )
-        if ready.is_file():
-            values: dict[str, str] = {}
-            for line in ready.read_text(encoding="utf-8").splitlines():
-                key, separator, value = line.partition("=")
-                if separator:
-                    values[key] = value
+        values = parse_marker(ready)
+        if values is not None and required <= values.keys():
             if values.get("protocol") != DRAFT_FIXTURE_NONCE:
                 raise VerificationError(f"unexpected ready marker: {values}")
             if values.get("pid") != str(proc.pid):
@@ -199,16 +259,161 @@ def wait_for_ready(proc: subprocess.Popen[str], ready: Path, nonce: str, timeout
                 )
             if values.get("nonce") != nonce:
                 raise VerificationError("ready marker nonce does not match this round")
+            if values.get("phase") != "pre-write":
+                raise VerificationError(
+                    f"ready marker reported phase {values.get('phase')!r}, expected pre-write"
+                )
             return values
-        time.sleep(0.02)
+        time.sleep(0.001)
     raise VerificationError(f"write child did not reach the ready marker within {timeout:g}s")
 
 
-def kill_exact_child(proc: subprocess.Popen[str], ready: Path, nonce: str, timeout: float) -> None:
+def observed_write_activity(state: Path, old_size: int) -> str | None:
+    """Describe the first observable sign that the production write started.
+
+    An atomic implementation creates a temporary file in the state directory
+    and leaves the target untouched until an atomic rename. A degraded
+    truncate-in-place implementation instead changes the target itself, which
+    this detector reports as ``in-place-target-write``. The caller confirms
+    that the change is not an atomic rename that landed between polls before
+    treating it as a failure.
+    """
+    try:
+        entries = list(state.iterdir())
+    except FileNotFoundError:
+        return "state-missing"
+    if any(entry.name != RECOVERY_FILE for entry in entries):
+        return "atomic-temp-file"
+    try:
+        size = (state / RECOVERY_FILE).stat().st_size
+    except FileNotFoundError:
+        return "target-removed"
+    if size != old_size:
+        return "in-place-target-write"
+    return None
+
+
+def kill_during_write(
+    proc: subprocess.Popen[str],
+    ready: Path,
+    done: Path,
+    state: Path,
+    old_size: int,
+    nonce: str,
+    timeout: float,
+    *,
+    old_identity: tuple[int, int, int, int] | None,
+    wait_for_completion: bool,
+) -> str:
     values = wait_for_ready(proc, ready, nonce, timeout)
     expected_bytes = int(values["bytes"])
     if expected_bytes < 0:
         raise VerificationError("ready marker reported a negative draft size")
+    deadline = time.monotonic() + timeout
+    phase = None
+    in_place_polls = 0
+    in_place_since: float | None = None
+    last_target_identity: tuple[int, int, int, int] | None = None
+    identity_changes = 0
+    # `in_place_confirmed` means the target was proven to be rewritten in
+    # place (its inode survived the size change, or the fallback change count
+    # was reached). A later `done` marker then describes a completed in-place
+    # write and must not excuse it.
+    in_place_confirmed = False
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            output = proc.stdout.read() if proc.stdout else ""
+            raise VerificationError(
+                f"write child exited before the kill point with {proc.returncode}:\n{output}"
+            )
+        if done.is_file() and not in_place_confirmed:
+            phase = "write-complete"
+            break
+        # The first round deliberately waits for the completion marker before
+        # SIGKILL. That deterministically exercises the new snapshot's encode,
+        # decode, and byte fidelity. Later rounds kill at the first observable
+        # write activity to prove the atomic-window behavior itself.
+        if not wait_for_completion:
+            activity = observed_write_activity(state, old_size)
+            if activity == "in-place-target-write":
+                # Read the target identity before honouring `done`. An atomic
+                # rename installs the temporary file's inode, so a size change
+                # that keeps the seeded snapshot's inode (with no temporary
+                # file in the state directory) is deterministic
+                # truncate-in-place evidence.
+                try:
+                    identity = stat_identity(state / RECOVERY_FILE)
+                except FileNotFoundError:
+                    identity = None
+                same_inode = (
+                    identity is not None
+                    and old_identity is not None
+                    and identity[3] == old_identity[3]
+                )
+                if same_inode:
+                    in_place_confirmed = True
+                # The marker can land between the check above and this read.
+                # Re-check it before treating a stable target as a failure;
+                # confirmed in-place evidence is not excused by a late marker.
+                if done.is_file() and not in_place_confirmed:
+                    phase = "write-complete"
+                    break
+                if same_inode:
+                    phase = activity
+                    break
+                # Fallback for callers that cannot provide the seeded inode:
+                # a rename changes the target once; a truncate-in-place write
+                # keeps changing it. Only enough accumulated identity changes
+                # (or a stable target with no marker) count as failure
+                # evidence, and the completion marker gets a sustained window
+                # to appear first.
+                now = time.monotonic()
+                if in_place_since is None:
+                    in_place_since = now
+                    last_target_identity = identity
+                    in_place_polls = 0
+                    identity_changes = 0
+                    in_place_confirmed = False
+                else:
+                    if identity != last_target_identity:
+                        # The marker can also land between the check above and
+                        # this stat.
+                        if done.is_file() and not in_place_confirmed:
+                            phase = "write-complete"
+                            break
+                        identity_changes += 1
+                        last_target_identity = identity
+                        in_place_polls = 0
+                        if identity_changes >= IN_PLACE_CONFIRMATION_CHANGES:
+                            in_place_confirmed = True
+                    else:
+                        in_place_polls += 1
+                stable = in_place_polls >= IN_PLACE_CONFIRMATION_POLLS
+                sustained = now - in_place_since >= IN_PLACE_CONFIRMATION_SECONDS
+                if in_place_confirmed and sustained:
+                    # Repeated rewrites are conclusive regardless of a `done`
+                    # marker that appears after the write eventually finishes.
+                    phase = activity
+                    break
+                if stable and sustained:
+                    # One last marker check: an atomic write publishes
+                    # `done` immediately after the rename, so a late
+                    # scheduler must not turn a successful rename into a
+                    # truncate-in-place verdict.
+                    phase = "write-complete" if done.is_file() else activity
+                    break
+            elif activity is not None:
+                phase = activity
+                break
+            else:
+                in_place_polls = 0
+                in_place_since = None
+                last_target_identity = None
+                identity_changes = 0
+                in_place_confirmed = False
+        time.sleep(POLL_INTERVAL_SECONDS)
+    if phase is None:
+        raise VerificationError(f"write child did not enter the write window within {timeout:g}s")
     os.kill(proc.pid, signal.SIGKILL)
     try:
         proc.wait(timeout=10)
@@ -218,6 +423,7 @@ def kill_exact_child(proc: subprocess.Popen[str], ready: Path, nonce: str, timeo
         raise VerificationError(
             f"write child exit was {proc.returncode}, expected SIGKILL ({-signal.SIGKILL})"
         )
+    return phase
 
 
 def read_metadata(path: Path) -> dict[str, str]:
@@ -247,16 +453,54 @@ def round_check(
     before = stat_identity(note)
     digest_before = hashlib.sha256(DISK_NOTE).hexdigest()
 
+    env = isolated_env(round_root)
+    env["INKLING_DATA_DIR"] = str(state)
+
+    # Seed a known previous snapshot. The crash may leave this snapshot or
+    # replace it with the new draft, but never a truncated mixture of the two.
+    old_draft = old_draft_payload(round_number)
+    old_draft_path = round_root / "previous.bin"
+    old_draft_path.write_bytes(old_draft)
+    seeded = subprocess.run(
+        [
+            str(binary),
+            "seed",
+            str(state),
+            str(workspace),
+            str(note),
+            str(old_draft_path),
+        ],
+        cwd=round_root,
+        env=env,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        timeout=child_timeout,
+    )
+    if seeded.returncode != 0:
+        tail = "\n".join(seeded.stdout.strip().splitlines()[-20:])
+        raise VerificationError(f"round {round_number}: seed child failed:\n{tail}")
+    snapshot = state / RECOVERY_FILE
+    if not snapshot.is_file() or snapshot.stat().st_size == 0:
+        raise VerificationError(f"round {round_number}: seed child did not create a snapshot")
+    old_snapshot = snapshot.read_bytes()
+    old_size = len(old_snapshot)
+    # The seed wrote the target with an atomic rename, so this identity fixes
+    # the inode that a later atomic rename must replace. A write child that
+    # changes the size without changing this inode is truncating in place.
+    old_identity = stat_identity(snapshot)
+
     draft = draft_payload(round_number)
+    if draft == old_draft:
+        raise VerificationError(f"round {round_number}: old and new drafts must differ")
     draft_path = round_root / "draft.bin"
     ready = round_root / "write.ready"
+    done = round_root / "write.done"
     recovered = round_root / "recovered.bin"
     metadata = round_root / "restore.meta"
     draft_path.write_bytes(draft)
     nonce = f"round-{round_number}-{os.getpid()}-{time.time_ns()}"
 
-    env = isolated_env(round_root)
-    env["INKLING_DATA_DIR"] = str(state)
     create = [
         str(binary),
         "write",
@@ -265,6 +509,7 @@ def round_check(
         str(note),
         str(draft_path),
         str(ready),
+        str(done),
         nonce,
     ]
     child = subprocess.Popen(
@@ -276,7 +521,17 @@ def round_check(
         stderr=subprocess.STDOUT,
     )
     try:
-        kill_exact_child(child, ready, nonce, child_timeout)
+        kill_phase = kill_during_write(
+            child,
+            ready,
+            done,
+            state,
+            old_size,
+            nonce,
+            child_timeout,
+            old_identity=old_identity,
+            wait_for_completion=round_number == 1,
+        )
     finally:
         # This PID came from the Popen above. Reap it if the readiness check
         # failed before SIGKILL so no test process can outlive the round.
@@ -285,15 +540,40 @@ def round_check(
             child.wait(timeout=10)
     child_output = child.stdout.read() if child.stdout else ""
 
-    snapshot = state / RECOVERY_FILE
-    if not snapshot.is_file() or snapshot.stat().st_size == 0:
+    # An atomic replacement never touches the target before its rename and
+    # always exposes a temporary file first. For a draft large enough that the
+    # temporary file cannot be missed, observing the target change without that
+    # witness is a truncate-in-place regression even when the new bytes happen
+    # to be complete.
+    if (
+        kill_phase == "in-place-target-write"
+        and len(draft) >= ATOMIC_WITNESS_MIN_DRAFT_BYTES
+    ):
         raise VerificationError(
-            f"round {round_number}: recovery snapshot missing after SIGKILL\n{child_output}"
+            f"round {round_number}: the recovery target changed without an atomic temporary "
+            f"file (kill phase {kill_phase}); the production snapshot write is not atomic"
+        )
+
+    if not snapshot.is_file():
+        raise VerificationError(
+            f"round {round_number}: recovery snapshot is missing after SIGKILL "
+            f"(kill phase {kill_phase})\n{child_output}"
+        )
+    snapshot_bytes = snapshot.read_bytes()
+    if snapshot_bytes == b"":
+        raise VerificationError(
+            f"round {round_number}: recovery snapshot is empty after SIGKILL "
+            f"(kill phase {kill_phase})"
         )
     if stat_identity(note) != before:
         raise VerificationError(f"round {round_number}: SIGKILL write phase changed the note metadata")
     if note.read_bytes() != DISK_NOTE:
         raise VerificationError(f"round {round_number}: SIGKILL write phase changed the note bytes")
+
+    # Temporary files created by an interrupted atomic write are expected crash
+    # residue. They must be the only extra state files and must survive the
+    # startup read untouched.
+    residue = sorted(path.name for path in state.iterdir() if path.name != RECOVERY_FILE)
 
     restored = subprocess.run(
         [
@@ -312,13 +592,37 @@ def round_check(
     )
     if restored.returncode != 0:
         tail = "\n".join(restored.stdout.strip().splitlines()[-20:])
-        raise VerificationError(f"round {round_number}: restore child failed:\n{tail}")
-    recovered_bytes = recovered.read_bytes()
-    if recovered_bytes != draft:
         raise VerificationError(
-            f"round {round_number}: recovered {len(recovered_bytes)} bytes, "
-            f"expected {len(draft)} bytes"
+            f"round {round_number}: snapshot is truncated or half-written after SIGKILL "
+            f"(kill phase {kill_phase}); production startup rejected it:\n{tail}"
         )
+    recovered_bytes = recovered.read_bytes()
+    if recovered_bytes == draft:
+        outcome = "new"
+    elif recovered_bytes == old_draft:
+        outcome = "old"
+    else:
+        raise VerificationError(
+            f"round {round_number}: recovered {len(recovered_bytes)} bytes that match neither "
+            f"the previous snapshot ({len(old_draft)} bytes) nor the new draft "
+            f"({len(draft)} bytes); snapshot was truncated or half-written "
+            f"(kill phase {kill_phase})"
+        )
+    if outcome == "old" and snapshot_bytes != old_snapshot:
+        raise VerificationError(
+            f"round {round_number}: recovered the old draft but the target bytes changed"
+        )
+    if outcome == "new":
+        # The startup read must return every byte of the new draft, not a
+        # truncated prefix or a mixture with the previous snapshot.
+        if recovered_bytes != draft or len(recovered_bytes) != len(draft):
+            raise VerificationError(
+                f"round {round_number}: recovered bytes do not match the complete new draft "
+                f"({len(recovered_bytes)} of {len(draft)} bytes)"
+            )
+        if snapshot_bytes == old_snapshot:
+            raise VerificationError(f"round {round_number}: new draft was reported from unchanged bytes")
+
     values = read_metadata(metadata)
     if values.get("note") != str(note):
         raise VerificationError(f"round {round_number}: recovered note path hint is {values.get('note')}")
@@ -328,27 +632,31 @@ def round_check(
         )
     if values.get("active") != "0" or values.get("format_bits") != "0":
         raise VerificationError(f"round {round_number}: recovered snapshot metadata is wrong: {values}")
-    if values.get("bytes") != str(len(draft)):
+    if values.get("bytes") != str(len(recovered_bytes)):
         raise VerificationError(f"round {round_number}: restored byte count is wrong: {values}")
 
     if stat_identity(note) != before:
         raise VerificationError(f"round {round_number}: restart phase changed the note metadata")
     if note.read_bytes() != DISK_NOTE:
         raise VerificationError(f"round {round_number}: restart phase changed the note bytes")
-    if snapshot.read_bytes() == b"":
-        raise VerificationError(f"round {round_number}: startup read consumed the recovery snapshot")
-
-    leftovers = sorted(path.name for path in state.iterdir() if path.name != RECOVERY_FILE)
-    if leftovers:
-        raise VerificationError(f"round {round_number}: unexpected state files remain: {leftovers}")
+    if snapshot.read_bytes() != snapshot_bytes:
+        raise VerificationError(f"round {round_number}: startup read changed the recovery snapshot")
+    after_residue = sorted(path.name for path in state.iterdir() if path.name != RECOVERY_FILE)
+    if after_residue != residue:
+        raise VerificationError(
+            f"round {round_number}: startup read changed crash residue: "
+            f"{residue} -> {after_residue}"
+        )
 
     return {
         "round": round_number,
         "draft_bytes": len(draft),
         "draft_sha256": hashlib.sha256(draft).hexdigest()[:16],
         "disk_sha256": digest_before[:16],
+        "kill_phase": kill_phase,
+        "outcome": outcome,
         "note_unchanged": True,
-        "snapshot_bytes": snapshot.stat().st_size,
+        "snapshot_bytes": len(snapshot_bytes),
         "recovered_exact": True,
     }
 
@@ -418,12 +726,31 @@ def main() -> int:
             print(
                 f"ROUND {number} PASS draft_bytes={result['draft_bytes']} "
                 f"draft_sha256={result['draft_sha256']} "
-                f"disk_sha256={result['disk_sha256']} note_unchanged=yes exact_recovery=yes"
+                f"disk_sha256={result['disk_sha256']} "
+                f"kill_phase={result['kill_phase']} outcome={result['outcome']} "
+                f"note_unchanged=yes atomic_target=old_or_new"
             )
         if args.with_app_save_as:
             app_result = run_app_save_as(work, args.app_timeout)
             print(f"APP SAVE AS PASS {app_result['test']}")
-        print(f"RESULT PASS crash_restart_rounds={len(results)} note_unchanged=yes exact_draft=yes")
+        outcomes = [result["outcome"] for result in results]
+        if "new" not in outcomes:
+            raise VerificationError(
+                "no crash round restored the new snapshot; the new-snapshot encode/decode "
+                f"and byte-fidelity path was not exercised (outcomes: {outcomes}); "
+                "increase --rounds or investigate why every SIGKILL landed before the rename"
+            )
+        new_result = next(result for result in results if result["outcome"] == "new")
+        print(
+            f"NEW SNAPSHOT PASS round={new_result['round']} "
+            f"recovered_bytes={new_result['draft_bytes']} "
+            f"draft_sha256={new_result['draft_sha256']} exact=yes"
+        )
+        print(
+            f"RESULT PASS crash_restart_rounds={len(results)} note_unchanged=yes "
+            f"target=old_or_new never_truncated=yes new_snapshot_verified=yes "
+            f"outcomes={','.join(outcomes)}"
+        )
         ok = True
         return 0
     except VerificationError as error:

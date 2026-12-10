@@ -17,6 +17,9 @@ macro_rules! tr {
 #[path = "../../../../src/durability.rs"]
 pub mod durability;
 
+#[path = "../../../../src/diagnostics.rs"]
+pub mod diagnostics;
+
 #[path = "../../../../src/app/preferences.rs"]
 #[allow(dead_code)]
 pub mod preferences;

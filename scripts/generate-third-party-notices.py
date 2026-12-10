@@ -12,9 +12,9 @@ Inputs are facts, not guesses:
   Mermaid/D3/rough.js attributions.
 * ``ratex-katex-fonts/fonts`` supplies the embedded KaTeX font binaries, the
   upstream OFL text, and the font notice.
-* ``assets/`` supplies the project icon/logo files. They carry no third-party
-  license statement in this repository; the notices mark that as an owner
-  decision instead of inventing a license.
+* ``assets/`` supplies the project icon/logo files. They carry no separate
+  third-party license statement in this repository; the notices mark that as
+  undeclared instead of inventing one.
 
 When a crate declares a license but ships no license file, the generator uses
 one of the checked-in canonical texts in ``scripts/license-texts``. That
@@ -41,22 +41,23 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from dist_common import (  # noqa: E402
     canonical_json_bytes,
-    fail,
     generated_at,
     sha256_bytes,
     sha256_file,
     source_date_epoch,
     source_manifest_sha256,
+    spdx_license_tokens,
+    validate_project_license,
 )
 
 SCHEMA_NOTICES = "inkling-third-party-notices/v1"
 SCHEMA_SBOM = "inkling-spdx-sbom/v1"
 SCHEMA_MANIFEST = "inkling-disclosure-manifest/v1"
 ROOT_PACKAGE_NAME = "inkling"
-OWNER_DECISION_DOC = "docs/license-owner-decision.md"
 PROJECT_ASSET_LICENSE_STATUS = (
-    "NOASSERTION: repository asset with no separate third-party license file; "
-    "owner must confirm ownership/authorization before public distribution"
+    "NOASSERTION: project-owned repository asset (assets/) covered by the root "
+    "Apache-2.0 project license; it ships no separate third-party license file, "
+    "so its third-party license remains NOASSERTION"
 )
 
 LICENSE_FILE_NAMES = {
@@ -83,7 +84,6 @@ LICENSE_FILE_PREFIXES = (
 )
 NON_TEXT_SUFFIXES = {".rs", ".toml", ".json", ".lock", ".html", ".css", ".js", ".map"}
 FONT_SUFFIXES = {".ttf", ".otf", ".woff", ".woff2"}
-SPDX_OPERATORS = {"AND", "OR", "WITH"}
 CARGO_INVENTORY_SCOPE = (
     "Locked Cargo normal and build dependencies across all target conditions. "
     "This includes platform-specific build tools and does not imply that each "
@@ -193,6 +193,73 @@ def package_version(root: Path) -> str:
     if version is None:
         raise GenerationError("Cargo.toml has no package version")
     return version.group(1)
+
+
+def _root_package_section(root: Path) -> str:
+    try:
+        text = (root / "Cargo.toml").read_text(encoding="utf-8")
+    except OSError:
+        return ""
+    package = re.search(r"(?ms)^\[package\]\s*$(.*?)(?=^\[|\Z)", text)
+    return package.group(1) if package is not None else ""
+
+
+def declared_project_license(root: Path) -> str:
+    """Read the root package SPDX license from Cargo.toml, or NOASSERTION.
+
+    ``license-file`` is not an SPDX license identifier. A manifest that only
+    names a license file keeps NOASSERTION here; the path is reported separately
+    by :func:`declared_project_license_file`.
+    """
+    section = _root_package_section(root)
+    license_match = re.search(r'(?m)^\s*license\s*=\s*"([^"]+)"', section)
+    if license_match:
+        return license_match.group(1)
+    return "NOASSERTION"
+
+
+def declared_project_license_file(root: Path) -> str:
+    """Return the Cargo.toml ``license-file`` path, or an empty string."""
+    section = _root_package_section(root)
+    file_match = re.search(r'(?m)^\s*license-file\s*=\s*"([^"]+)"', section)
+    return file_match.group(1) if file_match else ""
+
+
+def license_file_is_shipped(license_file: str) -> bool:
+    """True only for a root LICENSE/NOTICE that the packagers copy verbatim."""
+    normalized = (license_file or "").strip().replace("\\", "/")
+    return PurePosixPath(normalized).parts in {("LICENSE",), ("NOTICE",)}
+
+
+def validate_declared_project_license(
+    root: Path, project_license: str, project_license_file: str = ""
+) -> str:
+    """Fail closed unless the declared project license is backed by its text.
+
+    The shared implementation lives in :mod:`dist_common` so this generator and
+    ``release-metadata.py`` cannot drift. A declared Apache-2.0 token must match
+    an accepted official text byte-for-byte (after CRLF normalization), and a
+    ``license-file`` must be a non-empty relative path inside the repository.
+    """
+    return validate_project_license(
+        root,
+        project_license,
+        project_license_file,
+        error=GenerationError,
+    )
+
+
+def declared_project_copyright(root: Path) -> str:
+    """Read the first Copyright line from NOTICE, or NOASSERTION."""
+    try:
+        notice = (root / "NOTICE").read_text(encoding="utf-8")
+    except OSError:
+        return "NOASSERTION"
+    for line in notice.splitlines():
+        line = line.strip()
+        if re.fullmatch(r"(?i)copyright\b.*", line):
+            return line
+    return "NOASSERTION"
 
 
 def vendor_upstream(root: Path, relative: str) -> str:
@@ -305,11 +372,8 @@ def collect_package_texts(package_dir: Path) -> tuple[list[dict], dict[str, list
 
 
 def license_ids(expression: str) -> list[str]:
-    return [
-        token
-        for token in re.findall(r"[A-Za-z0-9][A-Za-z0-9.+-]*", expression or "")
-        if token not in SPDX_OPERATORS
-    ]
+    """Return normalized license identifiers used to look up canonical texts."""
+    return spdx_license_tokens(expression)
 
 
 def normalize_spdx_expression(expression: str | None) -> str:
@@ -380,6 +444,10 @@ def render_notices(
     manifest_digest: str,
     epoch: int,
     canonical_index: dict[str, dict],
+    project_license: str,
+    project_copyright: str,
+    project_license_file: str = "",
+    project_license_note: str = "",
 ) -> str:
     lines: list[str] = []
     lines.append("INKLING THIRD-PARTY NOTICES")
@@ -394,19 +462,61 @@ def render_notices(
     lines.append(f"Scope: {CARGO_INVENTORY_SCOPE}")
     lines.append(
         "This file is generated from Cargo.lock/cargo metadata, the locked "
-        "registry sources, vendor/zorite-editor, embedded KaTeX fonts, the "
-        "Mermaid attribution shipped by merman-render, and repository assets."
+        "registry sources, the hand-authored zorite-editor derived-code "
+        "attribution, embedded KaTeX fonts, the Mermaid attribution shipped by "
+        "merman-render, and repository assets."
     )
     lines.append("")
-    lines.append("ROOT PROJECT LICENSE: OWNER DECISION REQUIRED")
+    lines.append(f"ROOT PROJECT LICENSE: {project_license}")
     lines.append("-" * 79)
-    lines.append(
-        "The root Inkling package declares no SPDX license in Cargo.toml and "
-        "this repository contains no root LICENSE file. The implementer did "
-        "not choose a license on the owner's behalf. The SPDX SBOM records the "
-        "root package as NOASSERTION until the owner decides."
-    )
-    lines.append(f"Decision record: {OWNER_DECISION_DOC}")
+    if project_license == "NOASSERTION":
+        lines.append(
+            "The root Inkling package declares no SPDX license expression in "
+            "Cargo.toml. The SPDX SBOM records the root package as NOASSERTION."
+        )
+    else:
+        lines.append(
+            f"The root Inkling package declares {project_license} in Cargo.toml. "
+            "The authoritative license text is in LICENSE."
+        )
+    if project_license_file:
+        if project_license == "NOASSERTION":
+            lines.append(
+                f"Cargo.toml license-file: {project_license_file} (not an SPDX "
+                "license identifier; the SBOM license fields remain NOASSERTION)."
+            )
+        else:
+            lines.append(
+                f"Cargo.toml license-file: {project_license_file} (not an SPDX "
+                "license identifier; it is additional to the declared license "
+                f"{project_license})."
+            )
+    if project_copyright != "NOASSERTION":
+        lines.append("Copyright attribution is recorded in NOTICE.")
+        lines.append(project_copyright)
+    if project_license_note:
+        lines.append(project_license_note)
+    if project_license == "NOASSERTION":
+        # docs/ is not part of the distributed package, so never point at the
+        # repository decision record. Only a root LICENSE/NOTICE is copied by
+        # the packagers; any other license-file path is repository-only.
+        if project_license_file:
+            if license_file_is_shipped(project_license_file):
+                lines.append(
+                    "See the license file shipped with this package: "
+                    f"{project_license_file}."
+                )
+            else:
+                lines.append(
+                    f"The license file is declared in Cargo.toml as "
+                    f"{project_license_file}, which is not shipped with this "
+                    "package; see the LICENSE and NOTICE files shipped with this "
+                    "package."
+                )
+    elif project_copyright != "NOASSERTION":
+        lines.append("See the LICENSE and NOTICE files shipped with this package.")
+    else:
+        lines.append("See the LICENSE file shipped with this package.")
     lines.append("")
     lines.append("REPRODUCIBILITY")
     lines.append("-" * 79)
@@ -441,7 +551,7 @@ def render_notices(
         if record["text_ids"]:
             lines.append("    License texts: " + ", ".join(record["text_ids"]))
         else:
-            lines.append("    License texts: none attached (see owner decision)")
+            lines.append("    License texts: none attached (see component note)")
         if record["files"]:
             lines.append("    Files:")
             for item in record["files"]:
@@ -476,10 +586,47 @@ def build_sbom(
     manifest_digest: str,
     epoch: int,
     packages: dict[tuple[str, str], dict],
+    project_license: str,
+    project_copyright: str,
+    project_license_file: str = "",
+    project_license_note: str = "",
 ) -> dict:
     used: set[str] = set()
     spdx_packages: list[dict] = []
     relationships: list[dict] = []
+
+    if project_license == "NOASSERTION":
+        # Never reference docs/ here: it is not shipped in the package.
+        if project_license_file:
+            if license_file_is_shipped(project_license_file):
+                root_comment_parts = [
+                    "Root SPDX license expression is not declared; Cargo.toml "
+                    f"license-file={project_license_file} is the project-wide "
+                    "license text shipped with this package."
+                ]
+            else:
+                root_comment_parts = [
+                    "Root SPDX license expression is not declared; Cargo.toml "
+                    f"license-file={project_license_file} is declared in the "
+                    "manifest but is not shipped with this package; the packaged "
+                    "LICENSE and NOTICE files carry the shipped text."
+                ]
+        else:
+            root_comment_parts = ["Root SPDX license expression is not declared."]
+    else:
+        root_comment_parts = [
+            f"Root project license {project_license} is declared in Cargo.toml; "
+            "the authoritative text is in LICENSE."
+        ]
+        if project_copyright != "NOASSERTION":
+            root_comment_parts.append("Copyright attribution is recorded in NOTICE.")
+        if project_license_note:
+            root_comment_parts.append(project_license_note)
+        if project_license_file:
+            root_comment_parts.append(
+                f"Cargo.toml license-file={project_license_file} is additional to "
+                f"the declared license {project_license}."
+            )
 
     root_id = spdx_id(ROOT_PACKAGE_NAME, version, used)
     spdx_packages.append(
@@ -489,13 +636,10 @@ def build_sbom(
             "versionInfo": version,
             "downloadLocation": "NOASSERTION",
             "filesAnalyzed": False,
-            "licenseConcluded": "NOASSERTION",
-            "licenseDeclared": "NOASSERTION",
-            "copyrightText": "NOASSERTION",
-            "comment": (
-                "Root license is an owner decision; no root LICENSE is shipped. "
-                f"See {OWNER_DECISION_DOC}."
-            ),
+            "licenseConcluded": project_license,
+            "licenseDeclared": project_license,
+            "copyrightText": project_copyright,
+            "comment": " ".join(root_comment_parts),
         }
     )
     relationships.append(
@@ -590,6 +734,12 @@ def generate(root: Path, metadata_json: Path | None, components_json: Path | Non
     canonical_texts, canonical_index = load_canonical_texts(script_dir)
     version = package_version(root)
     manifest_digest = source_manifest_sha256(root)
+    project_license = declared_project_license(root)
+    project_license_file = declared_project_license_file(root)
+    project_license_note = validate_declared_project_license(
+        root, project_license, project_license_file
+    )
+    project_copyright = declared_project_copyright(root)
 
     packages_by_key: dict[tuple[str, str], dict] = {}
     for package in metadata["packages"]:
@@ -688,6 +838,42 @@ def generate(root: Path, metadata_json: Path | None, components_json: Path | Non
                     "bundled_by": name,
                 }
             )
+
+    # zorite-editor is no longer a Cargo dependency or vendored crate. Utility
+    # code copied into src/editor/ remains derived from it, so keep a manual
+    # MIT attribution even though Cargo metadata cannot discover the crate.
+    zorite_license_path = script_dir / "license-texts" / "zorite-editor-MIT.txt"
+    if not zorite_license_path.is_file():
+        raise GenerationError(
+            "scripts/license-texts/zorite-editor-MIT.txt is missing; the copied "
+            "zorite-editor code would be unattributed"
+        )
+    zorite_license = zorite_license_path.read_text(encoding="utf-8", errors="replace")
+    zorite_text_id = add_text(
+        zorite_license if zorite_license.endswith("\n") else zorite_license + "\n",
+        "zorite-editor 0.11.7: LICENSE",
+    )
+    records.append(
+        {
+            "name": "zorite-editor (derived portions)",
+            "version": "0.11.7",
+            "kind": "logical",
+            "license_raw": "MIT",
+            "license_normalized": "MIT",
+            "source": "https://github.com/packetThrower/zorite-editor",
+            "download_location": "https://crates.io/crates/zorite-editor/0.11.7",
+            "checksum": "",
+            "purl": "pkg:cargo/zorite-editor@0.11.7",
+            "text_ids": [zorite_text_id],
+            "files": [],
+            "note": (
+                "Portions derived from zorite-editor 0.11.7 (MIT). The crate is "
+                "no longer a dependency or a vendored component; only utility "
+                "code copied into src/editor/ retains this attribution."
+            ),
+            "bundled_by": None,
+        }
+    )
 
     # Explicit Mermaid record (merman-render's THIRD_PARTY_LICENSES/mermaid).
     merman = packages_by_key.get(("merman-render", next(
@@ -848,6 +1034,10 @@ def generate(root: Path, metadata_json: Path | None, components_json: Path | Non
         manifest_digest=manifest_digest,
         epoch=epoch,
         canonical_index=canonical_index,
+        project_license=project_license,
+        project_copyright=project_copyright,
+        project_license_file=project_license_file,
+        project_license_note=project_license_note,
     ).encode("utf-8")
     sbom = canonical_json_bytes(
         build_sbom(
@@ -856,6 +1046,10 @@ def generate(root: Path, metadata_json: Path | None, components_json: Path | Non
             manifest_digest=manifest_digest,
             epoch=epoch,
             packages=packages_by_key,
+            project_license=project_license,
+            project_copyright=project_copyright,
+            project_license_file=project_license_file,
+            project_license_note=project_license_note,
         )
     )
     components_count = len(records)
@@ -881,13 +1075,52 @@ def generate(root: Path, metadata_json: Path | None, components_json: Path | Non
     }
 
 
+def check_generation_epoch(args: argparse.Namespace, output_dir: Path) -> int:
+    """Resolve the epoch used to regenerate output for ``--check``.
+
+    ``--check`` validates the committed files. It must therefore use the epoch
+    those files were generated with, not the ambient ``SOURCE_DATE_EPOCH`` that
+    a packager may export for archive timestamps. An explicit
+    ``--source-date-epoch`` still wins, and an absent manifest falls back to the
+    normal environment/default resolution so missing output is reported as
+    missing rather than as a spurious epoch error.
+    """
+    if args.source_date_epoch is not None:
+        return source_date_epoch(args.source_date_epoch)
+    manifest_path = output_dir / "DISCLOSURE_MANIFEST.json"
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return source_date_epoch()
+    except OSError as error:
+        raise GenerationError(f"cannot read {manifest_path} to resolve the epoch: {error}") from error
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise GenerationError(f"{manifest_path} is not valid UTF-8 JSON: {error}") from error
+    if not isinstance(manifest, dict):
+        raise GenerationError(
+            f"{manifest_path} must contain a JSON object, found {type(manifest).__name__}"
+        )
+    value = manifest.get("source_date_epoch")
+    if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+        raise GenerationError(f"{manifest_path} has an invalid source_date_epoch: {value!r}")
+    return value
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent)
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--metadata-json", type=Path, help="reuse a cargo metadata JSON document")
     parser.add_argument("--components-json", type=Path, help="reuse a name/version component list")
-    parser.add_argument("--source-date-epoch", type=int, default=None)
+    parser.add_argument(
+        "--source-date-epoch",
+        type=int,
+        default=None,
+        help=(
+            "fixed generation timestamp; in --check mode the epoch recorded in the "
+            "existing DISCLOSURE_MANIFEST.json is used when this option is omitted"
+        ),
+    )
     parser.add_argument(
         "--check",
         action="store_true",
@@ -901,11 +1134,12 @@ def main(argv: list[str] | None = None) -> int:
     root = args.root.resolve()
     output_dir = (args.output_dir or root / "third_party").resolve()
     try:
-        epoch = (
-            source_date_epoch(args.source_date_epoch)
-            if args.source_date_epoch is not None
-            else source_date_epoch()
-        )
+        if args.check:
+            epoch = check_generation_epoch(args, output_dir)
+        elif args.source_date_epoch is not None:
+            epoch = source_date_epoch(args.source_date_epoch)
+        else:
+            epoch = source_date_epoch()
         generated = generate(root, args.metadata_json, args.components_json, epoch)
     except (GenerationError, OSError, ValueError, KeyError, json.JSONDecodeError) as error:
         print(f"FAIL {error}", file=sys.stderr)

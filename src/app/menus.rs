@@ -4,7 +4,7 @@
 //! menu tree itself. Command dispatch remains with the application because it
 //! routes into the active document, workspace, and overlays.
 
-use super::{
+use crate::actions::{
     BulletList, CloseNote, ExportHtml, ExportPdf, FindInDocument, FocusSearch, FormatBold,
     FormatCode, FormatItalic, FormatLink, FormatStrike, Heading1, Heading2, Heading3, InsertImage,
     InsertTable, NewNote, NumberedList, OpenCommandPalette, OpenFolder, OpenNote, OpenPreferences,
@@ -25,10 +25,17 @@ pub(super) struct NativeMenuState {
     pub(super) typewriter_mode: bool,
     pub(super) sidebar_visible: bool,
     pub(super) outline_open: bool,
+    /// The table panel owns keyboard input; document-level edit actions would
+    /// bypass its cell editor and corrupt the panel baseline.
+    pub(super) table_editor_open: bool,
 }
 
 pub(super) fn app_menus(state: NativeMenuState) -> Vec<Menu> {
     let markdown_editable = state.markdown_document && state.mode != Some(Mode::Reading);
+    // These actions target the whole document. While the table panel is open
+    // its cell editor must be the only writer, so the menu entries are
+    // disabled as an app-side fallback to the cell's own action handlers.
+    let document_editable = markdown_editable && !state.table_editor_open;
     vec![
         Menu::new(tr!("轻墨", "Inkling")).items([
             MenuItem::action(tr!("设置…", "Settings…"), OpenPreferences),
@@ -56,56 +63,59 @@ pub(super) fn app_menus(state: NativeMenuState) -> Vec<Menu> {
                 .disabled(!state.markdown_document),
         ]),
         Menu::new(tr!("编辑", "Edit")).items([
-            MenuItem::action(tr!("撤销", "Undo"), UndoDocument)
-                .disabled(!state.has_document || state.mode == Some(Mode::Reading)),
-            MenuItem::action(tr!("重做", "Redo"), RedoDocument)
-                .disabled(!state.has_document || state.mode == Some(Mode::Reading)),
+            MenuItem::action(tr!("撤销", "Undo"), UndoDocument).disabled(
+                !state.has_document || state.mode == Some(Mode::Reading) || state.table_editor_open,
+            ),
+            MenuItem::action(tr!("重做", "Redo"), RedoDocument).disabled(
+                !state.has_document || state.mode == Some(Mode::Reading) || state.table_editor_open,
+            ),
             MenuItem::separator(),
             MenuItem::action(tr!("查找…", "Find…"), FindInDocument).disabled(!state.has_document),
-            MenuItem::action(tr!("查找和替换…", "Find and Replace…"), ReplaceInDocument)
-                .disabled(!state.has_document || state.mode == Some(Mode::Reading)),
+            MenuItem::action(tr!("查找和替换…", "Find and Replace…"), ReplaceInDocument).disabled(
+                !state.has_document || state.mode == Some(Mode::Reading) || state.table_editor_open,
+            ),
             MenuItem::action(tr!("在文件中搜索…", "Search in Files…"), FocusSearch),
             MenuItem::separator(),
             MenuItem::action(tr!("命令面板…", "Command Palette…"), OpenCommandPalette),
         ]),
         Menu::new(tr!("格式", "Format")).items([
-            MenuItem::action(tr!("粗体", "Bold"), FormatBold).disabled(!markdown_editable),
-            MenuItem::action(tr!("斜体", "Italic"), FormatItalic).disabled(!markdown_editable),
+            MenuItem::action(tr!("粗体", "Bold"), FormatBold).disabled(!document_editable),
+            MenuItem::action(tr!("斜体", "Italic"), FormatItalic).disabled(!document_editable),
             MenuItem::action(tr!("删除线", "Strikethrough"), FormatStrike)
-                .disabled(!markdown_editable),
+                .disabled(!document_editable),
             MenuItem::action(tr!("行内代码", "Inline Code"), FormatCode)
-                .disabled(!markdown_editable),
-            MenuItem::action(tr!("链接", "Link"), FormatLink).disabled(!markdown_editable),
+                .disabled(!document_editable),
+            MenuItem::action(tr!("链接", "Link"), FormatLink).disabled(!document_editable),
             MenuItem::separator(),
             MenuItem::submenu(
                 Menu::new(tr!("标题", "Heading")).items([
                     MenuItem::action(tr!("一级标题", "Heading 1"), Heading1)
-                        .disabled(!markdown_editable),
+                        .disabled(!document_editable),
                     MenuItem::action(tr!("二级标题", "Heading 2"), Heading2)
-                        .disabled(!markdown_editable),
+                        .disabled(!document_editable),
                     MenuItem::action(tr!("三级标题", "Heading 3"), Heading3)
-                        .disabled(!markdown_editable),
+                        .disabled(!document_editable),
                 ]),
             )
-            .disabled(!markdown_editable),
+            .disabled(!document_editable),
             MenuItem::submenu(
                 Menu::new(tr!("列表", "List")).items([
                     MenuItem::action(tr!("无序列表", "Bulleted List"), BulletList)
-                        .disabled(!markdown_editable),
+                        .disabled(!document_editable),
                     MenuItem::action(tr!("有序列表", "Numbered List"), NumberedList)
-                        .disabled(!markdown_editable),
+                        .disabled(!document_editable),
                     MenuItem::action(tr!("任务列表", "Task List"), TaskList)
-                        .disabled(!markdown_editable),
+                        .disabled(!document_editable),
                 ]),
             )
-            .disabled(!markdown_editable),
-            MenuItem::action(tr!("引用", "Blockquote"), Quote).disabled(!markdown_editable),
+            .disabled(!document_editable),
+            MenuItem::action(tr!("引用", "Blockquote"), Quote).disabled(!document_editable),
         ]),
         Menu::new(tr!("插入", "Insert")).items([
             MenuItem::action(tr!("插入图片…", "Insert Image…"), InsertImage)
-                .disabled(!markdown_editable),
+                .disabled(!document_editable),
             MenuItem::action(tr!("插入表格", "Insert Table"), InsertTable)
-                .disabled(!markdown_editable),
+                .disabled(!document_editable),
         ]),
         Menu::new(tr!("视图", "View")).items([
             MenuItem::action(tr!("实时预览", "Live Preview"), RichMode)
@@ -224,7 +234,7 @@ mod tests {
         });
         assert_eq!(action_state(&rich, "视图", &RichMode), (false, true));
         assert_eq!(action_state(&rich, "视图", &SourceMode), (false, false));
-        assert_eq!(action_state(&rich, "格式", &FormatBold).0, false);
+        assert!(!action_state(&rich, "格式", &FormatBold).0);
 
         let reading = app_menus(NativeMenuState {
             has_document: true,
@@ -247,5 +257,67 @@ mod tests {
         );
         assert!(action_state(&plain_text, "视图", &RichMode).0);
         assert!(action_state(&plain_text, "插入", &InsertImage).0);
+    }
+
+    #[test]
+    fn native_menus_disable_document_edits_while_the_table_panel_is_open() {
+        fn find_action_state(items: &[gpui::MenuItem], action: &dyn gpui::Action) -> Option<bool> {
+            for item in items {
+                match item {
+                    gpui::MenuItem::Action {
+                        action: candidate,
+                        disabled,
+                        ..
+                    } if candidate.partial_eq(action) => return Some(*disabled),
+                    gpui::MenuItem::Submenu(menu) => {
+                        if let Some(disabled) = find_action_state(&menu.items, action) {
+                            return Some(disabled);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+        let action_state = |menus: &[gpui::Menu], menu_name: &str, action: &dyn gpui::Action| {
+            let menu = menus
+                .iter()
+                .find(|menu| menu.name.as_ref() == menu_name)
+                .unwrap();
+            find_action_state(&menu.items, action).expect("menu action")
+        };
+        let table_open = app_menus(NativeMenuState {
+            has_document: true,
+            markdown_document: true,
+            mode: Some(Mode::Rich),
+            table_editor_open: true,
+            ..Default::default()
+        });
+        for (name, action) in [
+            ("Bold", &FormatBold as &dyn gpui::Action),
+            ("Italic", &FormatItalic as &dyn gpui::Action),
+            ("Strike", &FormatStrike as &dyn gpui::Action),
+            ("Code", &FormatCode as &dyn gpui::Action),
+            ("Link", &FormatLink as &dyn gpui::Action),
+            ("Heading1", &Heading1 as &dyn gpui::Action),
+            ("Quote", &Quote as &dyn gpui::Action),
+            ("BulletList", &BulletList as &dyn gpui::Action),
+        ] {
+            assert!(
+                action_state(&table_open, "格式", action),
+                "{name} must be disabled while the table panel is open"
+            );
+        }
+        assert!(action_state(&table_open, "编辑", &UndoDocument));
+        assert!(action_state(&table_open, "编辑", &RedoDocument));
+        assert!(
+            action_state(&table_open, "编辑", &ReplaceInDocument),
+            "Replace must be disabled while the table panel is open"
+        );
+        assert!(action_state(&table_open, "插入", &InsertTable));
+        assert!(
+            action_state(&table_open, "插入", &InsertImage),
+            "image commands must be disabled while the table panel owns input"
+        );
     }
 }

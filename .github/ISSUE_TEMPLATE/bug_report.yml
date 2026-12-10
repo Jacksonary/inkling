@@ -1,0 +1,66 @@
+name: Bug report
+description: Report a reproducible problem with Inkling.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not include private note contents, credentials, or security vulnerabilities. For vulnerabilities, use SECURITY.md.
+  - type: input
+    id: version
+    attributes:
+      label: Inkling version
+      description: The version shown in Settings or the release you downloaded.
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system
+      description: macOS/Windows/Linux version and architecture.
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: Installation
+      options:
+        - Official release archive
+        - Built from source
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Minimal steps, sample Markdown if needed.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Relevant lines from `<data dir>/logs/inkling.log` or a crash message.
+      render: text
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checklist
+      options:
+        - label: I removed private note contents and credentials from this report.
+          required: true
+        - label: I am using the latest release.
+          required: true

@@ -12,8 +12,8 @@
 
 use std::ops::Range;
 
+use super::inline_script::{InlineScript as ScriptKind, script_char};
 use gpui::{Pixels, ShapedLine, SharedString, TextRun, Window};
-use zorite_editor::inline_script::{InlineScript as ScriptKind, script_char};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct RawScriptSpan {
@@ -420,8 +420,8 @@ fn build_projection(
         // The opening tag has no display width. Every source boundary through
         // it therefore projects to the first inner display boundary.
         let script_display_start = display.len();
-        for boundary in span.range.start..=span.inner.start {
-            source_to_display[boundary] = script_display_start;
+        if span.range.start <= span.inner.start {
+            source_to_display[span.range.start..=span.inner.start].fill(script_display_start);
         }
 
         if span.lightweight {
@@ -456,8 +456,8 @@ fn build_projection(
 
         // The closing tag also has no width. Its trailing boundary is the
         // display edge before the following source character.
-        for boundary in span.inner.end..=span.range.end {
-            source_to_display[boundary] = display.len();
+        if span.inner.end <= span.range.end {
+            source_to_display[span.inner.end..=span.range.end].fill(display.len());
         }
         source_cursor = span.range.end;
     }
@@ -774,5 +774,26 @@ mod tests {
         let formula = source.find('$').unwrap()..source.len();
         let projection = project_line(source, 0, 0, None, true, false, [formula]).unwrap();
         assert_eq!(projection.display(), "H₂O $x<sub>2</sub>$");
+    }
+
+    #[test]
+    fn inverted_script_boundaries_are_skipped_instead_of_panicking() {
+        // The parser does not produce inverted ranges, but a defensive range
+        // fill must silently skip them rather than panic.
+        let opening_inverted = RawScriptSpan {
+            range: 5..10,
+            inner: 3..8,
+            kind: ScriptKind::Sub,
+            lightweight: true,
+        };
+        assert!(build_projection("0123456789", vec![opening_inverted], Vec::new()).is_some());
+
+        let closing_inverted = RawScriptSpan {
+            range: 0..4,
+            inner: 1..6,
+            kind: ScriptKind::Sup,
+            lightweight: true,
+        };
+        assert!(build_projection("0123456789", vec![closing_inverted], Vec::new()).is_some());
     }
 }

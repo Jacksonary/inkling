@@ -1,57 +1,23 @@
-use std::{cell::Cell, rc::Rc};
-
 use gpui::{
-    AnyElement, App, Bounds, CursorStyle, DispatchPhase, Div, Element, ElementId, GlobalElementId,
-    InspectorElementId, IntoElement, LayoutId, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels,
-    Point, Stateful, Window, point, prelude::*, px,
+    AnyElement, App, Bounds, Div, Element, ElementId, GlobalElementId, InspectorElementId,
+    InteractiveElement, IntoElement, LayoutId, Pixels, Stateful, Window, point, px,
 };
 
-/// Keeps a panel's default layout and moves its content and hitboxes together.
+/// Keeps a window-local panel at its fixed, centered position. Settings, image
+/// properties and image preview are in-window modals, not movable windows, so
+/// this type deliberately exposes no drag gesture.
 #[derive(Default)]
-pub(super) struct FloatingPanel(Rc<Cell<Placement>>);
-
-#[derive(Clone, Copy, Default)]
-struct Placement {
-    offset: Point<Pixels>,
-    min: Point<Pixels>,
-    max: Point<Pixels>,
-    press: Option<(Point<Pixels>, Point<Pixels>)>,
-}
-
-impl Placement {
-    fn move_to(&mut self, offset: Point<Pixels>) {
-        self.offset = point(
-            offset.x.clamp(self.min.x, self.max.x),
-            offset.y.clamp(self.min.y, self.max.y),
-        );
-    }
-}
+pub(super) struct FloatingPanel;
 
 impl FloatingPanel {
-    pub(super) fn reset(&self) {
-        self.0.set(Placement::default());
-    }
-
-    pub(super) fn handle(&self, area: Stateful<Div>) -> Stateful<Div> {
-        let state = self.0.clone();
-        area.cursor(CursorStyle::OpenHand).on_mouse_down(
-            MouseButton::Left,
-            move |event, window, cx| {
-                let mut placement = state.get();
-                placement.press = Some((event.position, placement.offset));
-                state.set(placement);
-                // A handle press must not take focus from the input in the panel.
-                window.prevent_default();
-                cx.stop_propagation();
-                window.refresh();
-            },
-        )
-    }
-
     pub(super) fn wrap(&self, panel: Stateful<Div>, reserved_top: Pixels) -> impl IntoElement {
         PositionedPanel {
-            panel: panel.into_any_element(),
-            state: self.0.clone(),
+            // The backdrop below the panel owns the titlebar drag strip. When the
+            // window is short enough that the centered panel reaches that strip,
+            // the panel's top edge must still hit the panel, not the window drag
+            // area. This parent hitbox only blocks the surface behind it; the
+            // panel's own child hitboxes stay on top and keep their input.
+            panel: panel.occlude().into_any_element(),
             reserved_top,
         }
     }
@@ -59,7 +25,6 @@ impl FloatingPanel {
 
 struct PositionedPanel {
     panel: AnyElement,
-    state: Rc<Cell<Placement>>,
     reserved_top: Pixels,
 }
 
@@ -104,20 +69,18 @@ impl Element for PositionedPanel {
     ) {
         let arena = window.content_mask().bounds;
         let zero = px(0.);
-        let mut placement = self.state.get();
-        // Reserve the real window titlebar, and preserve the centered layout
-        // on small windows where the panel already occupies all available room.
-        placement.min = point(
+        // Keep the fixed, centered panel inside the usable arena and below the
+        // native titlebar on windows small enough for it to reach an edge.
+        let min = point(
             (arena.left() - bounds.left()).min(zero),
             (arena.top().max(self.reserved_top) - bounds.top()).min(zero),
         );
-        placement.max = point(
+        let max = point(
             (arena.right() - bounds.right()).max(zero),
             (arena.bottom() - bounds.bottom()).max(zero),
         );
-        placement.move_to(placement.offset);
-        self.state.set(placement);
-        window.with_element_offset(placement.offset, |window| self.panel.prepaint(window, cx));
+        let offset = point(zero.clamp(min.x, max.x), zero.clamp(min.y, max.y));
+        window.with_element_offset(offset, |window| self.panel.prepaint(window, cx));
     }
 
     fn paint(
@@ -131,42 +94,5 @@ impl Element for PositionedPanel {
         cx: &mut App,
     ) {
         self.panel.paint(window, cx);
-        if self.state.get().press.is_some() {
-            window.set_window_cursor_style(CursorStyle::ClosedHand);
-        }
-        // Listen at window scope so dragging survives fast moves out of the
-        // handle, including when the panel reaches an edge of its arena.
-        let state = self.state.clone();
-        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
-            if phase != DispatchPhase::Capture {
-                return;
-            }
-            let mut placement = state.get();
-            let Some((origin, offset)) = placement.press else {
-                return;
-            };
-            if event.dragging() {
-                placement.move_to(offset + event.position - origin);
-                cx.stop_propagation();
-            } else {
-                placement.press = None;
-            }
-            state.set(placement);
-            window.refresh();
-        });
-
-        let state = self.state.clone();
-        window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
-            if phase != DispatchPhase::Capture || event.button != MouseButton::Left {
-                return;
-            }
-            let mut placement = state.get();
-            if let Some((origin, offset)) = placement.press.take() {
-                placement.move_to(offset + event.position - origin);
-                state.set(placement);
-                cx.stop_propagation();
-                window.refresh();
-            }
-        });
     }
 }

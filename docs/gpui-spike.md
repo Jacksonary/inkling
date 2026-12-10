@@ -1,5 +1,7 @@
 # GPUI 技术试验记录
 
+> **现状（2026-12）**：Zorite 富编辑后端与 vendored crate 已移除；当前仅保留 zorite-markdown 语法依赖，Rich 由 Native 实现。以下内容为当时的评估记录。
+
 2026-11-25 · 轻墨 0.1.0 · Apple Silicon 首轮
 
 > 后续：[Tauri 2 与 GPUI 同批样本实测](tauri2-spike.md)使用同步布局作为首屏代理，修正了锁屏时系统帧回调暂停的问题。下表是原首轮数据。

@@ -302,10 +302,10 @@ fn parse(source: &str) -> io::Result<ClassDiagram> {
         }
         if let Some(index) = current {
             let class = &mut classes[index];
-            if class.members.len() < MAX_MEMBERS {
-                if let Some(member) = parse_member(line) {
-                    class.members.push(member);
-                }
+            if class.members.len() < MAX_MEMBERS
+                && let Some(member) = parse_member(line)
+            {
+                class.members.push(member);
             }
             continue;
         }
@@ -742,8 +742,8 @@ fn rank_classes(diagram: &ClassDiagram, indexes: &BTreeMap<String, usize>) -> Ve
     }
     let mut memo = vec![None::<usize>; count];
     let mut depths = vec![0usize; count];
-    for node in 0..count {
-        depths[node] = depth_to_sink(node, &outgoing, &mut memo);
+    for (node, depth) in depths.iter_mut().enumerate() {
+        *depth = depth_to_sink(node, &outgoing, &mut memo);
     }
     let max_depth = depths.iter().copied().max().unwrap_or(0);
     let mut incident = vec![false; count];
@@ -860,7 +860,7 @@ fn class_width(class: &ClassBox) -> f32 {
         .iter()
         .map(|member| 20.0 + text_width(&member.text, BODY_SIZE) + 6.0)
         .fold(0.0, f32::max);
-    title.max(members).max(MIN_CLASS_WIDTH).min(MAX_CLASS_WIDTH)
+    title.max(members).clamp(MIN_CLASS_WIDTH, MAX_CLASS_WIDTH)
 }
 
 fn class_height(class: &ClassBox) -> f32 {
@@ -1088,8 +1088,7 @@ fn draw_class(svg: &mut String, class: &ClassBox, rect: Rect, theme: AssetTheme,
     );
     push_text(
         svg,
-        rect.x + 29.0,
-        rect.y + 20.7,
+        (rect.x + 29.0, rect.y + 20.7),
         12.0,
         palette.accent,
         Some("700"),
@@ -1098,8 +1097,7 @@ fn draw_class(svg: &mut String, class: &ClassBox, rect: Rect, theme: AssetTheme,
     );
     push_text(
         svg,
-        rect.x + 46.0,
-        rect.y + 20.9,
+        (rect.x + 46.0, rect.y + 20.9),
         TITLE_SIZE,
         palette.text,
         Some("400"),
@@ -1125,8 +1123,7 @@ fn draw_class(svg: &mut String, class: &ClassBox, rect: Rect, theme: AssetTheme,
         draw_member(
             svg,
             member,
-            rect.x,
-            baseline,
+            (rect.x, baseline),
             theme,
             private,
             public,
@@ -1148,8 +1145,7 @@ fn draw_class(svg: &mut String, class: &ClassBox, rect: Rect, theme: AssetTheme,
 fn draw_member(
     svg: &mut String,
     member: &Member,
-    x: f32,
-    baseline: f32,
+    (x, baseline): (f32, f32),
     theme: AssetTheme,
     private: &str,
     public: &str,
@@ -1223,8 +1219,7 @@ fn draw_member(
     }
     push_text(
         svg,
-        x + 20.0,
-        baseline,
+        (x + 20.0, baseline),
         BODY_SIZE,
         text_fill,
         None,
@@ -1321,8 +1316,7 @@ fn draw_edge_labels(svg: &mut String, placements: &[LabelPlacement], theme: Asse
         );
         push_text(
             svg,
-            label.x,
-            label.y + 4.2,
+            (label.x, label.y + 4.2),
             13.0,
             palette.text,
             Some("500"),

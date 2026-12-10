@@ -1,6 +1,5 @@
 //! Focused headless checks for blank-area caret seating and the Source/Native
-//! caret blink state. Zorite's internal caret remains vendor-owned; the host
-//! check covers only its surrounding scroll viewport fallback.
+//! caret blink state.
 
 use std::time::Duration;
 
@@ -67,7 +66,7 @@ fn click_blank_bottom_center(cx: &mut gpui::VisualTestContext) {
 
 fn assert_blank_click_seats_document_end(mode: Mode) {
     let mut app = TestAppContext::single();
-    let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
+    let (view, cx) = app.add_window_view(Editor::new);
     let source = if mode == Mode::Rich {
         (0..1_650)
             .map(|line| format!("line {line:04} native rich\n"))
@@ -77,18 +76,18 @@ fn assert_blank_click_seats_document_end(mode: Mode) {
             .map(|line| format!("line {line:03} source\n"))
             .collect::<String>()
     };
-    load(&view, &mut cx, &source, mode);
+    load(&view, cx, &source, mode);
     assert_eq!(
         view.read_with(&cx.cx, |editor, _| editor.rich_surface()),
         (mode == Mode::Rich).then_some(RichSurface::Native)
     );
-    scroll_to_bottom(&mut cx);
-    click_blank_bottom_center(&mut cx);
+    scroll_to_bottom(cx);
+    click_blank_bottom_center(cx);
 
     let byte_end = source.len();
     let utf16_end = source.encode_utf16().count();
-    assert_eq!(selection(&view, &mut cx), utf16_end..utf16_end);
-    assert!(focused(&view, &mut cx));
+    assert_eq!(selection(&view, cx), utf16_end..utf16_end);
+    assert!(focused(&view, cx));
     view.read_with(&cx.cx, |editor, app| {
         assert_eq!(editor.selection_range(app), byte_end..byte_end);
         assert_eq!(editor.persistable_text(app).as_bytes(), source.as_bytes());
@@ -111,7 +110,7 @@ fn native_rich_blank_click_focuses_and_seats_the_end() {
 
 fn assert_blink_lifecycle(mode: Mode) {
     let mut app = TestAppContext::single();
-    let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
+    let (view, cx) = app.add_window_view(Editor::new);
     let source = if mode == Mode::Rich {
         (0..1_650)
             .map(|line| format!("line {line:04} blink\n"))
@@ -119,12 +118,12 @@ fn assert_blink_lifecycle(mode: Mode) {
     } else {
         "first line\nsecond line\n".to_owned()
     };
-    load(&view, &mut cx, &source, mode);
+    load(&view, cx, &source, mode);
     if mode == Mode::Rich {
-        scroll_to_bottom(&mut cx);
+        scroll_to_bottom(cx);
     }
-    click_blank_bottom_center(&mut cx);
-    assert!(focused(&view, &mut cx));
+    click_blank_bottom_center(cx);
+    assert!(focused(&view, cx));
     assert!(view.read_with(&cx.cx, |editor, _| editor.caret_blink_visible()));
 
     cx.executor().advance_clock(Duration::from_millis(600));
@@ -145,7 +144,7 @@ fn assert_blink_lifecycle(mode: Mode) {
         "reset must not leave duplicate timers behind"
     );
 
-    let selected = selection(&view, &mut cx);
+    let selected = selection(&view, cx);
     let select_end = selected.start.max(1);
     cx.update_window_entity(&view, |editor, window, cx| {
         EntityInputHandler::set_selected_text_range(
@@ -155,9 +154,9 @@ fn assert_blink_lifecycle(mode: Mode) {
             cx,
         );
     });
-    draw(&mut cx);
+    draw(cx);
     assert_eq!(
-        selection(&view, &mut cx).len(),
+        selection(&view, cx).len(),
         1,
         "the lifecycle check needs a non-empty selection"
     );
@@ -170,7 +169,7 @@ fn assert_blink_lifecycle(mode: Mode) {
     );
 
     cx.update(|window, app| window.blur(app));
-    draw(&mut cx);
+    draw(cx);
     assert!(!view.read_with(&cx.cx, |editor, _| editor.caret_blink_visible()));
 }
 
@@ -187,59 +186,23 @@ fn native_rich_blink_resets_and_stops_for_selection_and_blur() {
 #[test]
 fn empty_source_and_native_rich_click_seat_zero() {
     let mut app = TestAppContext::single();
-    let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
-    load(&view, &mut cx, "", Mode::Source);
+    let (view, cx) = app.add_window_view(Editor::new);
+    load(&view, cx, "", Mode::Source);
     let viewport = cx.update(|window, _| window.viewport_size());
     cx.simulate_click(viewport.center(), Modifiers::default());
-    draw(&mut cx);
-    assert_eq!(selection(&view, &mut cx), 0..0);
-    assert!(focused(&view, &mut cx));
+    draw(cx);
+    assert_eq!(selection(&view, cx), 0..0);
+    assert!(focused(&view, cx));
 
-    let (rich_view, mut rich_cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
-    load(&rich_view, &mut rich_cx, "", Mode::Rich);
+    let (rich_view, rich_cx) = app.add_window_view(Editor::new);
+    load(&rich_view, rich_cx, "", Mode::Rich);
     assert_eq!(
         rich_view.read_with(&rich_cx.cx, |editor, _| editor.rich_surface()),
         Some(RichSurface::Native)
     );
     let viewport = rich_cx.update(|window, _| window.viewport_size());
     rich_cx.simulate_click(viewport.center(), Modifiers::default());
-    draw(&mut rich_cx);
-    assert_eq!(selection(&rich_view, &mut rich_cx), 0..0);
+    draw(rich_cx);
+    assert_eq!(selection(&rich_view, rich_cx), 0..0);
     assert_eq!(text(&rich_view, &rich_cx.cx), "");
-}
-
-#[test]
-fn zorite_below_document_click_seats_text_end() {
-    let mut app = TestAppContext::single();
-    let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
-    let source = "short Zorite note\nwith two lines\n";
-    cx.update_window_entity(&view, |editor, _, _| editor.enable_zorite_comparison());
-    load(&view, &mut cx, source, Mode::Rich);
-    assert_eq!(
-        view.read_with(&cx.cx, |editor, _| editor.rich_surface()),
-        Some(RichSurface::Zorite)
-    );
-    scroll_to_bottom(&mut cx);
-    click_blank_bottom_center(&mut cx);
-    let byte_end = source.len();
-    let utf16_end = source.encode_utf16().count();
-    assert_eq!(selection(&view, &mut cx), utf16_end..utf16_end);
-    view.read_with(&cx.cx, |editor, app| {
-        assert_eq!(editor.selection_range(app), byte_end..byte_end);
-        assert_eq!(editor.persistable_text(app).as_bytes(), source.as_bytes());
-    });
-}
-
-#[test]
-fn zorite_outer_gutter_click_uses_the_host_fallback() {
-    let mut app = TestAppContext::single();
-    let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
-    let source = "first Zorite line\nsecond line\n";
-    cx.update_window_entity(&view, |editor, _, _| editor.enable_zorite_comparison());
-    load(&view, &mut cx, source, Mode::Rich);
-    let target = point(px(2.), px(40.));
-    cx.simulate_click(target, Modifiers::default());
-    draw(&mut cx);
-    assert_eq!(selection(&view, &mut cx), 0..0);
-    assert_eq!(text(&view, &cx.cx), source);
 }

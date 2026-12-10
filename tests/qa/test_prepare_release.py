@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-import importlib.util
 import io
 import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -11,16 +11,13 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from lib.checker import load_module
+
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS = ROOT / "scripts"
-sys.path.insert(0, str(SCRIPTS))
-try:
-    spec = importlib.util.spec_from_file_location("prepare_release", SCRIPTS / "prepare-release.py")
-    assert spec is not None and spec.loader is not None
-    release = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(release)
-finally:
-    sys.path.remove(str(SCRIPTS))
+release = load_module("prepare_release", SCRIPTS / "prepare-release.py", add_script_dir=True)
 
 REVISION = "a" * 40
 TREE_HASH = "b" * 64
@@ -107,6 +104,18 @@ class PrepareReleaseTests(unittest.TestCase):
             self.assertEqual(archive.read_bytes(), target.encode())
             self.assertEqual(artifact, release.file_record(archive))
 
+    def test_identical_rerun_reuses_the_existing_stage(self) -> None:
+        self.stage()
+        first = release.file_record(self.output / release.MANIFEST)
+        self.stage()
+        self.assertEqual(release.file_record(self.output / release.MANIFEST), first)
+
+    def test_existing_stage_with_different_content_is_rejected(self) -> None:
+        self.stage()
+        (self.output / release.MANIFEST).write_text("different\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "different content"):
+            self.stage()
+
     def test_different_run_and_incomplete_platform_fail_before_stage(self) -> None:
         self.change_evidence("linux-x86_64", "build", id="1234-2")
         with self.assertRaisesRegex(ValueError, "evidence does not match"):
@@ -189,6 +198,210 @@ class PrepareReleaseTests(unittest.TestCase):
             ]),
             [(1, 2, 3)],
         )
+
+    def test_missing_platform_artifact_points_at_a_full_rerun(self) -> None:
+        # A partial job re-run downloads only the current attempt's artifacts,
+        # so the other platform directories are absent. The message must tell
+        # the operator to re-run all jobs rather than just the failed one.
+        package = self.packages / "inkling-release-1-windows-x64"
+        shutil.rmtree(package)
+        with self.assertRaisesRegex(ValueError, "Re-run all jobs"):
+            self.stage()
+        self.assertFalse(self.output.exists())
+
+
+class PublishTests(unittest.TestCase):
+    """Publication must be safe to re-run after a partial failure."""
+
+    def setUp(self) -> None:
+        self.environment = patch.dict(os.environ, {
+            "GITHUB_ACTIONS": "true",
+            "GITHUB_REPOSITORY": release.REPO,
+            "GITHUB_EVENT_NAME": "push",
+            "GITHUB_REF": f"refs/tags/{TAG}",
+            "GITHUB_SHA": REVISION,
+        }, clear=True)
+        self.environment.start()
+        self.addCleanup(self.environment.stop)
+        names = [
+            *release.archive_files(VERSION).values(),
+            release.MANIFEST,
+            release.SIGNATURE,
+            release.CHECKSUMS,
+        ]
+        self.files = {
+            name: {"size": index + 1, "sha256": f"{index:064x}"}
+            for index, name in enumerate(names)
+        }
+
+    def remote_assets(self, files: dict[str, dict]) -> list[dict]:
+        return [
+            {
+                "name": name,
+                "state": "uploaded",
+                "size": record["size"],
+                "digest": "sha256:" + record["sha256"],
+                "id": index + 1,
+            }
+            for index, (name, record) in enumerate(files.items())
+        ]
+
+    def draft(self, **overrides: object) -> dict:
+        return {
+            "tag_name": TAG,
+            "draft": True,
+            "prerelease": True,
+            "id": 7,
+            **overrides,
+        }
+
+    def publish(self) -> None:
+        release.publish(Path("release-assets"), TAG, VERSION)
+
+    def test_existing_draft_is_reused_and_assets_are_clobbered(self) -> None:
+        assets = self.remote_assets(self.files)
+        promoted = {"tag_name": TAG, "draft": False, "prerelease": True}
+        with (
+            patch.object(release, "verify", return_value=self.files),
+            patch.object(release, "verify_remote_tag") as tag_check,
+            patch.object(release, "gh_api", side_effect=[
+                [[self.draft()]],
+                assets,
+                promoted,
+            ]) as api,
+            patch.object(release.subprocess, "run") as run,
+            redirect_stdout(io.StringIO()) as stdout,
+        ):
+            self.publish()
+        self.assertIn("Published", stdout.getvalue())
+        create_commands = [
+            call for call in run.call_args_list
+            if call.args[0][:3] == ["gh", "release", "create"]
+        ]
+        self.assertEqual(create_commands, [], "an existing draft must not be recreated")
+        upload = [
+            call.args[0] for call in run.call_args_list
+            if call.args[0][:3] == ["gh", "release", "upload"]
+        ]
+        self.assertEqual(len(upload), 1)
+        self.assertIn("--clobber", upload[0])
+        self.assertIn(str(Path("release-assets") / release.MANIFEST), upload[0])
+        self.assertEqual(
+            api.call_args_list[-1].args[0], f"repos/{release.REPO}/releases/7"
+        )
+        self.assertEqual(api.call_args_list[-1].args[1:3], ("--method", "PATCH"))
+        tag_check.assert_called_with(TAG, REVISION)
+        self.assertEqual(tag_check.call_count, 2)
+
+    def test_already_published_release_is_a_verified_no_op(self) -> None:
+        published = self.draft(draft=False)
+        with (
+            patch.object(release, "verify", return_value=self.files),
+            patch.object(release, "verify_remote_tag"),
+            patch.object(release, "gh_api", side_effect=[
+                [[published]],
+                self.remote_assets(self.files),
+            ]),
+            patch.object(release.subprocess, "run") as run,
+            redirect_stdout(io.StringIO()) as stdout,
+        ):
+            self.publish()
+        self.assertIn("already published", stdout.getvalue())
+        run.assert_not_called()
+
+    def test_already_published_stable_no_op_rechecks_github_latest(self) -> None:
+        stable_version = "1.2.3"
+        stable_tag = f"v{stable_version}"
+        published = self.draft(
+            tag_name=stable_tag, draft=False, prerelease=False
+        )
+        with (
+            patch.dict(os.environ, {"GITHUB_REF": f"refs/tags/{stable_tag}"}),
+            patch.object(release, "verify", return_value=self.files),
+            patch.object(release, "verify_remote_tag"),
+            patch.object(release, "gh_api", side_effect=[
+                [[published]],
+                self.remote_assets(self.files),
+                {"tag_name": stable_tag, "draft": False, "prerelease": False},
+            ]) as api,
+            patch.object(release.subprocess, "run") as run,
+            redirect_stdout(io.StringIO()) as stdout,
+        ):
+            release.publish(Path("release-assets"), stable_tag, stable_version)
+        self.assertIn("already published", stdout.getvalue())
+        self.assertEqual(
+            api.call_args_list[-1].args[0],
+            f"repos/{release.REPO}/releases/latest",
+        )
+        run.assert_not_called()
+
+    def test_already_published_stable_no_op_fails_when_latest_points_elsewhere(self) -> None:
+        stable_version = "1.2.3"
+        stable_tag = f"v{stable_version}"
+        published = self.draft(
+            tag_name=stable_tag, draft=False, prerelease=False
+        )
+        with (
+            patch.dict(os.environ, {"GITHUB_REF": f"refs/tags/{stable_tag}"}),
+            patch.object(release, "verify", return_value=self.files),
+            patch.object(release, "verify_remote_tag"),
+            patch.object(release, "gh_api", side_effect=[
+                [[published]],
+                self.remote_assets(self.files),
+                {"tag_name": "v2.0.0", "draft": False, "prerelease": False},
+            ]),
+            patch.object(release.subprocess, "run") as run,
+            self.assertRaisesRegex(ValueError, "GitHub Latest"),
+        ):
+            release.publish(Path("release-assets"), stable_tag, stable_version)
+        run.assert_not_called()
+
+    def test_published_release_with_different_assets_fails_clearly(self) -> None:
+        published = self.draft(draft=False)
+        assets = self.remote_assets(self.files)
+        assets[0]["digest"] = "sha256:" + "f" * 64
+        with (
+            patch.object(release, "verify", return_value=self.files),
+            patch.object(release, "verify_remote_tag"),
+            patch.object(release, "gh_api", side_effect=[[[published]], assets]),
+            patch.object(release.subprocess, "run") as run,
+            self.assertRaisesRegex(ValueError, "remote SHA-256"),
+        ):
+            self.publish()
+        run.assert_not_called()
+
+    def test_new_release_is_created_as_a_draft_then_promoted(self) -> None:
+        assets = self.remote_assets(self.files)
+        promoted = {"tag_name": TAG, "draft": False, "prerelease": True}
+        with (
+            patch.object(release, "verify", return_value=self.files),
+            patch.object(release, "verify_remote_tag"),
+            patch.object(release, "gh_api", side_effect=[
+                [],
+                [[self.draft()]],
+                assets,
+                promoted,
+            ]),
+            patch.object(release.subprocess, "run") as run,
+            redirect_stdout(io.StringIO()),
+        ):
+            self.publish()
+        create = [call.args[0] for call in run.call_args_list if call.args[0][:3] == ["gh", "release", "create"]]
+        self.assertEqual(len(create), 1)
+        self.assertIn("--draft", create[0])
+
+    def test_existing_release_on_the_wrong_channel_fails_before_upload(self) -> None:
+        with (
+            patch.object(release, "verify", return_value=self.files),
+            patch.object(release, "verify_remote_tag"),
+            patch.object(release, "gh_api", side_effect=[
+                [[self.draft(prerelease=False)]],
+            ]),
+            patch.object(release.subprocess, "run") as run,
+            self.assertRaisesRegex(ValueError, "different channel"),
+        ):
+            self.publish()
+        run.assert_not_called()
 
 
 class MirrorRepairTests(unittest.TestCase):

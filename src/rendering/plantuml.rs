@@ -152,8 +152,7 @@ fn fallback_sequence_svg(source: &str, theme: AssetTheme) -> io::Result<String> 
         );
         push_text(
             &mut svg,
-            center,
-            top + 22.0,
+            (center, top + 22.0),
             14.0,
             palette.text,
             Some("600"),
@@ -184,8 +183,7 @@ fn fallback_sequence_svg(source: &str, theme: AssetTheme) -> io::Result<String> 
         if !step.label.is_empty() {
             push_text(
                 &mut svg,
-                (from + to) / 2.0,
-                y - 7.0,
+                ((from + to) / 2.0, y - 7.0),
                 12.0,
                 palette.text,
                 None,
@@ -259,7 +257,7 @@ mod tests {
     fn offline_sequence_fallback_understands_the_official_template() {
         let source = "@startuml\nparticipant A\nparticipant B\nA -> B: Message\n@enduml";
         let svg = fallback_sequence_svg(source, AssetTheme::Light).unwrap();
-        assert!(svg.contains("participant A") == false);
+        assert!(!svg.contains("participant A"));
         assert!(svg.contains("Message"));
         assert!(asset(source, AssetFormat::Png, AssetTheme::Light).is_ok());
     }

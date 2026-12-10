@@ -18,12 +18,11 @@ fn open<'a>(
         "use the same small document in either mode"
     );
     app.update(super::bind_keys);
-    let (view, cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
+    let (view, cx) = app.add_window_view(Editor::new);
     cx.simulate_resize(size(px(640.), px(440.)));
     cx.update_window_entity(&view, |editor, window, cx| {
         window.activate_window();
         editor.load(source.to_owned(), window, cx);
-        editor.force_native_rich = mode == Mode::Rich;
         editor.set_mode(mode, window, cx);
         editor.focus(window, cx);
         assert_eq!(
@@ -454,6 +453,94 @@ fn native_table_keeps_other_cells_projected_while_editing_one() {
     assert_eq!(persistable(&view, cx), source);
 }
 
+#[test]
+fn native_escape_undo_then_reentering_a_table_cell_uses_fresh_geometry() {
+    let source = "Intro\n\n| A | B |\n|---|---|\n| one | two |";
+    let mut app = TestAppContext::single();
+    let (view, cx) = open(&mut app, Mode::Rich, source);
+    let cell_center = |cx: &mut VisualTestContext| {
+        view.read_with(&cx.cx, |editor, _| {
+            editor
+                .last_table_cells
+                .iter()
+                .find(|cell| cell.row == 1 && cell.column == 0)
+                .expect("body cell is painted")
+                .bounds
+                .center()
+        })
+    };
+
+    let place_cell_start = |cx: &mut VisualTestContext| {
+        let start = view.read_with(&cx.cx, |editor, _| {
+            editor
+                .active_table_cell_range()
+                .expect("cell is active")
+                .start
+        });
+        cx.update_window_entity(&view, |editor, window, cx| {
+            let pos = editor.doc.pos_of_byte(start);
+            editor.anchor = pos;
+            editor.cursor = pos;
+            editor.desired_col = None;
+            editor.desired_visual_x = None;
+            window.notify_text_selection_changed(&editor.focus_handle);
+            cx.notify();
+        });
+        draw(cx);
+    };
+
+    // The fast path rebases the cached geometry in place under the pre-edit
+    // key while the cell is edited.
+    let cell = cell_center(cx);
+    cx.simulate_click(cell, Modifiers::default());
+    draw(cx);
+    place_cell_start(cx);
+    cx.simulate_input("Z");
+    draw(cx);
+    assert_eq!(
+        persistable(&view, cx),
+        source.replacen("| one |", "| Zone |", 1)
+    );
+
+    // Escape finishes the table without rebuilding the block index, leaving
+    // the dirty geometry cached.
+    cx.simulate_keystrokes("escape");
+    draw(cx);
+    assert!(view.read_with(&cx.cx, |editor, _| editor.active_table.is_none()));
+
+    // Undo restores the original source, whose key names the dirty entry.
+    cx.update_window_entity(&view, |editor, window, cx| {
+        assert!(editor.undo_command(window, cx));
+    });
+    draw(cx);
+    assert_eq!(persistable(&view, cx), source);
+
+    // Re-entering the cell must project the fresh original geometry rather
+    // than the rewritten fast-path ranges: typing still lands at the cell
+    // start and keeps the Markdown delimiters intact.
+    let cell = cell_center(cx);
+    cx.simulate_click(cell, Modifiers::default());
+    draw(cx);
+    place_cell_start(cx);
+    let cell_text = view.read_with(&cx.cx, |editor, _| {
+        editor
+            .last_table_cells
+            .iter()
+            .find(|cell| cell.row == 1 && cell.column == 0)
+            .expect("body cell is painted")
+            .shaped
+            .text
+            .to_string()
+    });
+    assert_eq!(cell_text, "one");
+    cx.simulate_input("Y");
+    draw(cx);
+    assert_eq!(
+        persistable(&view, cx),
+        source.replacen("| one |", "| Yone |", 1)
+    );
+}
+
 fn assert_fresh_block_index(editor: &Editor, expected: &str) {
     let parsed = blocks::BlockIndex::new(expected);
     assert_eq!(editor.doc.text(), expected, "exact source bytes");
@@ -697,7 +784,6 @@ fn native_plain_paragraph_selection_and_ascii_blank_fast_path_are_exact() {
         assert_fresh_block_index(editor, expected);
 
         editor.load("alpha\n\nbeta\n".into(), window, cx);
-        editor.force_native_rich = true;
         editor.set_mode(Mode::Rich, window, cx);
         let at = editor.doc.pos_of_byte(5);
         editor.anchor = at;
@@ -1247,8 +1333,528 @@ fn shift_tab_outdent_binding_still_navigates_native_table_cells() {
     });
 }
 
-// The default NoopTextSystem emits glyphs in logical order. Use the CoreText
-// shaper directly with a fake GPUI window so there is no desktop dependency.
+#[test]
+fn native_indent_applies_to_every_selected_line_and_keeps_direction() {
+    for mode in [Mode::Source, Mode::Rich] {
+        // Forward selection that also covers a blank line.
+        let source = "one\n\ntwo\nfour";
+        let indented = "  one\n  \n  two\n  four";
+        let mut app = TestAppContext::single();
+        let (view, cx) = open(&mut app, mode, source);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            let start = editor.doc.pos_of_byte(0);
+            let end = editor.doc.pos_of_byte(source.len());
+            editor.set_selection(start, end, window, cx);
+            editor.indent(&Indent, window, cx);
+        });
+        assert_eq!(persistable(&view, cx), indented, "{mode:?}");
+        assert_selection(&view, cx, indented, 2..indented.len(), false);
+        cx.simulate_keystrokes("ctrl-z");
+        assert_eq!(persistable(&view, cx), source, "{mode:?}");
+
+        // Reversed selection across two lines keeps its direction.
+        let source = "one\ntwo\nthree";
+        let indented = "  one\n  two\nthree";
+        let mut app = TestAppContext::single();
+        let (view, cx) = open(&mut app, mode, source);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            let start = editor.doc.pos_of_byte(0);
+            let end = editor
+                .doc
+                .pos_of_byte(source.find("two").unwrap() + "two".len());
+            editor.set_selection(end, start, window, cx);
+            editor.indent(&Indent, window, cx);
+        });
+        assert_eq!(persistable(&view, cx), indented, "{mode:?}");
+        assert_selection(&view, cx, indented, 2..11, true);
+        cx.simulate_keystrokes("ctrl-z");
+        assert_eq!(persistable(&view, cx), source, "{mode:?}");
+
+        // CRLF lines keep both ending bytes on every selected line.
+        let source = "one\r\ntwo\r\nthree";
+        let indented = "  one\r\n  two\r\nthree";
+        let mut app = TestAppContext::single();
+        let (view, cx) = open(&mut app, mode, source);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            let start = editor.doc.pos_of_byte(0);
+            let end = editor
+                .doc
+                .pos_of_byte(source.find("two").unwrap() + "two".len());
+            editor.set_selection(start, end, window, cx);
+            editor.indent(&Indent, window, cx);
+        });
+        assert_eq!(persistable(&view, cx), indented, "{mode:?}");
+        assert_selection(&view, cx, indented, 2..12, false);
+        cx.simulate_keystrokes("ctrl-z");
+        assert_eq!(persistable(&view, cx), source, "{mode:?}");
+    }
+}
+
+#[test]
+fn native_outdent_applies_to_every_selected_line_with_short_indent() {
+    for mode in [Mode::Source, Mode::Rich] {
+        // Line 0 has only one space, the blank line none, the last line a tab.
+        let source = " one\n\n   two\n\tthree";
+        let outdented = "one\n\n two\nthree";
+        let mut app = TestAppContext::single();
+        let (view, cx) = open(&mut app, mode, source);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            let start = editor.doc.pos_of_byte(0);
+            let end = editor.doc.pos_of_byte(source.len());
+            editor.set_selection(start, end, window, cx);
+            editor.outdent(&Outdent, window, cx);
+        });
+        assert_eq!(persistable(&view, cx), outdented, "{mode:?}");
+        assert_selection(&view, cx, outdented, 0..outdented.len(), false);
+        cx.simulate_keystrokes("ctrl-z");
+        assert_eq!(persistable(&view, cx), source, "{mode:?}");
+
+        // CRLF lines lose their indentation without keeping a stray CR.
+        let source = "  one\r\n\ttwo\r\nthree";
+        let outdented = "one\r\ntwo\r\nthree";
+        let mut app = TestAppContext::single();
+        let (view, cx) = open(&mut app, mode, source);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            let start = editor.doc.pos_of_byte(0);
+            let end = editor.doc.pos_of_byte(source.len());
+            editor.set_selection(start, end, window, cx);
+            editor.outdent(&Outdent, window, cx);
+        });
+        assert_eq!(persistable(&view, cx), outdented, "{mode:?}");
+        assert_selection(&view, cx, outdented, 0..outdented.len(), false);
+        cx.simulate_keystrokes("ctrl-z");
+        assert_eq!(persistable(&view, cx), source, "{mode:?}");
+    }
+}
+
+#[test]
+fn native_inline_format_is_limited_to_one_paragraph_or_heading_block() {
+    // A fenced code block is never rewritten by an inline format command.
+    let source = "Intro\n\n```rust\ncode here\n```\n\nOutro\n";
+    let mut app = TestAppContext::single();
+    let (view, cx) = open(&mut app, Mode::Rich, source);
+    let start = source.find("code here").unwrap();
+    cx.update_window_entity(&view, |editor, window, cx| {
+        let a = editor.doc.pos_of_byte(start);
+        let b = editor.doc.pos_of_byte(start + "code here".len());
+        editor.set_selection(a, b, window, cx);
+        editor.toggle_inline_format(InlineFormat::Bold, window, cx);
+    });
+    assert_eq!(persistable(&view, cx), source);
+    assert!(!view.read_with(&cx.cx, |editor, _| editor.can_undo()));
+
+    // A selection crossing the blank line into a second block is a no-op.
+    let source = "first\n\nsecond\n";
+    let mut app = TestAppContext::single();
+    let (view, cx) = open(&mut app, Mode::Rich, source);
+    cx.update_window_entity(&view, |editor, window, cx| {
+        let a = editor.doc.pos_of_byte(0);
+        let b = editor
+            .doc
+            .pos_of_byte(source.find("second").unwrap() + "second".len());
+        editor.set_selection(a, b, window, cx);
+        editor.toggle_inline_format(InlineFormat::Italic, window, cx);
+    });
+    assert_eq!(persistable(&view, cx), source);
+    assert!(!view.read_with(&cx.cx, |editor, _| editor.can_undo()));
+
+    // The ordinary single-block selection still wraps exactly as before.
+    let source = "hello world";
+    let mut app = TestAppContext::single();
+    let (view, cx) = open(&mut app, Mode::Rich, source);
+    let start = source.find("world").unwrap();
+    cx.update_window_entity(&view, |editor, window, cx| {
+        let a = editor.doc.pos_of_byte(start);
+        let b = editor.doc.pos_of_byte(start + "world".len());
+        editor.set_selection(a, b, window, cx);
+        editor.toggle_inline_format(InlineFormat::Bold, window, cx);
+    });
+    assert_eq!(persistable(&view, cx), "hello **world**");
+}
+
+#[test]
+fn native_inline_format_clamps_structure_prefixes_to_prose() {
+    for (source, whole_line, caret_at_zero) in [
+        ("# Title", "# **Title**", "# ****Title"),
+        ("## Title ##", "## **Title** ##", "## ****Title ##"),
+        ("# 图 {#top}", "# **图** {#top}", "# ****图 {#top}"),
+        ("# 图 {.class}", "# **图** {.class}", "# ****图 {.class}"),
+        (
+            "# 图 {#top .key=value}",
+            "# **图** {#top .key=value}",
+            "# ****图 {#top .key=value}",
+        ),
+        ("# H1 # {#id}", "# **H1** # {#id}", "# ****H1 # {#id}"),
+        (
+            "> # Title {#id}",
+            "> # **Title** {#id}",
+            "> # ****Title {#id}",
+        ),
+        (
+            "- # Title {#id}",
+            "- # **Title** {#id}",
+            "- # ****Title {#id}",
+        ),
+        (
+            "Title {#id}\n===",
+            "**Title** {#id}\n===",
+            "****Title {#id}\n===",
+        ),
+        (
+            "Title {.class}\n---",
+            "**Title** {.class}\n---",
+            "****Title {.class}\n---",
+        ),
+        (
+            "Title {#id .key=value}\n===",
+            "**Title** {#id .key=value}\n===",
+            "****Title {#id .key=value}\n===",
+        ),
+        ("> quote", "> **quote**", "> ****quote"),
+        ("> - item", "> - **item**", "> - ****item"),
+        ("- > quoted", "- > **quoted**", "- > ****quoted"),
+        ("- tight", "- **tight**", "- ****tight"),
+        (
+            "- loose\n\n- next\n",
+            "- **loose**\n\n- next\n",
+            "- ****loose\n\n- next\n",
+        ),
+        ("- [ ] task", "- [ ] **task**", "- [ ] ****task"),
+        ("text  ", "**text**  ", "****text  "),
+        ("  text", "  **text**", "  ****text"),
+        (">  text", ">  **text**", ">  ****text"),
+    ] {
+        for mode in [Mode::Source, Mode::Rich] {
+            let mut app = TestAppContext::single();
+            let (view, cx) = open(&mut app, mode, source);
+            let line_end = source.find('\n').unwrap_or(source.len());
+            cx.update_window_entity(&view, |editor, window, cx| {
+                let start = editor.doc.pos_of_byte(0);
+                let end = editor.doc.pos_of_byte(line_end);
+                editor.set_selection(start, end, window, cx);
+                editor.toggle_inline_format(InlineFormat::Bold, window, cx);
+            });
+            assert_eq!(persistable(&view, cx), whole_line, "{mode:?} {source:?}");
+
+            let mut app = TestAppContext::single();
+            let (view, cx) = open(&mut app, mode, source);
+            cx.update_window_entity(&view, |editor, window, cx| {
+                let start = editor.doc.pos_of_byte(0);
+                editor.set_selection(start, start, window, cx);
+                editor.toggle_inline_format(InlineFormat::Bold, window, cx);
+            });
+            assert_eq!(
+                persistable(&view, cx),
+                caret_at_zero,
+                "{mode:?} {source:?} at column zero"
+            );
+        }
+    }
+}
+
+#[test]
+fn native_inline_format_refuses_non_prose_blocks_and_modes() {
+    // HTML, table cells and indented code are never rewritten.
+    for (source, needle) in [
+        ("Intro\n\n<div>\nraw html\n</div>\n", "raw html"),
+        ("Intro\n\n| 名 | 值 |\n|---|---|\n| 中 | 字 |\n", "中"),
+        ("Intro\n\n    indented code\n\nOutro\n", "indented code"),
+    ] {
+        let start = source.find(needle).unwrap();
+        let mut app = TestAppContext::single();
+        let (view, cx) = open(&mut app, Mode::Rich, source);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            let a = editor.doc.pos_of_byte(start);
+            let b = editor.doc.pos_of_byte(start + needle.len());
+            editor.set_selection(a, b, window, cx);
+            editor.toggle_inline_format(InlineFormat::Bold, window, cx);
+        });
+        assert_eq!(persistable(&view, cx), source, "{needle}");
+        assert!(!view.read_with(&cx.cx, |editor, _| editor.can_undo()));
+    }
+
+    // The setext underline is structural, not prose.
+    let source = "Title\n=====\n\nNext\n";
+    let start = source.find("=====").unwrap();
+    let mut app = TestAppContext::single();
+    let (view, cx) = open(&mut app, Mode::Rich, source);
+    cx.update_window_entity(&view, |editor, window, cx| {
+        let a = editor.doc.pos_of_byte(start);
+        let b = editor.doc.pos_of_byte(start + "=====".len());
+        editor.set_selection(a, b, window, cx);
+        editor.toggle_inline_format(InlineFormat::Bold, window, cx);
+    });
+    assert_eq!(persistable(&view, cx), source);
+    assert!(!view.read_with(&cx.cx, |editor, _| editor.can_undo()));
+
+    // A caret after a closing ATX hash run has no prose to format.
+    let source = "## Title ##";
+    let mut app = TestAppContext::single();
+    let (view, cx) = open(&mut app, Mode::Rich, source);
+    cx.update_window_entity(&view, |editor, window, cx| {
+        let end = editor.doc.pos_of_byte(source.len());
+        editor.set_selection(end, end, window, cx);
+        editor.toggle_inline_format(InlineFormat::Bold, window, cx);
+    });
+    assert_eq!(persistable(&view, cx), source);
+    assert!(!view.read_with(&cx.cx, |editor, _| editor.can_undo()));
+
+    // An empty ATX heading has no prose body to format.
+    for source in ["#", "# "] {
+        let mut app = TestAppContext::single();
+        let (view, cx) = open(&mut app, Mode::Rich, source);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            let start = editor.doc.pos_of_byte(0);
+            editor.set_selection(start, start, window, cx);
+            editor.toggle_inline_format(InlineFormat::Bold, window, cx);
+        });
+        assert_eq!(persistable(&view, cx), source);
+        assert!(!view.read_with(&cx.cx, |editor, _| editor.can_undo()));
+    }
+
+    // Reading mode never interprets Markdown for inline formatting.
+    let source = "# Title";
+    let mut app = TestAppContext::single();
+    let (view, cx) = open(&mut app, Mode::Reading, source);
+    cx.update_window_entity(&view, |editor, window, cx| {
+        let a = editor.doc.pos_of_byte(2);
+        let b = editor.doc.pos_of_byte(source.len());
+        editor.set_selection(a, b, window, cx);
+        editor.toggle_inline_format(InlineFormat::Bold, window, cx);
+    });
+    assert_eq!(persistable(&view, cx), source);
+    assert!(!view.read_with(&cx.cx, |editor, _| editor.can_undo()));
+
+    // Plain-text documents never expose Markdown inline formatting.
+    let source = "# Title";
+    let mut app = TestAppContext::single();
+    let (view, cx) = open(&mut app, Mode::Source, source);
+    cx.update_window_entity(&view, |editor, window, cx| {
+        editor.apply_document_kind(crate::document::DocumentKind::PlainText, window, cx);
+        let a = editor.doc.pos_of_byte(2);
+        let b = editor.doc.pos_of_byte(source.len());
+        editor.set_selection(a, b, window, cx);
+        editor.toggle_inline_format(InlineFormat::Bold, window, cx);
+    });
+    assert_eq!(persistable(&view, cx), source);
+    assert!(!view.read_with(&cx.cx, |editor, _| editor.can_undo()));
+}
+
+#[test]
+fn native_inline_format_ignores_footnote_definitions_and_continuations() {
+    let source = "Intro\n\n[^1]: Note\n    continued\n\n> quoted body\n\nBody\n";
+    let definition_start = source.find("[^1]").unwrap();
+    let definition_end = definition_start + source[definition_start..].find('\n').unwrap();
+    let note = source.find("Note").unwrap();
+    let continuation = source.find("continued").unwrap();
+    let intro = source.find("Intro").unwrap();
+    let quoted = source.find("quoted").unwrap();
+    for mode in [Mode::Source, Mode::Rich] {
+        let mut app = TestAppContext::single();
+        let (view, cx) = open(&mut app, mode, source);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            for (start, end) in [
+                (definition_start, definition_end),
+                (note, note + "Note".len()),
+                (continuation, continuation + "continued".len()),
+            ] {
+                let a = editor.doc.pos_of_byte(start);
+                let b = editor.doc.pos_of_byte(end);
+                editor.set_selection(a, b, window, cx);
+                editor.toggle_inline_format(InlineFormat::Bold, window, cx);
+                assert_eq!(editor.doc.text(), source, "{mode:?} {start}..{end}");
+                assert!(!editor.can_undo(), "{mode:?} {start}..{end}");
+            }
+            // Ordinary paragraphs and blockquotes in the same document still
+            // format normally; the ancestry check is scoped to Footnote.
+            let a = editor.doc.pos_of_byte(intro);
+            let b = editor.doc.pos_of_byte(intro + "Intro".len());
+            editor.set_selection(a, b, window, cx);
+            editor.toggle_inline_format(InlineFormat::Bold, window, cx);
+            assert_eq!(
+                editor.persistable_text(cx),
+                source.replacen("Intro", "**Intro**", 1),
+                "{mode:?}"
+            );
+        });
+
+        let mut app = TestAppContext::single();
+        let (view, cx) = open(&mut app, mode, source);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            let a = editor.doc.pos_of_byte(quoted);
+            let b = editor.doc.pos_of_byte(quoted + "quoted".len());
+            editor.set_selection(a, b, window, cx);
+            editor.toggle_inline_format(InlineFormat::Bold, window, cx);
+            assert_eq!(
+                editor.persistable_text(cx),
+                source.replacen("quoted", "**quoted**", 1),
+                "{mode:?}"
+            );
+        });
+    }
+}
+
+#[test]
+fn native_inline_format_reclamps_a_caret_in_trailing_whitespace() {
+    for mode in [Mode::Source, Mode::Rich] {
+        let source = "text  ";
+        let mut app = TestAppContext::single();
+        let (view, cx) = open(&mut app, mode, source);
+        cx.simulate_keystrokes("end");
+        cx.update_window_entity(&view, |editor, window, cx| {
+            let end = editor.doc.pos_of_byte(source.len());
+            assert_eq!(editor.selection_range(cx), source.len()..source.len());
+            assert_eq!(editor.cursor, end);
+            editor.toggle_inline_format(InlineFormat::Bold, window, cx);
+        });
+        assert_eq!(persistable(&view, cx), "text****  ", "{mode:?}");
+    }
+}
+
+#[test]
+fn native_setext_heading_attributes_stay_out_of_format_and_display() {
+    for source in [
+        "Title {#id}\n===\n\nBody\n",
+        "Title {.class}\n---\n\nBody\n",
+        "Title {#id .key=value}\n===\n\nBody\n",
+    ] {
+        // Formatting only wraps the prose and leaves the attribute at the end.
+        let line_end = source.find('\n').unwrap();
+        let mut app = TestAppContext::single();
+        let (view, cx) = open(&mut app, Mode::Rich, source);
+        cx.update_window_entity(&view, |editor, window, cx| {
+            let a = editor.doc.pos_of_byte(0);
+            let b = editor.doc.pos_of_byte(line_end);
+            editor.set_selection(a, b, window, cx);
+            editor.toggle_inline_format(InlineFormat::Bold, window, cx);
+        });
+        assert_eq!(
+            persistable(&view, cx),
+            source.replacen("Title", "**Title**", 1),
+            "{source:?}"
+        );
+
+        // The attribute is hidden in the rendered heading body when the caret
+        // is elsewhere, matching the ATX heading behavior.
+        let mut app = TestAppContext::single();
+        let (view, cx) = open(&mut app, Mode::Rich, source);
+        let body = source.find("Body").unwrap();
+        place_caret(&view, cx, source, body);
+        draw(cx);
+        view.read_with(&cx.cx, |editor, _| {
+            let row = editor
+                .last_rows
+                .iter()
+                .find(|row| row.line == 0)
+                .expect("setext heading row");
+            assert_eq!(row.shaped.text.as_ref(), "Title", "{source:?}");
+        });
+    }
+}
+
+#[test]
+fn native_inline_format_excludes_crlf_and_first_line_bom() {
+    // A CRLF line ending is outside the formatted range.
+    let source = "# Title\r\nBody\r\n";
+    let line_end = source.find("Body").unwrap();
+    let mut app = TestAppContext::single();
+    let (view, cx) = open(&mut app, Mode::Rich, source);
+    cx.update_window_entity(&view, |editor, window, cx| {
+        let a = editor.doc.pos_of_byte(0);
+        let b = editor.doc.pos_of_byte(line_end);
+        editor.set_selection(a, b, window, cx);
+        editor.toggle_inline_format(InlineFormat::Bold, window, cx);
+    });
+    assert_eq!(persistable(&view, cx), "# **Title**\r\nBody\r\n");
+
+    // A first-line BOM stays before the heading marker and outside markers.
+    let source = "\u{feff}# Title";
+    let mut app = TestAppContext::single();
+    let (view, cx) = open(&mut app, Mode::Rich, source);
+    cx.update_window_entity(&view, |editor, window, cx| {
+        let a = editor.doc.pos_of_byte(0);
+        let b = editor.doc.pos_of_byte(source.len());
+        editor.set_selection(a, b, window, cx);
+        editor.toggle_inline_format(InlineFormat::Bold, window, cx);
+    });
+    assert_eq!(persistable(&view, cx), "\u{feff}# **Title**");
+
+    let mut app = TestAppContext::single();
+    let (view, cx) = open(&mut app, Mode::Rich, source);
+    cx.update_window_entity(&view, |editor, window, cx| {
+        let start = editor.doc.pos_of_byte(0);
+        editor.set_selection(start, start, window, cx);
+        editor.toggle_inline_format(InlineFormat::Bold, window, cx);
+    });
+    assert_eq!(persistable(&view, cx), "\u{feff}# ****Title");
+}
+
+#[test]
+fn native_indent_and_outdent_keep_a_first_line_bom() {
+    let source = "\u{feff}text";
+    let mut app = TestAppContext::single();
+    let (view, cx) = open(&mut app, Mode::Source, source);
+    cx.update_window_entity(&view, |editor, window, cx| {
+        let start = editor.doc.pos_of_byte(0);
+        editor.set_selection(start, start, window, cx);
+        editor.indent(&Indent, window, cx);
+    });
+    assert_eq!(persistable(&view, cx), "\u{feff}  text");
+
+    let source = "\u{feff}  text";
+    let mut app = TestAppContext::single();
+    let (view, cx) = open(&mut app, Mode::Source, source);
+    cx.update_window_entity(&view, |editor, window, cx| {
+        let start = editor.doc.pos_of_byte(0);
+        editor.set_selection(start, start, window, cx);
+        editor.outdent(&Outdent, window, cx);
+    });
+    assert_eq!(persistable(&view, cx), "\u{feff}text");
+}
+
+#[test]
+fn native_structural_commands_leave_an_active_ime_composition_alone() {
+    let source = "Body text\n";
+    let caret = source.find("Body").unwrap();
+    let mut app = TestAppContext::single();
+    let (view, cx) = open(&mut app, Mode::Rich, source);
+    place_caret(&view, cx, source, caret);
+    cx.update_window_entity(&view, |editor, window, cx| {
+        EntityInputHandler::replace_and_mark_text_in_range(
+            editor,
+            None,
+            "pin",
+            Some(1..1),
+            window,
+            cx,
+        );
+        assert!(editor.composition.is_some());
+        let with_preedit = editor.doc.text();
+        let revision = editor.revision;
+
+        editor.toggle_inline_format(InlineFormat::Bold, window, cx);
+        editor.indent(&Indent, window, cx);
+        editor.outdent(&Outdent, window, cx);
+        editor.insert_table(1, 2, window, cx);
+        editor.insert_image("alt", "pic.png", window, cx);
+        // Linked insertion reaches the editor through replace_bytes.
+        editor.replace_bytes(0..0, "link", window, cx);
+
+        editor.format_context_menu = Some(FormatContextMenu {
+            position: point(px(0.), px(0.)),
+            revision: editor.revision,
+            selection: (editor.anchor, editor.cursor),
+            view: FormatMenuView::Main,
+        });
+        editor.apply_turn_into(super::turn_into::Kind::Heading(1), window, cx);
+
+        assert!(editor.composition.is_some(), "preedit stays live");
+        assert_eq!(editor.doc.text(), with_preedit, "document did not change");
+        assert_eq!(editor.revision, revision);
+        assert_eq!(editor.persistable_text(cx), source);
+    });
+}
+
 #[cfg(target_os = "macos")]
 fn bidi_test_app() -> TestAppContext {
     TestAppContext::build_with_text_system(
@@ -1499,7 +2105,7 @@ fn native_blank_before_table_fits_the_painted_caret_above_the_table() {
                 bounds.top() + px(PAD_Y + blank.text_top),
                 bounds.top() + px(PAD_Y + prose.text_top + prose.text_height),
                 blank.height,
-                f32::from(blank.shaped.font_size) * zorite_editor::prose::BODY_LINE_RATIO,
+                f32::from(blank.shaped.font_size) * super::prose::BODY_LINE_RATIO,
             )
         });
     let close = |a: Pixels, b: Pixels| (f32::from(a) - f32::from(b)).abs() <= 0.51;
@@ -1519,7 +2125,6 @@ fn native_blank_before_table_fits_the_painted_caret_above_the_table() {
         f32::from(caret.size.height) <= body_height + 0.51,
         "the fitted caret should not exceed the body caret: {caret:?}"
     );
-    let blank_height = f32::from(blank_height);
     assert!(
         (f32::from(caret.size.height) - blank_height).abs() <= 0.51,
         "a solitary short paragraph gap uses its real envelope: caret={caret:?}, gap={blank_height}"
@@ -1589,7 +2194,7 @@ fn native_blank_after_heading_fits_between_heading_and_paragraph() {
                 bounds.top() + px(PAD_Y + heading.text_top + heading.text_height),
                 bounds.top() + px(PAD_Y + paragraph.text_top),
                 heading.text_height,
-                f32::from(paragraph.shaped.font_size) * zorite_editor::prose::BODY_LINE_RATIO,
+                f32::from(paragraph.shaped.font_size) * super::prose::BODY_LINE_RATIO,
             )
         });
     assert!(
@@ -1789,54 +2394,6 @@ fn native_bidi_does_not_skip_explicit_markup_using_a_stale_projection() {
 }
 
 #[test]
-fn n8_zorite_clipboard_reference() {
-    let source = "Start\n\n3) 甲\n9) 乙\n9) 丙\n\n> 引用\n> 第二\n\n- [x] 任务\n- [ ] 下项\n\nEnd";
-    let mut app = TestAppContext::single();
-    app.update(super::bind_keys);
-    let (view, cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
-    let rich = cx.update_window_entity(&view, |editor, window, cx| {
-        window.activate_window();
-        editor.enable_zorite_comparison();
-        editor.load(source.into(), window, cx);
-        editor.set_mode(Mode::Rich, window, cx);
-        editor.focus(window, cx);
-        assert_eq!(editor.rich_surface(), Some(RichSurface::Zorite));
-        editor.rich.clone()
-    });
-    cx.run_until_parked();
-    draw(cx);
-    let list = source.find('乙').unwrap()..source.find('丙').unwrap() + '丙'.len_utf8();
-    for (range, expected) in [
-        (list.clone(), "4) 乙\n5) 丙"),
-        (source.find(") 乙").unwrap()..list.end, ") 乙\n5) 丙"),
-        (
-            source.find("引用").unwrap()..source.find("\n\n- [x]").unwrap(),
-            "> 引用\n> 第二",
-        ),
-        (
-            source.find("任务").unwrap()..source.find("\n\nEnd").unwrap(),
-            "- [x] 任务\n- [ ] 下项",
-        ),
-        (0..source.len(), source),
-    ] {
-        cx.update_window_entity(&rich, |editor, _, cx| {
-            editor.select_range(range.clone(), true, cx)
-        });
-        cx.simulate_keystrokes("ctrl-c");
-        let copied = cx.read_from_clipboard().unwrap().text().unwrap();
-        eprintln!("{range:?} -> {copied:?}");
-        assert_eq!(copied, expected);
-    }
-    cx.update_window_entity(&rich, |editor, _, cx| {
-        editor.select_range(list.clone(), true, cx)
-    });
-    cx.simulate_keystrokes("ctrl-x");
-    let cut = cx.read_from_clipboard().unwrap().text().unwrap();
-    eprintln!("cut {list:?} -> {cut:?}");
-    assert_eq!(cut, &source[list]);
-}
-
-#[test]
 fn n8_duplicate_final_line_keeps_each_line_separate() {
     for (mode, key) in [(Mode::Source, "cmd-d"), (Mode::Rich, "ctrl-d")] {
         for (source, expected) in [
@@ -1891,7 +2448,7 @@ fn n8_menu_click(cx: &mut VisualTestContext, selector: &'static str) {
 }
 
 #[test]
-fn n8_native_copy_recovers_parsed_prefixes_and_projected_list_numbers() {
+fn n8_native_copy_selection_preserves_source_and_projected_list_numbers() {
     let source = concat!(
         "Start\r\n\r\n",
         "3) 甲\r\n9) 乙\r\n9) 丙\r\n\r\n",
@@ -1913,13 +2470,58 @@ fn n8_native_copy_recovers_parsed_prefixes_and_projected_list_numbers() {
         }
     });
 
-    #[cfg(debug_assertions)]
     let byte = |s| source.find(s).unwrap();
-    #[cfg(debug_assertions)]
     let list = byte("乙")..byte("丙") + '丙'.len_utf8();
-    #[cfg(debug_assertions)]
     let revision = view.read_with(&cx.cx, |editor, _| editor.revision);
-    #[cfg(debug_assertions)]
+    for range in [
+        list,
+        byte(") 乙")..byte("丙") + '丙'.len_utf8(),
+        byte("引用")..byte("第二") + "第二".len(),
+        byte("任务")..byte("下项") + "下项".len(),
+        byte("code\r")..byte("literal") + "literal".len(),
+        0..source.len(),
+    ] {
+        cx.update_window_entity(&view, |editor, window, cx| {
+            let start = editor.doc.pos_of_byte(range.start);
+            let end = editor.doc.pos_of_byte(range.end);
+            editor.set_selection(end, start, window, cx);
+        });
+        assert_selection(&view, cx, source, range, true);
+        view.read_with(&cx.cx, |editor, app| {
+            assert_eq!(editor.persistable_text(app), source);
+            assert_eq!(editor.revision, revision);
+            assert!(!editor.can_undo());
+        });
+    }
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn n8_native_menu_copy_recovers_parsed_prefixes_and_projected_list_numbers() {
+    let source = concat!(
+        "Start\r\n\r\n",
+        "3) 甲\r\n9) 乙\r\n9) 丙\r\n\r\n",
+        "> 引用\r\n> 第二\r\n\r\n",
+        "- [x] 任务\r\n- [ ] 下项\r\n\r\n",
+        "```text\r\n9) code\r\n> literal\r\n```\r\n\r\n",
+        "End",
+    );
+    let mut app = TestAppContext::single();
+    let (view, cx) = open(&mut app, Mode::Rich, source);
+    view.read_with(&cx.cx, |editor, _| {
+        for (line, visible) in [(2, "3. 甲\r"), (3, "4. 乙\r"), (4, "5. 丙\r")] {
+            let row = editor
+                .last_rows
+                .iter()
+                .find(|row| row.line == line)
+                .unwrap();
+            assert_eq!(row.shaped.text.as_ref(), visible);
+        }
+    });
+
+    let byte = |s| source.find(s).unwrap();
+    let list = byte("乙")..byte("丙") + '丙'.len_utf8();
+    let revision = view.read_with(&cx.cx, |editor, _| editor.revision);
     for (range, click, expected) in [
         (list.clone(), list.start, "4) 乙\r\n5) 丙"),
         (byte(") 乙")..list.end, byte("乙"), ") 乙\r\n5) 丙"),
@@ -2006,7 +2608,7 @@ fn n8_native_menu_cut_uses_exact_selection_and_paste_routes_text_and_images() {
     cx.write_to_clipboard(ClipboardItem::new_string("中".to_owned()));
     n8_menu_click(cx, "native-menu-paste");
     let mut pasted = source.to_owned();
-    pasted.insert_str(at, "中");
+    pasted.insert(at, '中');
     assert_eq!(persistable(&view, cx), pasted);
     assert!(images.borrow().is_empty());
     let revision = view.read_with(&cx.cx, |editor, _| editor.revision);
@@ -2280,7 +2882,10 @@ fn n8_turn_into_targets_selection_start_and_restores_its_direction_on_undo() {
         editor.set_selection(anchor, cursor, window, cx);
     });
     n8_turn_menu(&view, cx, source, "第二", "h2");
-    assert_eq!(persistable(&view, cx), source.replace("first", "## first"));
+    let expected = source
+        .replace("first", "## first")
+        .replace("第二行", "## 第二行");
+    assert_eq!(persistable(&view, cx), expected);
     cx.simulate_keystrokes("ctrl-z");
     assert_eq!(persistable(&view, cx), source);
     assert_selection(&view, cx, source, first..last, true);
@@ -2321,6 +2926,146 @@ fn n8_turn_into_keeps_nested_fence_text_and_mixed_line_endings() {
         cx.simulate_keystrokes("ctrl-z");
         assert_eq!(persistable(&view, cx), source);
     }
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn n8_turn_into_applies_to_each_line_of_a_multi_line_selection() {
+    let source = "first\nsecond\n\nthird\n";
+    let expected = "## first\n## second\n\nthird\n";
+    let end = source.find("second").unwrap() + "second".len();
+    let mut app = TestAppContext::single();
+    let (view, cx) = open(&mut app, Mode::Rich, source);
+    cx.update_window_entity(&view, |editor, window, cx| {
+        let start = editor.doc.pos_of_byte(0);
+        let end = editor.doc.pos_of_byte(end);
+        editor.set_selection(start, end, window, cx);
+    });
+    n8_prose_menu(&view, cx, 0);
+    assert!(cx.debug_bounds("native-turn-into").is_some());
+    n8_menu_click(cx, "native-turn-into");
+    n8_menu_click(cx, n8_turn_selector("h2"));
+    assert_eq!(persistable(&view, cx), expected);
+    cx.simulate_keystrokes("ctrl-z");
+    assert_eq!(persistable(&view, cx), source);
+    assert!(!view.read_with(&cx.cx, |editor, _| editor.can_undo()));
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn n8_turn_into_numbers_each_line_of_a_multi_line_selection() {
+    let source = "alpha\nbeta\ngamma\n";
+    let expected = "1. alpha\n2. beta\ngamma\n";
+    let end = source.find("beta").unwrap() + "beta".len();
+    let mut app = TestAppContext::single();
+    let (view, cx) = open(&mut app, Mode::Rich, source);
+    cx.update_window_entity(&view, |editor, window, cx| {
+        let start = editor.doc.pos_of_byte(0);
+        let end = editor.doc.pos_of_byte(end);
+        editor.set_selection(start, end, window, cx);
+    });
+    n8_prose_menu(&view, cx, 0);
+    n8_menu_click(cx, "native-turn-into");
+    n8_menu_click(cx, n8_turn_selector("numbered"));
+    assert_eq!(persistable(&view, cx), expected);
+    cx.simulate_keystrokes("ctrl-z");
+    assert_eq!(persistable(&view, cx), source);
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn n8_turn_into_refuses_unsafe_multi_line_targets() {
+    // A code block cannot be converted line by line without rewriting its
+    // fence, so the multi-line command is unavailable instead of corrupting it.
+    let source = "Intro\n\n```rust\ncode one\ncode two\n```\n\nOutro\n";
+    let start = source.find("code one").unwrap();
+    let end = source.find("code two").unwrap() + "code two".len();
+    let mut app = TestAppContext::single();
+    let (view, cx) = open(&mut app, Mode::Rich, source);
+    cx.update_window_entity(&view, |editor, window, cx| {
+        let start = editor.doc.pos_of_byte(start);
+        let end = editor.doc.pos_of_byte(end);
+        editor.set_selection(start, end, window, cx);
+    });
+    n8_prose_menu(&view, cx, start);
+    assert!(
+        cx.debug_bounds("native-turn-into").is_none(),
+        "unsafe multi-line target must not offer Turn into"
+    );
+    assert_eq!(persistable(&view, cx), source);
+    assert!(!view.read_with(&cx.cx, |editor, _| editor.can_undo()));
+
+    // A callout needs its title line, so per-line conversion is also unsafe.
+    let source = "Intro\n\n> [!NOTE]\n> one\n> two\n\nOutro\n";
+    let start = source.find("one").unwrap();
+    let end = source.find("two").unwrap() + "two".len();
+    let mut app = TestAppContext::single();
+    let (view, cx) = open(&mut app, Mode::Rich, source);
+    cx.update_window_entity(&view, |editor, window, cx| {
+        let start = editor.doc.pos_of_byte(start);
+        let end = editor.doc.pos_of_byte(end);
+        editor.set_selection(start, end, window, cx);
+    });
+    n8_prose_menu(&view, cx, start);
+    assert!(
+        cx.debug_bounds("native-turn-into").is_none(),
+        "a multi-line callout target must not offer Turn into"
+    );
+    assert_eq!(persistable(&view, cx), source);
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn n8_turn_into_multi_line_filters_wrapper_kinds_and_setext() {
+    let source = "first\nsecond\n\nthird\n";
+    let end = source.find("second").unwrap() + "second".len();
+    let mut app = TestAppContext::single();
+    let (view, cx) = open(&mut app, Mode::Rich, source);
+    cx.update_window_entity(&view, |editor, window, cx| {
+        let start = editor.doc.pos_of_byte(0);
+        let end = editor.doc.pos_of_byte(end);
+        editor.set_selection(start, end, window, cx);
+    });
+    n8_prose_menu(&view, cx, 0);
+    n8_menu_click(cx, "native-turn-into");
+    for option in ["callout", "code", "math"] {
+        assert!(
+            cx.debug_bounds(n8_turn_selector(option)).is_none(),
+            "{option} cannot wrap a multi-line selection"
+        );
+    }
+    for option in ["text", "h2", "quote"] {
+        assert!(
+            cx.debug_bounds(n8_turn_selector(option)).is_some(),
+            "{option} must stay available for a multi-line selection"
+        );
+    }
+    let flyout = cx
+        .debug_bounds("native-turn-into-menu")
+        .expect("multi-line turn-into flyout");
+    assert_eq!(
+        flyout.size.height,
+        px(format_submenu_height(FormatMenuView::TurnInto, false, 11)),
+        "the flyout height must match the eleven filtered rows"
+    );
+
+    // A setext heading owns an underline row, so a multi-line selection that
+    // touches it cannot be converted row by row.
+    let source = "Title\n=====\n\nNext\n";
+    let end = source.find("Next").unwrap();
+    let mut app = TestAppContext::single();
+    let (view, cx) = open(&mut app, Mode::Rich, source);
+    cx.update_window_entity(&view, |editor, window, cx| {
+        let start = editor.doc.pos_of_byte(0);
+        let end = editor.doc.pos_of_byte(end);
+        editor.set_selection(start, end, window, cx);
+    });
+    n8_prose_menu(&view, cx, 0);
+    assert!(
+        cx.debug_bounds("native-turn-into").is_none(),
+        "a multi-line setext selection must not offer Turn into"
+    );
+    assert_eq!(persistable(&view, cx), source);
 }
 
 #[test]
@@ -2514,6 +3259,62 @@ fn native_callout_ranges_respect_container_boundaries_and_literal_fences() {
 }
 
 #[test]
+fn revealed_callout_can_be_folded_again() {
+    let source = "> [!NOTE]- Title\n> Hidden body\n\nTail\n";
+    let mut app = TestAppContext::single();
+    let (view, cx) = open(&mut app, Mode::Rich, source);
+    cx.update_window_entity(&view, |editor, window, cx| {
+        editor.set_caret(Pos::new(3, 0), false, window, cx);
+    });
+    draw(cx);
+    let grip = callout_grip(&view, cx, 0);
+    cx.update_window_entity(&view, |editor, _window, _cx| {
+        assert!(editor.folds.row_of(1).is_none());
+        assert!(editor.folds.unfold_line(&editor.doc, 1));
+        assert!(editor.folds.revealed_callouts.contains(&0));
+    });
+    draw(cx);
+    cx.simulate_click(grip.bounds.center(), Modifiers::default());
+    draw(cx);
+    cx.update_window_entity(&view, |editor, _window, _cx| {
+        assert!(!editor.folds.revealed_callouts.contains(&0));
+    });
+    // The source marker flipped to expanded; a second click folds it again.
+    cx.simulate_click(
+        callout_grip(&view, cx, 0).bounds.center(),
+        Modifiers::default(),
+    );
+    draw(cx);
+    cx.update_window_entity(&view, |editor, _window, _cx| {
+        assert!(editor.folds.row_of(1).is_none(), "the callout folds again");
+    });
+}
+
+#[test]
+fn callout_reveal_is_reclaimed_when_caret_leaves() {
+    let source = "> [!NOTE]- Title\n> Hidden body\n\nTail\n";
+    let mut app = TestAppContext::single();
+    let (view, cx) = open(&mut app, Mode::Rich, source);
+    cx.update_window_entity(&view, |editor, window, cx| {
+        editor.set_caret(Pos::new(3, 0), false, window, cx);
+    });
+    draw(cx);
+    cx.update_window_entity(&view, |editor, _window, _cx| {
+        assert!(editor.folds.row_of(1).is_none());
+        assert!(editor.folds.unfold_line(&editor.doc, 1));
+        assert!(editor.folds.revealed_callouts.contains(&0));
+    });
+    cx.update_window_entity(&view, |editor, window, cx| {
+        editor.set_caret(Pos::new(3, 0), false, window, cx);
+    });
+    draw(cx);
+    cx.update_window_entity(&view, |editor, _window, _cx| {
+        assert!(editor.folds.revealed_callouts.is_empty());
+        assert!(editor.folds.row_of(1).is_none());
+    });
+}
+
+#[test]
 fn native_callout_rejects_old_hit_and_rebases_after_prose_edits() {
     let mut app = TestAppContext::single();
     let (view, cx) = open(&mut app, Mode::Rich, CALLOUT_SOURCE);
@@ -2555,7 +3356,7 @@ fn native_callout_rejects_old_hit_and_rebases_after_prose_edits() {
 #[test]
 fn native_scroll_restore_uses_wrapped_rows_after_layout() {
     let mut app = TestAppContext::single();
-    let (view, cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
+    let (view, cx) = app.add_window_view(Editor::new);
     let paragraph = "这是一段足够长的 Markdown 段落，用来在窄窗口里产生多行 soft wrap，并让每一行的实际高度明显大于固定行高。".repeat(4);
     let mut text = String::from("# 标题\n\n");
     for index in 0..40 {
@@ -2583,7 +3384,6 @@ fn native_scroll_restore_uses_wrapped_rows_after_layout() {
     cx.update_window_entity(&view, |editor, window, cx| {
         editor.restore_viewport_anchor(expected, cx);
         check_anchor(editor, cx);
-        editor.force_native_rich = true;
         editor.set_mode(Mode::Rich, window, cx);
         assert_eq!(editor.rich_surface(), Some(RichSurface::Native));
         check_anchor(editor, cx);
@@ -3043,5 +3843,196 @@ fn hidden_transaction_target_reveal_leaves_other_folds_closed() {
             editor.persistable_text(cx),
             source.replacen("Alpha", "XAlpha", 1)
         );
+    });
+}
+
+const SHIFT_FOLD_SOURCE: &str = "# First\n\nAlpha.\n\n# Second\n\nBeta.\n\n# Third\n\nGamma.\n";
+
+#[test]
+fn structural_newline_above_keeps_and_shifts_heading_folds() {
+    let source = SHIFT_FOLD_SOURCE;
+    let mut app = TestAppContext::single();
+    let (view, cx) = open(&mut app, Mode::Rich, source);
+    cx.update_window_entity(&view, |editor, window, cx| {
+        assert!(editor.toggle_heading_fold(0, window, cx));
+        assert!(editor.toggle_heading_fold(8, window, cx));
+        assert_eq!(editor.folded_heading_lines(), [0, 8]);
+        assert!(editor.folds.row_of(10).is_none());
+
+        editor.replace_bytes(0..0, "\n", window, cx);
+        assert_eq!(editor.folded_heading_lines(), [1, 9]);
+        assert!(!editor.heading_folded(0));
+        assert!(editor.heading_folded(1));
+        assert!(editor.heading_folded(9));
+        assert!(
+            editor.folds.row_of(3).is_none(),
+            "shifted body stays folded"
+        );
+        assert!(
+            editor.folds.row_of(5).is_some(),
+            "next heading stays visible"
+        );
+        assert!(editor.folds.row_of(10).is_none());
+
+        assert!(editor.undo_command(window, cx));
+        assert_eq!(editor.folded_heading_lines(), [0, 8]);
+        assert!(editor.folds.row_of(2).is_none());
+        assert!(editor.folds.row_of(10).is_none());
+
+        assert!(editor.redo_command(window, cx));
+        assert_eq!(editor.folded_heading_lines(), [1, 9]);
+        assert!(editor.folds.row_of(10).is_none());
+    });
+}
+
+#[test]
+fn structural_edit_below_and_above_shifts_only_later_fold_lines() {
+    let source = SHIFT_FOLD_SOURCE;
+    let mut app = TestAppContext::single();
+    let (view, cx) = open(&mut app, Mode::Rich, source);
+    cx.update_window_entity(&view, |editor, window, cx| {
+        assert!(editor.toggle_heading_fold(4, window, cx));
+        assert!(editor.toggle_heading_fold(8, window, cx));
+        assert_eq!(editor.folded_heading_lines(), [4, 8]);
+
+        let insert_at = source.find("Alpha.").unwrap() + "Alpha.".len();
+        editor.replace_bytes(insert_at..insert_at, "\n", window, cx);
+        assert_eq!(editor.folded_heading_lines(), [5, 9]);
+        assert!(
+            editor.folds.row_of(2).is_some(),
+            "the edit target stays visible"
+        );
+        assert!(
+            editor.folds.row_of(7).is_none(),
+            "shifted body stays folded"
+        );
+        assert!(editor.folds.row_of(11).is_none());
+
+        let blank = editor.doc.line_byte_start(4);
+        editor.replace_bytes(blank..blank + 1, "", window, cx);
+        assert_eq!(editor.folded_heading_lines(), [4, 8]);
+        assert!(editor.folds.row_of(6).is_none());
+        assert!(editor.folds.row_of(10).is_none());
+    });
+}
+
+#[test]
+fn editing_a_folded_body_keeps_the_heading_fold() {
+    let source = SHIFT_FOLD_SOURCE;
+    let mut app = TestAppContext::single();
+    let (view, cx) = open(&mut app, Mode::Rich, source);
+    cx.update_window_entity(&view, |editor, window, cx| {
+        assert!(editor.toggle_heading_fold(0, window, cx));
+        // Bypass the interactive hidden-target reveal and splice inside the
+        // collapsed body directly.
+        editor.replace_document_text(Pos::new(2, 0), Pos::new(2, 0), "X", false);
+        assert_eq!(editor.folded_heading_lines(), [0]);
+        assert!(editor.heading_folded(0));
+        assert!(editor.folds.row_of(2).is_none());
+        assert_eq!(
+            editor.persistable_text(cx),
+            source.replacen("Alpha.", "XAlpha.", 1)
+        );
+    });
+}
+
+#[test]
+fn editing_a_folded_heading_line_keeps_text_edits_and_drops_level_changes() {
+    let source = SHIFT_FOLD_SOURCE;
+    let mut app = TestAppContext::single();
+    let (view, cx) = open(&mut app, Mode::Rich, source);
+    cx.update_window_entity(&view, |editor, window, cx| {
+        assert!(editor.toggle_heading_fold(0, window, cx));
+        assert!(editor.toggle_heading_fold(8, window, cx));
+
+        let title = source.find("First").unwrap();
+        editor.replace_bytes(title..title, "New ", window, cx);
+        assert_eq!(editor.folded_heading_lines(), [0, 8]);
+        assert!(editor.heading_folded(0));
+        assert!(
+            editor.folds.row_of(2).is_none(),
+            "a same-line title edit keeps the fold"
+        );
+        assert!(
+            editor.folds.row_of(10).is_none(),
+            "the other fold stays closed"
+        );
+
+        assert!(editor.toggle_heading_fold(0, window, cx));
+        assert!(editor.toggle_heading_fold(4, window, cx));
+        let marker = editor.doc.line_byte_start(4);
+        editor.replace_bytes(marker..marker, "#", window, cx);
+        assert_eq!(editor.folded_heading_lines(), [8]);
+        assert!(!editor.heading_folded(4), "a level change drops its fold");
+        assert!(editor.folds.row_of(5).is_some());
+        assert!(editor.folds.row_of(10).is_none());
+    });
+}
+
+#[test]
+fn deleting_a_folded_parent_heading_keeps_the_nested_fold() {
+    let source = "# A\nbody\n## B\nb\n### C\nc\n## D\nd\n# E\ne";
+    let mut app = TestAppContext::single();
+    let (view, cx) = open(&mut app, Mode::Rich, source);
+    cx.update_window_entity(&view, |editor, window, cx| {
+        assert!(editor.toggle_heading_fold(0, window, cx));
+        assert!(editor.toggle_heading_fold(2, window, cx));
+        assert_eq!(editor.folded_heading_lines(), [0, 2]);
+
+        editor.replace_bytes(0..4, "", window, cx);
+        assert_eq!(editor.folded_heading_lines(), [1]);
+        assert!(!editor.heading_folded(0));
+        assert!(editor.heading_folded(1), "the nested heading moved up");
+        assert!(
+            editor.folds.row_of(2).is_none(),
+            "the nested body stays folded"
+        );
+        assert!(
+            editor.folds.row_of(5).is_some(),
+            "the sibling boundary opens"
+        );
+    });
+}
+
+#[test]
+fn structural_edit_without_folds_stays_lazy_in_source() {
+    let source = "# First\n\nAlpha.\n";
+    let mut app = TestAppContext::single();
+    let (view, cx) = open(&mut app, Mode::Source, source);
+    cx.update_window_entity(&view, |editor, window, cx| {
+        assert!(editor.folded_heading_lines().is_empty());
+        editor.replace_bytes(0..0, "\n", window, cx);
+        assert!(editor.folded_heading_lines().is_empty());
+        assert!(editor.folds.spans.is_empty());
+        assert!(editor.blocks_dirty, "fold-free Source edits must stay lazy");
+    });
+}
+
+#[test]
+fn source_structural_history_keeps_unaffected_folds() {
+    let source = SHIFT_FOLD_SOURCE;
+    let mut app = TestAppContext::single();
+    let (view, cx) = open(&mut app, Mode::Source, source);
+    cx.update_window_entity(&view, |editor, window, cx| {
+        assert!(editor.toggle_heading_fold(0, window, cx));
+        assert!(editor.toggle_heading_fold(8, window, cx));
+        assert!(!editor.blocks_dirty, "folding indexes the source once");
+
+        editor.replace_bytes(0..0, "\n", window, cx);
+        assert_eq!(editor.folded_heading_lines(), [1, 9]);
+        assert!(editor.heading_folded(1));
+        assert!(editor.heading_folded(9));
+        assert!(editor.folds.row_of(3).is_none());
+
+        assert!(editor.undo_command(window, cx));
+        assert_eq!(editor.folded_heading_lines(), [0, 8]);
+        assert!(editor.heading_folded(0));
+        assert!(editor.heading_folded(8));
+        assert!(editor.folds.row_of(2).is_none());
+        assert_eq!(editor.persistable_text(cx), source);
+
+        assert!(editor.redo_command(window, cx));
+        assert_eq!(editor.folded_heading_lines(), [1, 9]);
+        assert!(editor.folds.row_of(10).is_none());
     });
 }

@@ -5,11 +5,14 @@
 
 use std::{borrow::BorrowMut, ops::Range, sync::OnceLock, vec::IntoIter};
 
-use pulldown_cmark::{CodeBlockKind, Event, OffsetIter, Options, Parser, Tag, TagEnd};
+#[cfg(test)]
+use pulldown_cmark::CodeBlockKind;
+use pulldown_cmark::{Event, OffsetIter, Options, Parser, Tag, TagEnd};
 
+#[cfg(test)]
+use super::source_lines::lines_with_endings;
 use super::{
     SourceDisclosure, block_compat, front, image_syntax, markdown_targets::ReferenceFacts,
-    source_lines::lines_with_endings,
 };
 
 /// The fixed Markdown semantics shared by editing, Reading, and export.
@@ -65,6 +68,7 @@ pub(crate) struct ReferenceDefinition<S = String> {
     pub span: Range<usize>,
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SourceSegmentKind {
     /// Verified byte identical content in a parser text, code, or math value.
@@ -78,6 +82,7 @@ pub(crate) enum SourceSegmentKind {
     Opaque,
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SourceSegment {
     pub kind: SourceSegmentKind,
@@ -99,7 +104,7 @@ pub(crate) struct PositionedMarkdown<S> {
     raw: OnceLock<RawSnapshot>,
     projected: OnceLock<Option<Vec<PositionedEvent<'static>>>>,
     disclosures: OnceLock<Vec<SourceDisclosure>>,
-    #[allow(dead_code, reason = "source consumers migrate in later batches")]
+    #[cfg(test)]
     segments: OnceLock<Vec<SourceSegment>>,
 }
 
@@ -121,6 +126,7 @@ impl<S: AsRef<str>> PositionedMarkdown<S> {
             raw: OnceLock::new(),
             projected: OnceLock::new(),
             disclosures: OnceLock::new(),
+            #[cfg(test)]
             segments: OnceLock::new(),
         }
     }
@@ -137,7 +143,7 @@ impl<S: AsRef<str>> PositionedMarkdown<S> {
         (self.bom_end < self.body_start).then_some(self.bom_end..self.body_start)
     }
 
-    #[allow(dead_code, reason = "source consumers migrate in later batches")]
+    #[cfg(test)]
     pub(crate) fn bom_span(&self) -> Range<usize> {
         0..self.bom_end
     }
@@ -218,7 +224,7 @@ impl<S: AsRef<str>> PositionedMarkdown<S> {
 
     /// The partition is computed only on demand. All segment bytes, including
     /// opaque ones, are always read back from `source()`.
-    #[allow(dead_code, reason = "source consumers migrate in later batches")]
+    #[cfg(test)]
     pub(crate) fn segments(&self) -> &[SourceSegment] {
         self.segments.get_or_init(|| {
             source_segments(
@@ -434,6 +440,7 @@ fn original_span(
     span
 }
 
+#[cfg(test)]
 fn source_segments(
     source: &str,
     bom: Range<usize>,
@@ -576,6 +583,7 @@ fn source_segments(
     segments
 }
 
+#[cfg(test)]
 struct LinkLabelSpan {
     span: Range<usize>,
     label: Option<Range<usize>>,
@@ -583,6 +591,7 @@ struct LinkLabelSpan {
 
 /// Verify a contiguous inline payload against the original input. Multiline
 /// normalization and other synthesized values fall back to an opaque atom.
+#[cfg(test)]
 fn exact_inline_body(raw: &str, value: &str, marker: u8, delimiter: usize) -> Option<Range<usize>> {
     let inner = delimiter..raw.len().checked_sub(delimiter)?;
     let body = raw.get(inner.clone())?;
@@ -603,6 +612,7 @@ fn exact_inline_body(raw: &str, value: &str, marker: u8, delimiter: usize) -> Op
     None
 }
 
+#[cfg(test)]
 fn append_gap(source: &str, segments: &mut Vec<SourceSegment>, span: Range<usize>) {
     let mut at = span.start;
     for part in source.as_bytes()[span].chunk_by(|&a, &b| gap_kind(a) == gap_kind(b)) {
@@ -618,6 +628,7 @@ fn append_gap(source: &str, segments: &mut Vec<SourceSegment>, span: Range<usize
     }
 }
 
+#[cfg(test)]
 fn gap_kind(byte: u8) -> SourceSegmentKind {
     if matches!(byte, b' ' | b'\t' | b'\r' | b'\n') {
         SourceSegmentKind::Trivia
@@ -630,6 +641,7 @@ fn gap_kind(byte: u8) -> SourceSegmentKind {
     }
 }
 
+#[cfg(test)]
 fn append_segment(segments: &mut Vec<SourceSegment>, segment: SourceSegment) {
     if let Some(last) = segments.last_mut()
         && last.kind == segment.kind

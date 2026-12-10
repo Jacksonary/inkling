@@ -2,9 +2,9 @@
 //!
 //! The document remains the source of truth. [`apply`] computes one exact byte
 //! patch into the caller's document. [`TableView`] owns only a copy of one
-//! table, renders visible rows with `uniform_list`, edits one cell through
-//! Zorite's [`EditorState`](zorite_editor::EditorState), and emits
-//! [`TablePatch`] values back to the host.
+//! table, renders visible rows with `uniform_list`, edits one cell through a
+//! native single-line cell editor, and emits [`TablePatch`] values back to the
+//! host.
 //!
 //! The application mounts the table surface for the active table and routes
 //! [`TableEvent::Patch`] values through the document's shared undo path. The
@@ -15,7 +15,6 @@ use std::ops::Range;
 #[path = "tables/native.rs"]
 mod native;
 
-#[allow(unused_imports)]
 pub use native::{DismissTable, TableEvent, TablePatch, TableView};
 
 // ---------------------------------------------------------------------------
@@ -197,7 +196,7 @@ pub fn find_table(text: &str, offset: usize) -> Result<TableLayout, String> {
     while cursor < text.len() {
         let next = line_at(text, cursor);
         let line = next.content(text);
-        if line.len() == 0
+        if line.is_empty()
             || !row_candidate(line)
             || blockquote_depth(line) != active_depth
             || fence_marker(line).is_some()
@@ -429,8 +428,7 @@ fn line_start_at(text: &str, offset: usize) -> usize {
 }
 
 fn count_newlines_before(text: &str, end: usize) -> usize {
-    text[..end.min(text.len())]
-        .as_bytes()
+    text.as_bytes()[..end.min(text.len())]
         .iter()
         .filter(|&&b| b == b'\n')
         .count()
@@ -534,7 +532,7 @@ fn unescaped_pipe_positions(line: &str, start: usize) -> Vec<usize> {
         match *byte {
             b'\\' => backslashes += 1,
             b'|' => {
-                if backslashes % 2 == 0 {
+                if backslashes.is_multiple_of(2) {
                     pipes.push(position);
                 }
                 backslashes = 0;
@@ -733,9 +731,7 @@ fn delimiter_alignment(cell: &str) -> Option<Alignment> {
     let right = cell.ends_with(':');
     let start = usize::from(left);
     let end = cell.len().saturating_sub(usize::from(right));
-    let Some(middle) = cell.get(start..end) else {
-        return None;
-    };
+    let middle = cell.get(start..end)?;
     if middle.is_empty() || !middle.bytes().all(|b| b == b'-') {
         return None;
     }
@@ -875,7 +871,7 @@ fn apply_to_table(
                 let at = target.range.start + at;
                 return Ok((at..at, inserted));
             };
-            if &text[cell.range.clone()] == value {
+            if text[cell.range.clone()] == value {
                 return Ok(no_op(offset));
             }
             Ok((cell.range.clone(), value))

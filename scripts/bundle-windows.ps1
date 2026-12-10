@@ -201,13 +201,15 @@ if ($CodeSigning -eq 'authenticode') {
 }
 
 $MetadataScript = Join-Path $RepoRoot 'scripts/release-metadata.py'
-& $Python $MetadataScript --root $RepoRoot --exclude $OutputDir --exclude $TargetDir `
+& $Python -I $MetadataScript --root $RepoRoot --exclude $OutputDir --exclude $TargetDir `
     distribution --platform windows --code-signing $CodeSigning --package-mode $PackageMode `
     --output (Join-Path $BundleDir 'DISTRIBUTION.txt')
 if ($LASTEXITCODE -ne 0) {
     Fail 'could not generate DISTRIBUTION.txt.'
 }
 # The committed third_party/ pair is the single canonical disclosure inventory.
+# --check regenerates with the epoch recorded in DISCLOSURE_MANIFEST.json, not
+# the packaging SOURCE_DATE_EPOCH used for archive timestamps.
 & $Python -I (Join-Path $RepoRoot 'scripts/generate-third-party-notices.py') --root $RepoRoot --check
 if ($LASTEXITCODE -ne 0) {
     Fail 'third-party disclosures are stale; regenerate third_party/ and retry.'
@@ -215,6 +217,8 @@ if ($LASTEXITCODE -ne 0) {
 $ThirdParty = Join-Path $RepoRoot 'third_party'
 Copy-Item -LiteralPath (Join-Path $ThirdParty 'THIRD_PARTY_NOTICES.txt') -Destination (Join-Path $BundleDir 'THIRD_PARTY_NOTICES.txt')
 Copy-Item -LiteralPath (Join-Path $ThirdParty 'sbom.spdx.json') -Destination (Join-Path $BundleDir 'sbom.spdx.json')
+Copy-Item -LiteralPath (Join-Path $RepoRoot 'LICENSE') -Destination (Join-Path $BundleDir 'LICENSE')
+Copy-Item -LiteralPath (Join-Path $RepoRoot 'NOTICE') -Destination (Join-Path $BundleDir 'NOTICE')
 & $Python -I (Join-Path $RepoRoot 'scripts/write-package-metadata.py') `
     --platform windows `
     --version $Version `
@@ -223,13 +227,12 @@ Copy-Item -LiteralPath (Join-Path $ThirdParty 'sbom.spdx.json') -Destination (Jo
     --disclosure-dir $BundleDir `
     --disclosure-manifest (Join-Path $ThirdParty 'DISCLOSURE_MANIFEST.json') `
     --archive-name "$ArtifactName.zip" `
-    --source-date-epoch $SourceDateEpoch `
     --output (Join-Path $BundleDir 'PACKAGE_METADATA.json')
 if ($LASTEXITCODE -ne 0) {
     Fail 'could not write PACKAGE_METADATA.json.'
 }
 $ArtifactForInfo = if ($NoZip) { 'none' } else { "$ArtifactName.zip" }
-& $Python $MetadataScript --root $RepoRoot --exclude $OutputDir --exclude $TargetDir build-info `
+& $Python -I $MetadataScript --root $RepoRoot --exclude $OutputDir --exclude $TargetDir build-info `
     --platform windows `
     --architecture x64 `
     --version $Version `

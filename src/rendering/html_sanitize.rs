@@ -123,7 +123,7 @@ pub(super) fn sanitize_positioned_events<T>(
             stack.push(StackEntry {
                 event: event_index,
                 token: token_index,
-                name: tag.name.clone(),
+                name: tag.name,
             });
         }
     }
@@ -496,10 +496,10 @@ pub(super) fn anchor_from_html(raw: &str) -> Option<String> {
         if tag.closing || tag.href.is_some() {
             continue;
         }
-        if matches!(tag.name, TagName::Link | TagName::Anchor) {
-            if let Some(id) = tag.id.filter(|id| safe_anchor_id(id)) {
-                return Some(id);
-            }
+        if matches!(tag.name, TagName::Link | TagName::Anchor)
+            && let Some(id) = tag.id.filter(|id| safe_anchor_id(id))
+        {
+            return Some(id);
         }
     }
     None

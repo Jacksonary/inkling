@@ -5,13 +5,13 @@
 
 use std::{
     fs,
-    io::{self, Read as _, Write as _},
+    io::{self, Read as _},
     path::Path,
     sync::Mutex,
 };
 
 use crate::{
-    durability::sync_directory,
+    durability::{self, AtomicWriteOptions, FileMode, ParentSync, WriteOutcome, sync_directory},
     i18n::{self, Lang},
 };
 
@@ -169,42 +169,25 @@ fn read_text(path: &Path) -> io::Result<Option<String>> {
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
-fn ensure_directory(directory: &Path) -> io::Result<()> {
-    fs::create_dir_all(directory)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?;
-    }
-    Ok(())
-}
-
 fn write_atomic(
     directory: &Path,
     text: &str,
     sync_parent: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<SaveOutcome> {
-    ensure_directory(directory)?;
-    let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        temporary
-            .as_file()
-            .set_permissions(fs::Permissions::from_mode(0o600))?;
-    }
-    temporary.write_all(text.as_bytes())?;
-    temporary.as_file().sync_all()?;
-    temporary
-        .persist(directory.join(FILE_NAME))
-        .map_err(|error| error.error)?;
-    // The rename above is the commit point. From here on the new bytes are
-    // visible even when syncing the parent directory fails; callers must keep
-    // the selected preference and report uncertain durability instead of
-    // rolling back to the old value.
-    match sync_parent(directory) {
-        Ok(()) => Ok(SaveOutcome::Durable),
-        Err(error) => Ok(SaveOutcome::CommittedButUncertain(error)),
+    match durability::write_atomic_with(
+        &directory.join(FILE_NAME),
+        text.as_bytes(),
+        &AtomicWriteOptions {
+            file_mode: FileMode::Unix(0o600),
+            create_parent: true,
+            parent_mode: Some(0o700),
+            parent_sync: ParentSync::CommittedButUncertain,
+            ..AtomicWriteOptions::default()
+        },
+        sync_parent,
+    )? {
+        WriteOutcome::Durable => Ok(SaveOutcome::Durable),
+        WriteOutcome::CommittedButUncertain(error) => Ok(SaveOutcome::CommittedButUncertain(error)),
     }
 }
 
@@ -224,9 +207,20 @@ pub(super) fn load_with_presence(state_dir: Option<&Path>) -> (LanguagePreferenc
     match read_text(&directory.join(FILE_NAME)) {
         Ok(Some(text)) => match LanguagePreference::decode_file(&text) {
             Some(preference) => (preference, true),
-            None => (LanguagePreference::default(), false),
+            None => {
+                crate::diagnostics::log_error(
+                    "language preference file could not be decoded; using the system default",
+                );
+                (LanguagePreference::default(), false)
+            }
         },
-        _ => (LanguagePreference::default(), false),
+        Ok(None) => (LanguagePreference::default(), false),
+        Err(error) => {
+            crate::diagnostics::log_error(&format!(
+                "language preference read failed; using the system default: {error}"
+            ));
+            (LanguagePreference::default(), false)
+        }
     }
 }
 

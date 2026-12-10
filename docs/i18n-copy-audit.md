@@ -1,8 +1,8 @@
 # 轻墨中文文案审计与国际化方案
 
-日期：2026-12-02　｜　状态：中文文案第一轮修复已完成；`src/i18n.rs` 已落地，界面文案已接入中英双语；英文文案待审校与布局回归。
+日期：2026-12-02（历史快照）　｜　状态：本文件记录 2026-12-02 审计时的状态与修复清单，不是当前发布状态的实时描述；`src/i18n.rs` 已落地，界面文案已接入中英双语。之后的测试数量、英文文案审校与布局回归结果以[完成清单](completion-checklist.md)和最新 CI 为准。
 
-本文件由全量审计结果整理而来，记录已确认的术语、逐条修复清单和国际化改造要点。行号是审计时的快照；修复后可能有少量位移。
+本文件由全量审计结果整理而来，记录已确认的术语、逐条修复清单和国际化改造要点。行号、统计和测试数都是审计时的快照；修复后可能有少量位移，当前数值可能已经变化。
 
 ## 1. 已确认的产品命名
 
@@ -22,7 +22,7 @@
 - 审阅用户可见字符串约 1,150 条（含跨模块重复）。
 - 确认问题 276 条：高 23 / 中 172 / 低 81。
 - 国际化改造风险点 179 条。
-- 修复后 `cargo test --locked -- --test-threads=1`：556 passed，0 failed，2 ignored；`cargo test --release --locked`：541 passed，0 failed，2 ignored。
+- 审计时记录的测试结果（2026-12-02，此后套件规模已变化）：`RUST_TEST_THREADS=1 cargo test --locked` 为 556 passed、0 failed、2 ignored；`cargo test --release --locked` 为 541 passed、0 failed、2 ignored。这两个数字不代表当前测试数量。
 
 | 模块 | 审阅 | 问题 | 高 / 中 / 低 |
 | --- | ---: | ---: | --- |
@@ -77,7 +77,7 @@
 
 ### 修复时额外统一的项
 
-- **Zorite 富编辑器 Labels 全部补齐**：Cut/Copy/Paste/Math copy/Turn into/Text/Heading 1–3/Bulleted list/Numbered list/To-do/Quote/Callout/Code block/Math block/Edit properties/Delete property/Delete image，不再回落到英文默认值。
+- **编辑器 Labels 全部补齐**：Cut/Copy/Paste/Math copy/Turn into/Text/Heading 1–3/Bulleted list/Numbered list/To-do/Quote/Callout/Code block/Math block/Edit properties/Delete property/Delete image，不再回落到英文默认值。
 - **Callout 标签**：Note/Tip/Important/Warning/Caution → 备注/提示/重要/警告/谨慎（编辑器与阅读视图两处）。
 - **平台术语三分支**：在访达中显示 / 在文件资源管理器中显示 / 在文件管理器中显示；移到废纸篓 / 移到回收站。
 - **表格命令保留“表格”关键词**：在表格下方插入行、在表格右侧插入列、删除当前表格行/列、当前表格列左对齐/居中/右对齐，兼顾命令面板搜索。
@@ -94,8 +94,8 @@
 | 27 | medium | 可编辑文件、拖入打开、快速打开和正文搜索共用 Markdown（\`.md\`、\`.markdown\`、\`.mdown\`、\`.mkd\`、\`.mkdn\`）与纯文本（\`.txt\`、\`.text\`）允许列表。 | 可编辑文件、拖入打开、快速打开和正文搜索使用同一份支持格式列表：Markdown（\`.md\`、\`.markdown\`、\`.mdown\`、\`.mkd\`、\`.mkdn\`）和纯文本（\`.txt\`、\`.text\`）。（已修复） |
 | 27 | medium | 检测到文件已经被外部更改时会拒绝原位写入，并保留当前编辑供另存。 | 检测到文件已被其他程序修改时，会拒绝写回原文件，并保留当前编辑供另存。（已修复） |
 | 27 | medium | 自动保存会延迟写回有文件名的笔记，同时写入安全恢复快照；未命名草稿或与原文件冲突的内容会在下次启动时静默恢复为未保存标签，不再显示常驻的恢复选择栏。 | 自动保存会延迟写回已有文件名的笔记，同时生成一份自动恢复副本；未命名草稿或与原文件冲突的内容会在下次启动时自动恢复为未保存的标签页，不再显示常驻的恢复选择栏。（已修复） |
-| 29 | medium | 短小的普通笔记可以使用 Zorite 原地排版 | 短小的普通笔记可以使用 Zorite 的所见即所得排版（已修复） |
-| 29 | medium | 遇到 Zorite 不能保真打开的内容时会回到源码。 | 遇到 Zorite 无法完整呈现的内容时，会自动回退到源代码模式。（已修复） |
+| 29 | medium | 短小的普通笔记可以使用 Native Rich 原地排版 | 短小的普通笔记可以使用 Native Rich 的所见即所得排版（已修复） |
+| 29 | medium | 遇到 Native Rich 不能保真显示的内容时会回到源码。 | 遇到 Native Rich 无法完整呈现的内容时，会自动回退到源代码模式。（已修复） |
 | 45 | medium | 并直接运行解包后的程序完成 HTML、PDF headless export。 | 并直接运行解包后的程序，完成 HTML、PDF 无界面导出。（已修复） |
 | 51 | low | 发布形态仍是本机试用包：macOS 只做 ad-hoc 签名且未公证，Windows 未签名且没有安装器，Linux tar 包依赖系统 glibc、字体和 Wayland/X11/图形运行库；运行时需要可用的 GUI 会话。 | 当前发布形态仍为本地试用包：macOS 只做 ad-hoc 签名且未公证，Windows 未签名且没有安装器，Linux tar 包依赖系统 glibc、字体以及 Wayland/X11/图形运行库；运行时需要可用的 GUI 会话。（已修复） |
 | 62 | low | [macOS](scripts/bundle-macos.sh)、[Linux](scripts/bundle-linux.sh)和[Windows](scripts/bundle-windows.ps1) 打包脚本只能在对应原生系统运行。 | [macOS](scripts/bundle-macos.sh)、[Linux](scripts/bundle-linux.sh) 和 [Windows](scripts/bundle-windows.ps1) 打包脚本只能在对应的原生系统上运行。（已修复） |
@@ -364,7 +364,7 @@
 | 2665 | medium | 打开单元格编辑器 | 打开表格编辑器…（已修复） |
 | 2668 | low | 复制行 | 插入副本行（已修复） |
 | 2675 | low | 条纹样式 | 斑马纹样式（已修复） |
-| 2682 | high | Cut / Copy / Paste / Turn into / Text / Heading 1–3 / Bulleted list / Numbered list / To-do / Quote / Callout / Code block / Math block / Edit properties / Delete property / Delete image | 剪切 / 复制 / 粘贴 / 转换为 / 正文 / 标题 1 / 标题 2 / 标题 3 / 无序列表 / 有序列表 / 待办事项 / 引用 / 标注 / 代码块 / 公式块 / 编辑属性 / 删除属性 / 删除图片（手工修复（补齐 Zorite Labels）） |
+| 2682 | high | Cut / Copy / Paste / Turn into / Text / Heading 1–3 / Bulleted list / Numbered list / To-do / Quote / Callout / Code block / Math block / Edit properties / Delete property / Delete image | 剪切 / 复制 / 粘贴 / 转换为 / 正文 / 标题 1 / 标题 2 / 标题 3 / 无序列表 / 有序列表 / 待办事项 / 引用 / 标注 / 代码块 / 公式块 / 编辑属性 / 删除属性 / 删除图片（手工修复（补齐编辑器 Labels）） |
 | 6640 | medium | 图片（插入图片时写入的默认 alt） | 空 alt：![]()（推荐）；如需占位，用可本地化的默认替代文本，而不是硬编码「图片」（未采纳（涉及渲染逻辑，非单纯文案）） |
 | 7854 | low | 粘贴剪贴板图片 | 粘贴图片（已修复） |
 | 10445 | medium | 无法解析表格；可切回源码编辑 | 表格无法解析，请切换到源码模式（已修复） |
@@ -536,7 +536,7 @@
 | 数量/复数 | `{count} 处匹配`、`{count} 张图片`、`已替换 1 处` | 拆 `_one` / `_other` key，或使用复数辅助函数 |
 | 平台 × 语言 | 废纸篓/回收站、访达/资源管理器/文件管理器 | key 做成 `platform × lang` 二维，不能只翻译中文常量 |
 | 按钮按位置索引 | prompt 的“取消/不保存/保存”及测试的 `simulate_prompt_answer` | 按语义 key 断言，避免按中文标签模拟；按钮顺序按平台约定固定 |
-| 构造时缓存标签 | `CommandSpec` 的 `&'static str`、Zorite `Labels` | 存 key，渲染时 `t()`；或语言切换时刷新缓存 |
+| 构造时缓存标签 | `CommandSpec` 的 `&'static str`、编辑器 `Labels` | 存 key，渲染时 `t()`；或语言切换时刷新缓存 |
 | 已有英文串 | `editor/accessibility.rs`、callout、`media_remote.rs`、`rendering/*` | 已在本轮改为中文；抽 key 时按“所有用户可见串”而非“中文串”处理 |
 | 布局敏感 | 表格工具栏文字按钮、204px 右键菜单、68px prompt 按钮、54px 命令面板分组列 | 英文版改用图标/短标签，或按最长语言测量宽度 |
 | 测试断言中文 | `app.rs`、`header.rs`、`reader.rs` 等 | 测试固定 `ZhHans`，新增 `t_for(Lang::En, key)` 纯函数测试 |
@@ -566,21 +566,21 @@
 
 - `src/i18n.rs`：`Lang`、`tr!` / `trf!` / `trn!`、系统语言检测（macOS GUI 的 `NSLocale.preferredLanguages` 与 CLI/诊断的 global `AppleLanguages`/`AppleLocale`、Windows `GetUserDefaultUILanguage`、Unix `LC_ALL`/`LC_MESSAGES`/`LANG`）、测试用 `with_lang`。
 - `src/app/language.rs`：`language.v1` 持久化；设置 → 通用 → 界面语言，选项为跟随系统 / 简体中文 / English（endonym）；提交前失败会回退单选状态并恢复 macOS 应用域原始值（含缺失与完整顺序），提交后父目录同步失败则保留新选择并提示耐久性不确定；重启后生效。
-- 全部产品界面文案已接入中英双语：菜单、命令面板、设置、侧边栏、搜索、编辑器（含 Zorite Labels）、阅读视图、无障碍标签、表格、图片、错误提示、CLI。
+- 全部产品界面文案已接入中英双语：菜单、命令面板、设置、侧边栏、搜索、编辑器（含 Labels）、阅读视图、无障碍标签、表格、图片、错误提示、CLI。
 - macOS 包已加入 `en.lproj` / `zh-Hans.lproj` 的 `InfoPlist.strings`；Linux/Windows 试用包说明已改为中英双语。
-- 测试：调试 553、release 539；新增语言检测、宏选择、命令/编辑器标签、语言设置持久化测试。
+- 审计时测试：调试 553、release 539；新增语言检测、宏选择、命令/编辑器标签、语言设置持久化测试。
 
-**实施顺序**：应用外壳（菜单/命令/设置）→ 对话框与错误 → 编辑器（含 Zorite 全部 Labels）→ 阅读/无障碍 → 业务层错误 → 打包与 README。
+**实施顺序**：应用外壳（菜单/命令/设置）→ 对话框与错误 → 编辑器（含全部 Labels）→ 阅读/无障碍 → 业务层错误 → 打包与 README。
 
 ## 7. 本轮验证
 
 ```text
 cargo fmt --all
-cargo test --locked -- --test-threads=1
-# 534 passed; 0 failed; 2 ignored
+RUST_TEST_THREADS=1 cargo test --locked
+# 审计时：534 passed; 0 failed; 2 ignored
 ```
 
-未做：`src/i18n/` 代码改造、英文文案、英文布局回归、`InfoPlist.strings`/`README.en`。
+审计时未做：`src/i18n/` 代码改造、英文文案、英文布局回归、`InfoPlist.strings`/`README.en`。
 ### 重构后复核（2026-12-04）
 
 - 恢复 Linux per-user `.desktop` 名称同步：仅主 GUI 调用的 `sync_primary_language()` 在 Linux 上重新调用 `linux_language::sync_desktop_name`；普通读取入口 `read_language()` 保持只读，CLI 与诊断不写桌面项。

@@ -1,18 +1,18 @@
 {
   "schema": "inkling-canonical-license-texts/v1",
-  "retrieved": "2026-12-04",
+  "retrieved": "2026-12-07",
   "licenses": [
     {
       "id": "MIT",
       "file": "MIT.txt",
-      "source": "https://raw.githubusercontent.com/spdx/license-list-data/main/text/MIT.txt",
-      "sha256": "b85dcd3e453d05982552c52b5fc9e0bdd6d23c6f8e844b984a88af32570b0cc0"
+      "source": "https://raw.githubusercontent.com/spdx/license-list-data/v3.27.0/text/MIT.txt",
+      "sha256": "b05785f9f18e6716bab63424b11454513b9943a222595b70411009202fc592b5"
     },
     {
       "id": "Apache-2.0",
       "file": "Apache-2.0.txt",
-      "source": "https://raw.githubusercontent.com/spdx/license-list-data/main/text/Apache-2.0.txt",
-      "sha256": "c54f36967a5d87b165f3e789436c583a868099625113fce1a0035fd0317a44aa"
+      "source": "https://raw.githubusercontent.com/spdx/license-list-data/v3.27.0/text/Apache-2.0.txt",
+      "sha256": "074e6e32c86a4c0ef8b3ed25b721ca23aca83df277cd88106ef7177c354615ff"
     },
     {
       "id": "LGPL-2.1-or-later",
@@ -29,8 +29,17 @@
     {
       "id": "Zlib",
       "file": "Zlib.txt",
-      "source": "https://raw.githubusercontent.com/spdx/license-list-data/main/text/Zlib.txt",
-      "sha256": "e3ed248d8e59d593b209bdd3abb42d58e3a3829538c1e1983a00ba4bfd0693b6"
+      "source": "https://raw.githubusercontent.com/spdx/license-list-data/v3.27.0/text/Zlib.txt",
+      "sha256": "bfb1112d49db5b1daecdfef24bd7e2f3ea0bafb33aa67aa0ab51e2bf8407c03d"
+    }
+  ],
+  "derived_texts": [
+    {
+      "id": "zorite-editor",
+      "file": "zorite-editor-MIT.txt",
+      "source": "https://github.com/packetThrower/zorite-editor",
+      "sha256": "106b4e0e16feb98773c7b406d8bb6ae8a59e2baf8b7a21c7286ee36b07132f17",
+      "note": "Hand-authored attribution for MIT-licensed utility code copied into src/editor/. The zorite-editor crate is no longer a Cargo dependency or vendored component, so this text is intentionally excluded from the canonical SPDX license index and CANONICAL_LICENSE_SHA256; generate-third-party-notices.py reads it directly, and tests/qa/test_release_metadata.py verifies this sha256 against the checked-in file."
     }
   ]
 }

@@ -59,13 +59,13 @@ fn click_scrollbar(view: &Entity<Editor>, cx: &mut gpui::VisualTestContext) {
 
 fn assert_track_click_preserves_source_state(mode: Mode, expected_surface: Option<RichSurface>) {
     let mut app = TestAppContext::single();
-    let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
+    let (view, cx) = app.add_window_view(Editor::new);
     let original = prose(if mode == Mode::Rich { 1_600 } else { 400 });
     cx.update_window_entity(&view, |editor, window, cx| {
         editor.load(original.clone(), window, cx);
         editor.set_mode(mode, window, cx);
     });
-    draw(&mut cx);
+    draw(cx);
     assert_eq!(
         view.read_with(&cx.cx, |editor, _| editor.rich_surface()),
         expected_surface
@@ -74,11 +74,11 @@ fn assert_track_click_preserves_source_state(mode: Mode, expected_surface: Optio
     let start = original.find("alpha").expect("fixture selection") - 1;
     let end = start + " alpha beta".len();
     let selected = utf16(&original, start)..utf16(&original, end);
-    set_selection(&view, &mut cx, selected.clone());
+    set_selection(&view, cx, selected.clone());
 
     let anchor_before = cx.update_window_entity(&view, |editor, _, cx| editor.viewport_anchor(cx));
     let text_before = view.read_with(&cx.cx, |editor, app| editor.text(app));
-    click_scrollbar(&view, &mut cx);
+    click_scrollbar(&view, cx);
     let anchor_after = cx.update_window_entity(&view, |editor, _, cx| editor.viewport_anchor(cx));
 
     assert!(
@@ -91,7 +91,7 @@ fn assert_track_click_preserves_source_state(mode: Mode, expected_surface: Optio
         "moving the viewport must not touch document data"
     );
     assert_eq!(
-        selection(&view, &mut cx),
+        selection(&view, cx),
         selected,
         "a track click must preserve the exact caret/selection range"
     );
@@ -99,7 +99,7 @@ fn assert_track_click_preserves_source_state(mode: Mode, expected_surface: Optio
     cx.update_window_entity(&view, |editor, window, cx| {
         EntityInputHandler::replace_text_in_range(editor, None, "X", window, cx);
     });
-    draw(&mut cx);
+    draw(cx);
     let expected = format!("{}X{}", &original[..start], &original[end..]);
     assert_eq!(
         view.read_with(&cx.cx, |editor, app| editor.text(app)),
@@ -121,18 +121,18 @@ fn native_rich_scrollbar_track_is_passive_and_preserves_selection() {
 #[test]
 fn text_outside_the_hot_zone_still_positions_the_caret() {
     let mut app = TestAppContext::single();
-    let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
+    let (view, cx) = app.add_window_view(Editor::new);
     let original = prose(400);
     cx.update_window_entity(&view, |editor, window, cx| {
         editor.load(original.clone(), window, cx);
         editor.set_mode(Mode::Source, window, cx);
     });
-    draw(&mut cx);
+    draw(cx);
 
     let start = original.find("alpha").expect("fixture selection") - 1;
     let selected = utf16(&original, start)..utf16(&original, start + 5);
-    set_selection(&view, &mut cx, selected);
-    assert!(selection(&view, &mut cx).start < selection(&view, &mut cx).end);
+    set_selection(&view, cx, selected);
+    assert!(selection(&view, cx).start < selection(&view, cx).end);
 
     let viewport = cx.update(|window, _| window.viewport_size());
     let text_point = point(
@@ -140,11 +140,11 @@ fn text_outside_the_hot_zone_still_positions_the_caret() {
         px(f32::from(viewport.height) * 0.25),
     );
     cx.simulate_mouse_move(text_point, None, Modifiers::default());
-    draw(&mut cx);
+    draw(cx);
     cx.simulate_click(text_point, Modifiers::default());
-    draw(&mut cx);
+    draw(cx);
 
-    let caret = selection(&view, &mut cx);
+    let caret = selection(&view, cx);
     assert_eq!(
         caret.start, caret.end,
         "the 12 px right-edge overlay must not consume pointer input elsewhere"
@@ -153,35 +153,5 @@ fn text_outside_the_hot_zone_still_positions_the_caret() {
         view.read_with(&cx.cx, |editor, app| editor.text(app)),
         original,
         "positioning the caret is not a document edit"
-    );
-}
-
-#[test]
-fn zorite_scrollbar_uses_its_negative_scroll_handle() {
-    let mut app = TestAppContext::single();
-    let (view, mut cx) = app.add_window_view(|window, cx| Editor::new(window, cx));
-    let original = prose(400);
-    cx.update_window_entity(&view, |editor, window, cx| {
-        editor.enable_zorite_comparison();
-        editor.load(original.clone(), window, cx);
-        editor.set_mode(Mode::Rich, window, cx);
-    });
-    draw(&mut cx);
-    assert_eq!(
-        view.read_with(&cx.cx, |editor, _| editor.rich_surface()),
-        Some(RichSurface::Zorite)
-    );
-
-    let before = cx.update_window_entity(&view, |editor, _, cx| editor.viewport_anchor(cx));
-    click_scrollbar(&view, &mut cx);
-    let after = cx.update_window_entity(&view, |editor, _, cx| editor.viewport_anchor(cx));
-    assert!(
-        after.source_line > before.source_line,
-        "Zorite must map the positive scrollbar offset onto its negative ScrollHandle"
-    );
-    assert_eq!(
-        view.read_with(&cx.cx, |editor, app| editor.text(app)),
-        original,
-        "Zorite scrolling must preserve the exact Markdown source"
     );
 }

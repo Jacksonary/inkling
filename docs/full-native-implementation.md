@@ -17,7 +17,7 @@
 除上述发布矩阵外，工作流还有两层不依赖可见桌面的质量门禁：
 
 - macOS `debug-offscreen-macos` 任务先运行 Python QA 单测和包含 GPUI 调试选择器的 `cargo test --locked --bin inkling`，再运行 `python3 scripts/check-full-integration.py --quick --perf`。后者从生产源码生成一次性 crate，覆盖 121 行与 50,001 行 Native 表、任务框、编辑器模式/选择/撤销、10 MiB Source、1 MiB Native Rich 和性能指标；它不构建发布二进制、不运行 CLI 导出，也不要求桌面窗口。
-- Linux 打包任务在 release 测试前运行 `cargo fmt --all --check`，随后运行 scoped Clippy 门禁。`-D warnings` 让 Rust 编译器警告成为硬失败，也会提升 Clippy 警告。`clippy::correctness` 和 `clippy::suspicious` 被显式 deny，而默认的 `style`、`complexity`、`perf` 三类通过 `--force-warn` 保持可见但不失败。编辑器测试中基线的 `clippy::single_range_in_vec_init` 已修复，因此 suspicious 不再需要按名称设置例外。门禁直接使用命令退出码，没有 `continue-on-error`、`|| true` 或隐藏失败的 shell 包装。该门禁只跑一次以复用已有 Linux 依赖并避免重复三份大型编译图；macOS/Windows 专属代码仍由各平台原生 release 测试和打包覆盖，但本门禁不声称涵盖其目标专属 lint。
+- Linux 打包任务在 release 测试前运行 `cargo fmt --all --check`，随后运行 full Clippy 门禁。`-D warnings` 让 Rust 编译器警告成为硬失败，也会提升 Clippy 警告。`clippy::correctness`、`clippy::suspicious`、`clippy::style`、`clippy::complexity`、`clippy::perf` 全部被显式 deny，没有任何 Clippy 组仅作为提示。编辑器测试中基线的 `clippy::single_range_in_vec_init` 已修复，因此 suspicious 不再需要按名称设置例外。门禁直接使用命令退出码，没有 `continue-on-error`、`|| true` 或隐藏失败的 shell 包装。该门禁只跑一次以复用已有 Linux 依赖并避免重复三份大型编译图；macOS/Windows 专属代码仍由各平台原生 release 测试和打包覆盖，但本门禁不声称涵盖其目标专属 lint。
 
 ## 打包门禁
 
@@ -48,15 +48,15 @@
    pwsh -NoProfile -File scripts/bundle-windows.ps1 -SkipBuild
    ```
 
-   每个包生成 `BUILD-INFO.txt`、`DISTRIBUTION.txt`、已提交 `third_party/` 的 `THIRD_PARTY_NOTICES.txt`、单一 SPDX 2.3 `sbom.spdx.json` 和 `PACKAGE_METADATA.json`，并附带分离的 `<archive>.sha256`。有 `.git` 时源码集来自 tracked manifest；无 Git 快照必须使用显式 `source-manifest.txt`，缺失或损坏立即失败，不扫描任意文件。生成 manifest 时排除 packager 输出、resolved `CARGO_TARGET_DIR`、`target/` 和 benchmark dist/gen。构建信息记录源码集/排除项、源码树 SHA-256、revision、source state、构建主机、Rust/Python 版本、SPDX SHA-256/包数和 `evidence_scope`；Notice 与 SBOM 从同一 `Cargo.lock` + `cargo metadata --locked` 图生成，覆盖全部解析依赖、锁 checksum、Zorite/Mermaid/RaTeX 和图标清单，并记录缺失许可正文数量。仓库没有项目许可证时根包和文档均仅记录 `NOASSERTION`。
+   每个包生成 `BUILD-INFO.txt`、`DISTRIBUTION.txt`、已提交 `third_party/` 的 `THIRD_PARTY_NOTICES.txt`、单一 SPDX 2.3 `sbom.spdx.json`、`PACKAGE_METADATA.json`，以及原样复制的仓库根 `LICENSE` 与 `NOTICE`，并附带分离的 `<archive>.sha256`。有 `.git` 时源码集来自 tracked manifest；无 Git 快照必须使用显式 `source-manifest.txt`，缺失或损坏立即失败，不扫描任意文件。生成 manifest 时排除 packager 输出、resolved `CARGO_TARGET_DIR`、`target/` 和 benchmark dist/gen。构建信息记录源码集/排除项、源码树 SHA-256、revision、source state、构建主机、Rust/Python 版本、SPDX SHA-256/包数和 `evidence_scope`；Notice 与 SBOM 从同一 `Cargo.lock` + `cargo metadata --locked` 图生成，覆盖所有目标条件下的普通依赖和构建依赖（不含 dev-only 包）、锁 checksum、Zorite Markdown/Mermaid/RaTeX 和图标清单，并记录缺失许可正文数量。平台专属构建工具会列入清单，但不表示每个发行二进制都包含它们。根项目在 `Cargo.toml` 中声明 `Apache-2.0`，`LICENSE` 与 `NOTICE` 随仓库提供，根包和文档均记录该许可证。
 
 4. `scripts/check-ci-package.py` 在临时目录解开当前平台的归档，检查根目录、文件布局和平台载体的元数据，然后只调用解包后的程序。
 
    - macOS：检查 `Info.plist`、版本、bundle id、thin arm64 构建和 ad-hoc 签名。
    - Linux：检查 x86_64 ELF、可执行权限、`ldd` 无缺失库、桌面项 `zh`/`zh_CN` 兜底；在隔离的 `HOME`/`XDG_DATA_HOME` 中运行 `install.sh`，检查启动器、图标、安装后的桌面项，并用 `LANGUAGE`/`LC_ALL` 验证中英文 CLI 文案。再写入与系统语言相反的 `language.v1`，验证两个导出用法 argv 只输出系统文案，同时逐字节比较 `.desktop` 与状态目录，确认未被 CLI 改写。
    - Windows：检查 x64 PE 头、子系统和说明文件；在 Windows 主机上通过 PowerShell 7（`pwsh`）调用原生 `FileVersionInfo` 读取并校验 `ProductName` / `FileDescription` / `OriginalFilename`，非 Windows 主机只做可移植 PE 头与归档/布局检查。
-   - 三端：复算源码树哈希，重新生成 Notice 并逐字节比较，读取 `DISTRIBUTION.txt`，再要求编译 profile 为优化 release。随后从自带夹具执行 `--export-html` 和 `--export-pdf`。HTML 检查 doctype、标题、夹具标记和 `<strong>`；PDF 检查 `%PDF`、页对象、Unicode 文本映射和嵌入字体。源目录必须保持逐字节不变。
-   - 三端：重新生成 SPDX 2.3 SBOM 并逐字节比较，校验 package/relationship identifier、Notice 包数、lock checksum 派生内容、BUILD-INFO 中的 SBOM SHA-256/包数；缺失、替换或篡改都会失败。
+   - 三端：复算源码树哈希，校验归档内 Notice 字节与 `PACKAGE_METADATA.json` 摘要，并与仓库已提交的 `third_party/` 锚点逐字节比较；`disclosure_manifest_sha256` 必须匹配仓库 `third_party/DISCLOSURE_MANIFEST.json`。同时逐字节比较 `LICENSE`/`NOTICE` 与仓库根文件，要求仓库 `LICENSE` 是所声明许可证的官方原文（打包脚本负责生成 Notice 并执行 `--check`，checker 不重新生成或运行 Cargo），读取 `DISTRIBUTION.txt`，再要求编译 profile 为优化 release。随后从自带夹具执行 `--export-html` 和 `--export-pdf`。HTML 检查 doctype、标题、夹具标记和 `<strong>`；PDF 检查 `%PDF`、页对象、Unicode 文本映射和嵌入字体。源目录必须保持逐字节不变。
+   - 三端：校验归档内 SPDX 2.3 SBOM 字节与 `PACKAGE_METADATA.json` 摘要，并与仓库已提交的 `third_party/sbom.spdx.json` 逐字节比较；校验 package/relationship identifier、根包 `licenseConcluded`/`copyrightText`、Notice 包数、BUILD-INFO 中的 SBOM SHA-256/包数。checker 不重新生成 SBOM，也不独立核对 `Cargo.lock` checksum，只校验归档内摘要与仓库锚点；缺失、替换或篡改都会失败。
 5. 全部检查成功后，脚本才写归档 SHA-256 sidecar 和证据 JSON；证据记录 `evidence_scope=ci|local`、acceptance、源码 revision/tree hash、解包二进制 SHA-256、归档 SHA-256、主机、Python/Rust 版本和运行边界。本地 clean Git 只写 `local-clean`；本地 evidence 永远不设 acceptance。只有 CI、clean Git、expected revision 匹配且状态为 exact 时才是 acceptance 证据。`actions/upload-artifact@v4` 把归档、摘要和证据一起上传，保留 7 天。下载入口是 **Actions → native-build → 对应运行 → Artifacts**。
 
 这些导出只证明解包产物在无窗口路径中可运行并生成符合检查条件的文件。它们不覆盖桌面输入、输入法、读屏或打印对话框。
@@ -79,7 +79,7 @@ Linux Xvfb 或可选桌面 smoke 的成功只证明该 VM 中的窗口和自检�
 
 工作流权限为 `contents: read`，只生成 Actions artifacts，不创建 tag、GitHub Release、包仓库记录或部署。artifact 随工作流保留期过期。
 
-仓库当前没有声明项目许可证。每个包如实输出 `project_license=NOASSERTION`，并随包提供第三方依赖/资产清单；该清单不会替项目所有者选择或授予项目许可证。
+仓库在 `Cargo.toml` 中声明 `Apache-2.0`。每个包如实输出 `project_license=Apache-2.0`，并随包提供第三方依赖/资产清单。
 
 ## 交互验收
 
@@ -103,9 +103,9 @@ cargo clippy --locked --all-targets --all-features -- \
   -D warnings \
   -D clippy::correctness \
   -D clippy::suspicious \
-  --force-warn clippy::style \
-  --force-warn clippy::complexity \
-  --force-warn clippy::perf
+  -D clippy::style \
+  -D clippy::complexity \
+  -D clippy::perf
 cargo test --release --locked
 python3 scripts/check-full-integration.py --quick --perf
 python3 scripts/check-full-integration.py --all

@@ -19,7 +19,7 @@ pub(super) struct NativeStructure {
 }
 
 pub(super) enum RichIndex {
-    Ready(NativeStructure),
+    Ready(Box<NativeStructure>),
     Pending,
     Released,
 }
@@ -83,6 +83,15 @@ pub(crate) struct CommittedMarkdown {
 }
 
 impl CommittedMarkdown {
+    /// A panicking worker must not poison the UI's view of the transfer. The
+    /// parser state is still a valid snapshot; recover the guard instead of
+    /// unwinding the frame thread.
+    fn lock_transfer(&self) -> std::sync::MutexGuard<'_, Transfer> {
+        self.transfer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     pub(crate) fn new(source: Arc<str>, needs_native: bool) -> Self {
         Self {
             source,
@@ -110,12 +119,12 @@ impl CommittedMarkdown {
         input
     }
 
-    pub(super) fn native(&self) -> NativeStructure {
+    pub(super) fn native(&self) -> Option<NativeStructure> {
         let positioned = {
-            let mut transfer = self.transfer.lock().unwrap();
+            let mut transfer = self.lock_transfer();
             transfer.needs_native = false;
             if let Some(index) = transfer.native.take() {
-                return index;
+                return Some(index);
             }
             match &transfer.parser {
                 ParseState::Cold => {
@@ -123,7 +132,11 @@ impl CommittedMarkdown {
                     None
                 }
                 ParseState::Positioned(input) => Some(input.clone()),
-                ParseState::WorkerParsing | ParseState::EditorParsing | ParseState::Released => {
+                ParseState::Released => {
+                    drop(transfer);
+                    return None;
+                }
+                ParseState::WorkerParsing | ParseState::EditorParsing => {
                     #[cfg(any(test, feature = "harness-observability"))]
                     {
                         use std::sync::atomic::Ordering::Relaxed;
@@ -133,21 +146,21 @@ impl CommittedMarkdown {
                         }
                     }
                     drop(transfer);
-                    return NativeStructure::local(&self.source, None);
+                    return Some(NativeStructure::local(&self.source, None));
                 }
             }
         };
         let input = positioned.unwrap_or_else(|| {
             let input = self.parse();
-            self.transfer.lock().unwrap().parser = ParseState::Positioned(input.clone());
+            self.lock_transfer().parser = ParseState::Positioned(input.clone());
             self.editor_published.notify_all();
             input
         });
-        NativeStructure::from_positioned(&input)
+        Some(NativeStructure::from_positioned(&input))
     }
 
     fn worker_input(&self, before_parse: impl FnOnce()) -> Arc<Positioned> {
-        let mut transfer = self.transfer.lock().unwrap();
+        let mut transfer = self.lock_transfer();
         loop {
             match &transfer.parser {
                 ParseState::Cold => {
@@ -155,11 +168,14 @@ impl CommittedMarkdown {
                     drop(transfer);
                     before_parse();
                     let input = self.parse();
-                    self.transfer.lock().unwrap().parser = ParseState::Positioned(input.clone());
+                    self.lock_transfer().parser = ParseState::Positioned(input.clone());
                     return input;
                 }
                 ParseState::EditorParsing => {
-                    transfer = self.editor_published.wait(transfer).unwrap();
+                    transfer = self
+                        .editor_published
+                        .wait(transfer)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
                 }
                 ParseState::Positioned(input) => return input.clone(),
                 _ => unreachable!("only the semantic initializer acquires worker input"),
@@ -183,9 +199,9 @@ impl CommittedMarkdown {
     /// The mode switch can ask for Native without parsing or taking a lock
     /// held during parsing. Released is terminal, even without a handoff.
     pub(super) fn request_rich_index(&self) -> RichIndex {
-        let mut transfer = self.transfer.lock().unwrap();
+        let mut transfer = self.lock_transfer();
         if let Some(index) = transfer.native.take() {
-            return RichIndex::Ready(index);
+            return RichIndex::Ready(Box::new(index));
         }
         if matches!(transfer.parser, ParseState::Released) {
             return RichIndex::Released;
@@ -194,8 +210,18 @@ impl CommittedMarkdown {
         RichIndex::Pending
     }
 
+    /// Mark a future Native request without consuming an already-built index.
+    /// The editor calls this before the worker releases so command paths can
+    /// reuse a compact projection instead of parsing on the UI thread.
+    pub(super) fn request_native_projection(&self) {
+        let mut transfer = self.lock_transfer();
+        if !matches!(transfer.parser, ParseState::Released) && transfer.native.is_none() {
+            transfer.needs_native = true;
+        }
+    }
+
     pub(crate) fn rich_index_resolved(&self) -> bool {
-        matches!(self.transfer.lock().unwrap().parser, ParseState::Released)
+        matches!(self.lock_transfer().parser, ParseState::Released)
     }
 
     fn build_with(
@@ -207,7 +233,7 @@ impl CommittedMarkdown {
             .get_or_init(|| {
                 let input = self.worker_input(before_parse);
                 let result = Arc::new(SemanticDocument::from_positioned(&input));
-                let needs_native = self.transfer.lock().unwrap().needs_native;
+                let needs_native = self.lock_transfer().needs_native;
                 let mut native = needs_native.then(|| NativeStructure::from_positioned(&input));
                 // Use the Native projection's existing image grammar even if
                 // Native was already current. This runs off the UI thread and
@@ -224,7 +250,7 @@ impl CommittedMarkdown {
                 // gallery work. Check it under the same lock as sealing the
                 // input; a waiter never lands between the check and seal.
                 let staged = loop {
-                    let mut transfer = self.transfer.lock().unwrap();
+                    let mut transfer = self.lock_transfer();
                     if transfer.needs_native && native.is_none() {
                         drop(transfer);
                         native = Some(NativeStructure::from_positioned(&input));
@@ -294,14 +320,14 @@ mod tests {
         for editor_first in [true, false] {
             let source: Arc<str> = "# Head\n\n<details>\n\nBody\n\n</details>\n".into();
             let root = Arc::new(CommittedMarkdown::new(source.clone(), true));
-            let native = editor_first.then(|| root.native());
+            let native = editor_first.then(|| root.native()).flatten();
             let semantic = {
                 let root = root.clone();
                 std::thread::spawn(move || root.build_semantics())
                     .join()
                     .unwrap()
             };
-            let native = native.unwrap_or_else(|| root.native());
+            let native = native.unwrap_or_else(|| root.native().expect("native projection"));
             assert_eq!(root.parser_counts(), (1, 0));
             assert!(Arc::ptr_eq(&semantic.source, &source));
             assert_eq!(semantic.headings[0].text, "Head");
@@ -320,6 +346,27 @@ mod tests {
                 ParseState::Released
             ));
         }
+    }
+
+    #[test]
+    fn released_without_native_does_not_count_or_parse_locally() {
+        let root = CommittedMarkdown::new("# Head\n".into(), false);
+        root.build_semantics();
+        assert_eq!(root.parser_counts(), (1, 0));
+        assert!(
+            matches!(root.transfer.lock().unwrap().parser, ParseState::Released),
+            "worker release owns the positioned input unless Native was requested"
+        );
+        let native = root.native();
+        assert!(
+            native.is_none(),
+            "Released without a projection must return None"
+        );
+        assert_eq!(
+            root.parser_counts(),
+            (1, 0),
+            "returning None must not be recorded as another parse"
+        );
     }
 
     #[test]
@@ -343,7 +390,11 @@ mod tests {
         let (send_index, recv_index) = mpsc::channel();
         let editor = {
             let root = root.clone();
-            std::thread::spawn(move || send_index.send(root.native()).unwrap())
+            std::thread::spawn(move || {
+                send_index
+                    .send(root.native().expect("native projection"))
+                    .unwrap()
+            })
         };
         // Release the worker even on a timeout so a failed assertion never
         // strands a thread. No parse can be supplied by that worker before
@@ -363,5 +414,25 @@ mod tests {
             (2, 1),
             "one committed parse plus the concurrent local fallback"
         );
+    }
+
+    #[test]
+    fn poisoned_transfer_lock_stays_usable_for_the_editor() {
+        let root = Arc::new(CommittedMarkdown::new("# Head\n".into(), false));
+        let poison = root.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poison.transfer.lock().expect("initial lock");
+            panic!("poison the transfer mutex");
+        })
+        .join();
+        assert!(root.transfer.is_poisoned());
+        root.request_native_projection();
+        assert!(matches!(
+            root.transfer
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .parser,
+            ParseState::Cold
+        ));
     }
 }

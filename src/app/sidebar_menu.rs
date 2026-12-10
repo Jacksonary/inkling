@@ -11,8 +11,11 @@ use gpui::{
 };
 use std::{
     io,
+    ops::Range,
     path::{Path, PathBuf},
 };
+
+type DirtyLinkEdits = Vec<(u64, Vec<(Range<usize>, String)>)>;
 
 #[derive(Clone)]
 pub(super) enum SidebarTarget {
@@ -50,7 +53,25 @@ pub(super) struct SidebarNamePrompt {
     operation: NameOperation,
     input: Entity<SearchInput>,
     error: Option<String>,
+    cancel_focus: FocusHandle,
+    submit_focus: FocusHandle,
     _input_subscription: gpui::Subscription,
+}
+
+impl SidebarNamePrompt {
+    /// Focus order for the modal name dialog: input, Cancel, Submit.
+    pub(super) fn tab_order(&self, cx: &gpui::App) -> [FocusHandle; 3] {
+        [
+            self.input.read(cx).focus_handle.clone(),
+            self.cancel_focus.clone(),
+            self.submit_focus.clone(),
+        ]
+    }
+
+    #[cfg(test)]
+    pub(super) fn input(&self) -> Entity<SearchInput> {
+        self.input.clone()
+    }
 }
 
 pub(super) struct RecyclePrompt {
@@ -81,7 +102,9 @@ enum Action {
     CopyPath,
     RevealSystem,
     RemoveRoot,
+    Close,
     CloseOthers,
+    CloseToRight,
     RevealTree,
 }
 
@@ -106,7 +129,9 @@ impl Action {
                 }
             }
             Self::RemoveRoot => tr!("从侧边栏移除文件夹", "Remove Folder from Sidebar"),
+            Self::Close => tr!("关闭标签页", "Close Tab"),
             Self::CloseOthers => tr!("关闭其他标签页", "Close Other Tabs"),
+            Self::CloseToRight => tr!("关闭右侧标签页", "Close Tabs to the Right"),
             Self::RevealTree => tr!("在侧边栏中显示", "Reveal in Sidebar"),
         }
     }
@@ -157,6 +182,8 @@ impl Inkling {
         if self.prompting || self.sidebar_name_prompt.is_some() {
             return;
         }
+        // A tab overflow list and this menu are mutually exclusive popups.
+        self.dismiss_tab_overflow(window, cx);
         if let SidebarTarget::Tree(path, _) = &target {
             self.sidebar.select(Some(path.clone()));
         }
@@ -184,7 +211,16 @@ impl Inkling {
         cx.notify();
     }
 
-    fn dismiss_sidebar_menu(
+    /// Focus moved to another surface without going through this menu. Clear
+    /// the menu only; restoring `previous_focus` would steal focus from the
+    /// surface that just claimed it.
+    pub(super) fn dismiss_sidebar_menu_from_focus_out(&mut self, cx: &mut Context<Self>) {
+        if self.sidebar_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn dismiss_sidebar_menu(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -300,11 +336,23 @@ impl Inkling {
             ],
             SidebarTarget::Opened(id) => {
                 let tab = self.tabs.iter().find(|tab| tab.id == *id);
+                let index = self.tabs.iter().position(|tab| tab.id == *id);
+                let has_path = tab.and_then(|tab| tab.path()).is_some();
                 let in_tree = tab
                     .and_then(|tab| tab.path())
                     .is_some_and(|path| self.entries.iter().any(|entry| entry.path == path));
+                let can_close = tab.is_some();
                 vec![
-                    enabled(CloseOthers, tab.is_some() && self.tabs.len() > 1),
+                    enabled(Close, can_close),
+                    enabled(CloseOthers, can_close && self.tabs.len() > 1),
+                    enabled(
+                        CloseToRight,
+                        can_close && index.is_some_and(|index| index + 1 < self.tabs.len()),
+                    ),
+                    None,
+                    enabled(CopyPath, has_path),
+                    enabled(RevealSystem, has_path),
+                    None,
                     enabled(RevealTree, in_tree),
                 ]
             }
@@ -371,6 +419,9 @@ impl Inkling {
                                         div()
                                             .id("sidebar-name-cancel")
                                             .role(Role::Button)
+                                            .focusable()
+                                            .tab_stop(true)
+                                            .track_focus(&prompt.cancel_focus)
                                             .px_3()
                                             .py_1()
                                             .rounded(px(5.))
@@ -384,7 +435,11 @@ impl Inkling {
                                     .child(
                                         div()
                                             .id("sidebar-name-submit")
+                                            .debug_selector(|| "sidebar-name-submit".to_owned())
                                             .role(Role::Button)
+                                            .focusable()
+                                            .tab_stop(true)
+                                            .track_focus(&prompt.submit_focus)
                                             .px_3()
                                             .py_1()
                                             .rounded(px(5.))
@@ -476,7 +531,7 @@ impl Inkling {
                         .rounded(px(4.))
                         .px_2()
                         .text_color(if enabled {
-                            rgb(ui_ink()).into()
+                            rgb(ui_ink())
                         } else {
                             rgb(ui_muted()).opacity(0.55)
                         })
@@ -591,14 +646,38 @@ impl Inkling {
                 let Some(index) = self.tab_index(id) else {
                     return;
                 };
+                let path = self.tabs[index].path().map(Path::to_path_buf);
                 match action {
-                    Action::CloseOthers => self.close_other_tabs(id, window, cx),
+                    Action::Close => {
+                        self.reset_unsupported();
+                        self.close_tab(id, window, cx);
+                    }
+                    Action::CloseOthers => {
+                        self.reset_unsupported();
+                        self.close_other_tabs(id, window, cx);
+                    }
+                    Action::CloseToRight => {
+                        self.reset_unsupported();
+                        self.close_tabs_to_right(id, window, cx);
+                    }
+                    Action::CopyPath => {
+                        if let Some(path) = path {
+                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                path.to_string_lossy().into_owned(),
+                            ));
+                        }
+                    }
+                    Action::RevealSystem => {
+                        if let Some(path) = path {
+                            cx.reveal_path(&path);
+                        }
+                    }
                     Action::RevealTree => {
-                        if let Some(path) = self.tabs[index].path().map(Path::to_path_buf)
+                        if let Some(path) = path
                             && self.entries.iter().any(|entry| entry.path == path)
                         {
                             if !self.sidebar_visible {
-                                self.show_sidebar_toggle(cx);
+                                self.show_sidebar_toggle(window, cx);
                             }
                             self.reveal_sidebar_path(&path, window, cx);
                         }
@@ -653,6 +732,7 @@ impl Inkling {
             Action::Trash if path != root => self.trash_sidebar_entry(root, path, window, cx),
             Action::RemoveRoot if path == root => {
                 self.folder_scan_generation += 1;
+                self.stop_workspace_watch();
                 self.busy = false;
                 self.folder = None;
                 self.entries = Default::default();
@@ -708,10 +788,10 @@ impl Inkling {
                 SearchEvent::Submitted => this.submit_sidebar_name(window, cx),
                 SearchEvent::Cancelled => this.dismiss_sidebar_name(window, cx),
                 SearchEvent::Changed => {
-                    if let Some(prompt) = &mut this.sidebar_name_prompt {
-                        if prompt.error.take().is_some() {
-                            cx.notify();
-                        }
+                    if let Some(prompt) = &mut this.sidebar_name_prompt
+                        && prompt.error.take().is_some()
+                    {
+                        cx.notify();
                     }
                 }
                 _ => {}
@@ -721,21 +801,30 @@ impl Inkling {
             operation,
             input,
             error: None,
+            cancel_focus: cx.focus_handle(),
+            submit_focus: cx.focus_handle(),
             _input_subscription: subscription,
         });
         cx.notify();
     }
 
-    fn dismiss_sidebar_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn dismiss_sidebar_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sidebar_name_prompt = None;
         window.focus(&self.sidebar_focus, cx);
         cx.notify();
     }
 
-    fn submit_sidebar_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn submit_sidebar_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(prompt) = &self.sidebar_name_prompt else {
             return;
         };
+        if prompt.input.read(cx).is_composing() {
+            let input = prompt.input.clone();
+            input.update(cx, |input, cx| {
+                input.cancel_composition(window, cx);
+            });
+            return;
+        }
         let root = prompt.root.clone();
         let operation = prompt.operation.clone();
         let name = prompt.input.read(cx).content.clone();
@@ -879,11 +968,19 @@ impl Inkling {
         if self.finish_table_editor(window, cx) == super::TableFinish::Rejected {
             return;
         }
-        if self
-            .tabs
-            .iter()
-            .any(|tab| tab.saving && tab.path().is_some_and(|path| path.starts_with(source)))
-        {
+        // Predict the managed-asset migration before the move so open tabs can
+        // mirror the same link rewrite that the workspace applies on disk. A
+        // note move can also rewrite sibling notes in the same folder, so a
+        // saving sibling must block it too: the rewrite would race that save.
+        let asset_move = super::planned_note_asset_move(source, destination);
+        let rewrites_siblings = asset_move.is_some();
+        if self.tabs.iter().any(|tab| {
+            tab.saving
+                && tab.path().is_some_and(|path| {
+                    path.starts_with(source)
+                        || (rewrites_siblings && path.parent() == source.parent())
+                })
+        }) {
             self.show_alert(
                 tr!("文件仍在保存", "Still saving"),
                 tr!(
@@ -895,7 +992,84 @@ impl Inkling {
             );
             return;
         }
-        match workspace::rename_entry_with_notice(root, from, to) {
+        // Refuse while a background image import still targets an affected tab.
+        // This mirrors workspace switching, which waits for imports before
+        // changing paths: a move mid-import can recreate the old `.assets`
+        // directory or leave inserted links pointing at the old folder name.
+        let image_importing = self.image_imports_inflight > 0
+            || self.tabs.iter().any(|tab| {
+                tab.path()
+                    .is_some_and(|path| workspace::reroot_path(path, source, destination).is_some())
+                    && self.pending_image_imports.contains_key(&tab.id)
+            });
+        if image_importing {
+            self.show_alert(
+                tr!("图片正在导入", "Images still importing"),
+                tr!(
+                    "请等图片导入完成后再移动或重命名。",
+                    "Wait for the image import to finish before moving or renaming."
+                ),
+                window,
+                cx,
+            );
+            return;
+        }
+        // A dirty buffer keeps its own text, so its compare-and-swap baseline
+        // must stay trustworthy across the move. Refuse when a conflict is
+        // already known, or when the disk no longer matches the baseline the
+        // polling pass saw (TOCTOU between poll and move). Otherwise the move
+        // could silently adopt external bytes and let a later save overwrite
+        // the external edit.
+        let mut dirty_disk_baselines: Vec<(u64, String)> = Vec::new();
+        let mut dirty_conflict = false;
+        for tab in &self.tabs {
+            if !tab.dirty {
+                continue;
+            }
+            let Some(previous_path) = tab.path() else {
+                continue;
+            };
+            if workspace::reroot_path(previous_path, source, destination).is_none() {
+                continue;
+            }
+            if tab.external_changed || tab.write_blocked {
+                dirty_conflict = true;
+                break;
+            }
+            let Some(document) = tab.document.as_ref() else {
+                continue;
+            };
+            // Capture the baseline text before the exact raw-byte comparison so
+            // a write between the two reads can only make the comparison fail,
+            // never let stale text become the adopted baseline.
+            let Ok((_, disk_text)) = document.reload() else {
+                dirty_conflict = true;
+                break;
+            };
+            // Exact raw-byte comparison avoids re-encoding differences (for
+            // example mixed line endings) that would reject an untouched file.
+            if !matches!(
+                document.external_change(),
+                Ok(crate::document::ExternalChange::Unchanged)
+            ) {
+                dirty_conflict = true;
+                break;
+            }
+            dirty_disk_baselines.push((tab.id, disk_text));
+        }
+        if dirty_conflict {
+            self.show_alert(
+                tr!("文件已在磁盘上更改", "The file changed on disk"),
+                tr!(
+                    "请先处理外部修改，再移动或重命名。",
+                    "Resolve the external change before moving or renaming."
+                ),
+                window,
+                cx,
+            );
+            return;
+        }
+        match workspace::rename_entry_with_assets(root, from, to) {
             Ok(notice) => {
                 if let Some(clipboard) = &mut self.sidebar_clipboard
                     && let Some(path) = workspace::reroot_path(&clipboard.path, source, destination)
@@ -907,12 +1081,31 @@ impl Inkling {
                     }
                 }
                 let mut refresh_active_outline = false;
+                let mut dirty_link_edits: DirtyLinkEdits = Vec::new();
+                let mut needs_source_force_notice = false;
                 for (index, tab) in self.tabs.iter_mut().enumerate() {
-                    let Some(path) = tab
-                        .path()
-                        .and_then(|path| workspace::reroot_path(path, source, destination))
+                    let Some(previous_path) = tab.path().map(Path::to_path_buf) else {
+                        continue;
+                    };
+                    let Some(path) = workspace::reroot_path(&previous_path, source, destination)
                     else {
                         continue;
+                    };
+                    // Every affected tab adopts the moved file's new bytes and
+                    // disk stamp so a later save compares against the current
+                    // file. Reload through the existing document so flags such
+                    // as `can_replace` survive.
+                    let reload = if crate::document::DocumentKind::from_path(&path).is_none() {
+                        None
+                    } else {
+                        match tab.document.as_ref() {
+                            Some(document) => {
+                                let mut document = document.clone();
+                                document.path = path.clone();
+                                document.reload().ok()
+                            }
+                            None => None,
+                        }
                     };
                     if let Some(document) = &mut tab.document {
                         document.path = path.clone();
@@ -929,9 +1122,180 @@ impl Inkling {
                     tab.external_reload_generation += 1;
                     tab.path_hint = Some(path.clone());
                     tab.editor.update(cx, |editor, cx| {
-                        editor.set_document_path(Some(path), window, cx)
+                        editor.set_document_path(Some(path.clone()), window, cx)
                     });
+                    // A dirty buffer never takes the disk text, so mirror the
+                    // move's old->new asset folder link rewrite in memory. The
+                    // next save then writes the new links, not the old.
+                    let mut rewrote_dirty_buffer = false;
+                    if tab.dirty
+                        && previous_path.as_path() == source
+                        && let Some(asset_move) = asset_move
+                            .as_ref()
+                            .filter(|asset_move| asset_move.rewrites_links())
+                    {
+                        let editor = tab.editor.clone();
+                        let current = editor.read(cx).text(cx);
+                        let rewritten = crate::assets::rewrite_asset_links(
+                            &current,
+                            &asset_move.old_name,
+                            &asset_move.new_name,
+                        );
+                        if rewritten != current {
+                            let edits = asset_link_edit_ranges(&current, &rewritten);
+                            if !edits.is_empty() {
+                                dirty_link_edits.push((tab.id, edits));
+                                rewrote_dirty_buffer = true;
+                            }
+                        }
+                    }
+                    let dirty_baseline = dirty_disk_baselines
+                        .iter()
+                        .find(|(id, _)| *id == tab.id)
+                        .map(|(_, text)| text.as_str());
+                    // The workspace skipped this note's link rewrite because its
+                    // bytes changed during the move. Never adopt the reloaded
+                    // bytes as a migrated baseline: the external content must
+                    // stay flagged until the user resolves it.
+                    let rewrite_conflicted =
+                        notice.rewrite_conflict.is_some() && previous_path.as_path() == source;
+                    if let Some((document, text)) = reload {
+                        let editor = tab.editor.clone();
+                        // A dirty buffer may adopt the new bytes as its
+                        // compare-and-swap baseline when the reloaded disk text
+                        // is unchanged from its old baseline, or when it is
+                        // exactly the expected migration of that baseline. The
+                        // first case covers a move whose link rewrite never
+                        // committed (for example a recovery failure): the disk
+                        // still holds the baseline text, so there is no real
+                        // external edit to flag. On a mismatch, keep the old
+                        // baseline and surface the conflict so a later save
+                        // cannot overwrite an external edit. Compute this before
+                        // `text` is moved into `load_for_mode` for a clean tab.
+                        let baseline_is_migrated = match dirty_baseline {
+                            Some(old_disk_text) => {
+                                text.as_str() == old_disk_text
+                                    || (!rewrite_conflicted
+                                        && text.as_str()
+                                            == expected_migrated_disk_text(
+                                                old_disk_text,
+                                                asset_move.as_ref(),
+                                            ))
+                            }
+                            None => !rewrite_conflicted,
+                        };
+                        // Only a clean buffer may take the disk text wholesale.
+                        let reloaded_text = !tab.dirty && editor.read(cx).text(cx) != text;
+                        if reloaded_text {
+                            let mode = editor.read(cx).mode();
+                            let viewport =
+                                editor.update(cx, |editor, cx| editor.viewport_anchor(cx));
+                            editor.update(cx, |editor, cx| {
+                                editor.load_for_mode(text, mode, window, cx);
+                                editor.restore_viewport_anchor(viewport, cx);
+                            });
+                            // Reading mode never shows a Rich fallback. Only
+                            // consume the one-shot reason when the editor really
+                            // ended up in Source; otherwise a later Rich switch
+                            // would report the same fallback late.
+                            if editor.read(cx).mode() == Mode::Source {
+                                needs_source_force_notice |= editor
+                                    .update(cx, |editor, _| editor.take_source_force_reason())
+                                    .is_some();
+                            }
+                        }
+                        if baseline_is_migrated {
+                            tab.document = Some(document);
+                            tab.external_changed = false;
+                            tab.external_prompt_disk_revision = None;
+                            tab.write_blocked = false;
+                        } else {
+                            // `tab.document` still holds the pre-move
+                            // `bytes_on_disk` baseline (its path was already
+                            // rebased above), so the next save fails the
+                            // compare-and-swap and enters the conflict flow.
+                            tab.external_changed = true;
+                            tab.external_prompt_disk_revision = None;
+                        }
+                        if reloaded_text || rewrote_dirty_buffer {
+                            tab.semantics.invalidate();
+                            tab.outline_revision = None;
+                            tab.outline_pending = None;
+                            tab.outline.clear();
+                        }
+                        if !tab.dirty {
+                            tab.committed_disk_revision = tab.revision;
+                        }
+                    } else {
+                        // No reload means the new path is not a supported
+                        // document or the read failed. A dirty buffer keeps its
+                        // old baseline; flag the conflict instead of quietly
+                        // accepting moved bytes. A skipped rewrite is always a
+                        // conflict, even for a clean tab.
+                        if rewrite_conflicted || (tab.dirty && dirty_baseline.is_some()) {
+                            tab.external_changed = true;
+                            tab.external_prompt_disk_revision = None;
+                        }
+                        if rewrote_dirty_buffer {
+                            tab.semantics.invalidate();
+                            tab.outline_revision = None;
+                            tab.outline_pending = None;
+                            tab.outline.clear();
+                        }
+                    }
                     refresh_active_outline |= self.active == Some(index);
+                }
+                // Sibling notes stay at the same path, so the reroot loop above
+                // never sees them. The workspace rewrote some of their links on
+                // disk and skipped others because they changed concurrently.
+                // Flag every open sibling tab so activation or polling reloads a
+                // clean buffer or prompts over a dirty one instead of leaving a
+                // stale buffer or an immediate autosave conflict.
+                let mut active_sibling = None;
+                for path in notice
+                    .rewritten_siblings
+                    .iter()
+                    .chain(notice.conflicted_siblings.iter())
+                {
+                    let Some(index) = self
+                        .tabs
+                        .iter()
+                        .position(|tab| tab.path() == Some(path.as_path()))
+                    else {
+                        continue;
+                    };
+                    let tab = &mut self.tabs[index];
+                    tab.external_reload_generation = tab.external_reload_generation.wrapping_add(1);
+                    tab.external_changed = true;
+                    tab.external_prompt_disk_revision = None;
+                    if self.active == Some(index) {
+                        // Polling skips tabs already flagged `external_changed`,
+                        // so an active sibling would stay stale (and its
+                        // autosave silently stay off) until the user switched
+                        // away and back. Reload or prompt now instead.
+                        active_sibling = Some(tab.id);
+                    }
+                    refresh_active_outline |= self.active == Some(index);
+                }
+                if let Some(id) = active_sibling {
+                    self.present_external_change(id, window, cx);
+                }
+                for (id, edits) in dirty_link_edits {
+                    if let Some(index) = self.tab_index(id) {
+                        let editor = self.tabs[index].editor.clone();
+                        editor.update(cx, |editor, cx| {
+                            // Apply bottom-up so earlier byte ranges stay valid.
+                            // Each link/line is its own edit instead of
+                            // replacing the whole document and resetting the
+                            // caret to the document end.
+                            for (range, replacement) in edits.into_iter().rev() {
+                                editor.replace_bytes(range, &replacement, window, cx);
+                            }
+                        });
+                    }
+                }
+                if needs_source_force_notice {
+                    self.show_source_force_notice(window, cx);
                 }
                 self.sidebar.rebase_paths(source, destination);
                 self.sidebar.reveal_path(root, destination);
@@ -954,8 +1318,63 @@ impl Inkling {
                 if self.tabs.iter().any(|tab| tab.dirty) {
                     self.schedule_recovery_snapshot(window, cx);
                 }
-                if !notice.is_dir {
+                // `rename_entry_with_assets` migrated the sibling folder, so
+                // do not claim the images stayed behind. Only a note move that
+                // had no managed assets still needs the old warning.
+                if !notice.is_dir && asset_move.is_none() {
                     self.warn_after_note_move(source, destination, window, cx);
+                }
+                if let Some(conflict) = &notice.rewrite_conflict {
+                    self.show_alert(
+                        tr!("链接未重写", "Links were not rewritten"),
+                        trf!(
+                            "“{path}”在移动过程中被其他程序修改。文件已移动到新位置，外部内容已保留，但图片链接未更新；请检查该笔记的链接。",
+                            "“{path}” was changed by another application during the move. The file moved and the external content was kept, but its image links were not updated; check the links in that note.",
+                            path = conflict.path.display(),
+                        ),
+                        window,
+                        cx,
+                    );
+                }
+                if !notice.conflicted_siblings.is_empty() {
+                    let paths = notice
+                        .conflicted_siblings
+                        .iter()
+                        .map(|path| path.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    self.show_alert(
+                        tr!(
+                            "部分笔记链接未重写",
+                            "Some sibling links were not rewritten"
+                        ),
+                        trf!(
+                            "以下笔记在移动过程中被其他程序修改。已保留其内容，但指向图片文件夹的链接未更新：\n{paths}",
+                            "These notes were changed by another application during the move. Their content was kept, but links to the image folder were not updated:\n{paths}",
+                            paths = paths,
+                        ),
+                        window,
+                        cx,
+                    );
+                }
+                if let Some(warning) = &notice.durability_warning {
+                    self.show_alert(
+                        tr!(
+                            "移动已完成，但未确认持久化",
+                            "Move completed but durability is unconfirmed"
+                        ),
+                        warning.clone(),
+                        window,
+                        cx,
+                    );
+                }
+                if let Some(warning) = &notice.recovery_warning {
+                    self.show_alert(
+                        tr!("移动只完成了一部分", "Move completed with warnings"),
+                        warning.clone(),
+                        window,
+                        cx,
+                    );
                 }
                 self.refresh_folder(window, cx);
             }
@@ -1008,7 +1427,7 @@ impl Inkling {
         cx.notify();
     }
 
-    fn dismiss_recycle_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn dismiss_recycle_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(prompt) = self.recycle_prompt.take() else {
             return;
         };
@@ -1017,6 +1436,7 @@ impl Inkling {
         }
         self.prompting = false;
         self.schedule_alert_pump(window, cx);
+        self.drain_pending_external_presents(window, cx);
         cx.notify();
     }
 
@@ -1281,5 +1701,176 @@ impl Inkling {
         // same save/discard flow as an individual close, one at a time.
         self.close_tab_queue = ids.into();
         self.advance_close_tab_queue(window, cx);
+    }
+
+    fn close_tabs_to_right(&mut self, keep_id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.prompting || self.finish_table_editor(window, cx) == super::TableFinish::Rejected {
+            return;
+        }
+        let Some(index) = self.tab_index(keep_id) else {
+            return;
+        };
+        let ids = self.tabs[index + 1..]
+            .iter()
+            .map(|tab| tab.id)
+            .collect::<Vec<_>>();
+        if ids.is_empty() {
+            return;
+        }
+        // Reuse the per-tab close queue so unsaved tabs keep the same
+        // save/discard prompts as a single close.
+        self.close_tab_queue = ids.into();
+        self.advance_close_tab_queue(window, cx);
+    }
+}
+
+/// The disk text a moved note should contain after the workspace applies the
+/// same managed-asset link rewrite. A dirty tab may adopt this as its new
+/// compare-and-swap baseline only when it matches what was actually reloaded.
+fn expected_migrated_disk_text(
+    old_disk_text: &str,
+    asset_move: Option<&super::PlannedNoteAssetMove>,
+) -> String {
+    match asset_move.filter(|asset_move| asset_move.rewrites_links()) {
+        Some(asset_move) => crate::assets::rewrite_asset_links(
+            old_disk_text,
+            &asset_move.old_name,
+            &asset_move.new_name,
+        ),
+        None => old_disk_text.to_owned(),
+    }
+}
+
+/// Splits a whole-buffer link rewrite into per-line edit ranges.
+///
+/// `rewrite_asset_links` never adds or removes line breaks, so the original
+/// and rewritten text have aligned lines. Replacing only the changed span of
+/// each affected line keeps unrelated text (and its undo entries) untouched
+/// instead of resetting the caret to the document end with one full-range
+/// `replace_bytes`.
+fn asset_link_edit_ranges(original: &str, rewritten: &str) -> Vec<(Range<usize>, String)> {
+    if original == rewritten {
+        return Vec::new();
+    }
+    let mut edits = Vec::new();
+    let mut offset = 0usize;
+    let mut old_lines = original.split_inclusive('\n');
+    let mut new_lines = rewritten.split_inclusive('\n');
+    loop {
+        match (old_lines.next(), new_lines.next()) {
+            (Some(old_line), Some(new_line)) => {
+                if old_line != new_line {
+                    let prefix = common_prefix_bytes(old_line, new_line);
+                    let suffix = common_suffix_bytes(&old_line[prefix..], &new_line[prefix..]);
+                    let old_end = old_line.len() - suffix;
+                    let new_end = new_line.len() - suffix;
+                    edits.push((
+                        offset + prefix..offset + old_end,
+                        new_line[prefix..new_end].to_owned(),
+                    ));
+                }
+                offset += old_line.len();
+            }
+            (None, None) => break,
+            // Line counts should always match; fall back to one bounded edit
+            // rather than producing inconsistent ranges.
+            _ => return vec![(0..original.len(), rewritten.to_owned())],
+        }
+    }
+    edits
+}
+
+fn common_prefix_bytes(left: &str, right: &str) -> usize {
+    let mut bytes = 0;
+    for (left_char, right_char) in left.chars().zip(right.chars()) {
+        if left_char != right_char {
+            break;
+        }
+        bytes += left_char.len_utf8();
+    }
+    bytes
+}
+
+fn common_suffix_bytes(left: &str, right: &str) -> usize {
+    let mut bytes = 0;
+    for (left_char, right_char) in left.chars().rev().zip(right.chars().rev()) {
+        if left_char != right_char {
+            break;
+        }
+        bytes += left_char.len_utf8();
+    }
+    bytes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{asset_link_edit_ranges, expected_migrated_disk_text};
+    use crate::app::PlannedNoteAssetMove;
+
+    fn apply_edits(original: &str, edits: &[(std::ops::Range<usize>, String)]) -> String {
+        let mut output = String::new();
+        let mut cursor = 0;
+        for (range, replacement) in edits {
+            output.push_str(&original[cursor..range.start]);
+            output.push_str(replacement);
+            cursor = range.end;
+        }
+        output.push_str(&original[cursor..]);
+        output
+    }
+
+    #[test]
+    fn identical_text_produces_no_edits() {
+        assert!(asset_link_edit_ranges("same\n", "same\n").is_empty());
+    }
+
+    #[test]
+    fn dirty_baseline_migration_matches_the_workspace_rewrite() {
+        let renamed = PlannedNoteAssetMove {
+            old_name: "Old-Note.assets".into(),
+            new_name: "New-Note.assets".into(),
+        };
+        assert_eq!(
+            expected_migrated_disk_text("![x](Old-Note.assets/x.png)\n", Some(&renamed)),
+            "![x](New-Note.assets/x.png)\n"
+        );
+        // Moving the note to another folder keeps the asset folder name and
+        // therefore leaves the disk text untouched.
+        let folder_only = PlannedNoteAssetMove {
+            old_name: "Note.assets".into(),
+            new_name: "Note.assets".into(),
+        };
+        assert_eq!(
+            expected_migrated_disk_text("![x](Note.assets/x.png)\n", Some(&folder_only)),
+            "![x](Note.assets/x.png)\n"
+        );
+        assert_eq!(
+            expected_migrated_disk_text("plain\n", None),
+            "plain\n".to_owned()
+        );
+    }
+
+    #[test]
+    fn each_changed_line_is_a_separate_edit() {
+        let original = "![a](Old-Note.assets/a.png)\n\n![b](Old-Note.assets/b.png)\ntrailing\n";
+        let rewritten = "![a](New-Note.assets/a.png)\n\n![b](New-Note.assets/b.png)\ntrailing\n";
+        let edits = asset_link_edit_ranges(original, rewritten);
+        assert_eq!(edits.len(), 2, "{edits:?}");
+        assert_eq!(apply_edits(original, &edits), rewritten);
+        // Each edit is the minimal differing span of one line, not the whole
+        // document and not the unchanged `.assets` suffix.
+        for (range, replacement) in &edits {
+            assert!(!original[range.clone()].contains('\n'));
+            assert_eq!(replacement, "New");
+        }
+    }
+
+    #[test]
+    fn edits_respect_multibyte_boundaries() {
+        let original = "笔记：![图](Old-Note.assets/图.png)\n尾行\n";
+        let rewritten = "笔记：![图](New-Note.assets/图.png)\n尾行\n";
+        let edits = asset_link_edit_ranges(original, rewritten);
+        assert_eq!(edits.len(), 1);
+        assert_eq!(apply_edits(original, &edits), rewritten);
     }
 }

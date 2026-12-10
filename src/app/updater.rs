@@ -1,16 +1,17 @@
 //! Desktop update preferences, scheduling, and settings controls.
 
-use super::{DraftIo, Inkling, header::HeaderTooltip, ui_accent, ui_border, ui_muted};
+use super::{DraftIo, Inkling, header::HeaderTooltip, ui_accent, ui_border, ui_ink, ui_muted};
 use crate::{
-    durability::sync_directory,
+    durability::{self, AtomicWriteOptions},
     update::{self, AvailableUpdate, Channel},
 };
 use gpui::{
-    Context, PathPromptOptions, Role, SharedString, Window, canvas, div, prelude::*, px, rgb,
+    Context, FontWeight, PathPromptOptions, Role, SharedString, Window, canvas, div, prelude::*,
+    px, rgb,
 };
 use std::{
     fs, io,
-    io::{Read, Write},
+    io::Read as _,
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -18,6 +19,8 @@ use std::{
 const PREFS_FILE: &str = "updates.v1";
 const GITHUB_URL: &str = "https://github.com/Jacksonary/inkling";
 const GITEE_URL: &str = "https://gitee.com/weiguoliu/inkling";
+const GITHUB_LICENSE_URL: &str = "https://github.com/Jacksonary/inkling/blob/main/LICENSE";
+const ABOUT_APP_NAME: &str = "轻墨 Inkling";
 const STARTUP_DELAY: Duration = Duration::from_secs(15);
 const SCHEDULER_INTERVAL: Duration = Duration::from_secs(60 * 60);
 const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
@@ -580,9 +583,7 @@ impl Inkling {
                     .child(update_status_text(tr!(
                         "此版本的软件更新不可用。",
                         "Software updates are unavailable in this build.",
-                    )))
-                    .child(Self::preference_divider())
-                    .child(self.update_website_row(cx)),
+                    ))),
             ));
         }
         let busy = updater.operation != Operation::Idle;
@@ -676,27 +677,117 @@ impl Inkling {
                 .child(super::A11yLiveRegion::new(
                     "preferences-update-status-live",
                     status,
-                ))
-                .child(Self::preference_divider())
-                .child(self.update_website_row(cx)),
+                )),
         ))
     }
 
-    fn update_website_row(&self, cx: &mut Context<Self>) -> gpui::Div {
-        Self::preference_row(
-            tr!("官网", "Website"),
-            div().flex().flex_wrap().justify_end().gap_2().children(
-                [
-                    ("preferences-update-github", "GitHub", GITHUB_URL),
-                    ("preferences-update-gitee", "Gitee", GITEE_URL),
-                ]
-                .map(|(id, name, url)| {
-                    self.update_button(id, name, cx)
-                        .role(Role::Link)
-                        .on_click(move |_, _, cx| cx.open_url(url))
-                }),
-            ),
+    pub(super) fn render_about_preferences(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        Self::preference_group(
+            tr!("关于", "About"),
+            div()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .px_3()
+                        .py_2()
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(ABOUT_APP_NAME),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgb(ui_muted()))
+                                .child(tr!("原生 Markdown 编辑器", "A native Markdown editor")),
+                        ),
+                )
+                .child(Self::preference_divider())
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_3()
+                        .px_3()
+                        .py_2()
+                        .child(self.about_link(
+                            cx,
+                            "preferences-about-github",
+                            "GitHub",
+                            tr!(
+                                "GitHub 仓库（在浏览器中打开）",
+                                "GitHub repository (opens in browser)"
+                            ),
+                            GITHUB_URL,
+                            true,
+                        ))
+                        .child(self.about_link(
+                            cx,
+                            "preferences-about-gitee",
+                            "Gitee",
+                            tr!(
+                                "Gitee 镜像（在浏览器中打开）",
+                                "Gitee mirror (opens in browser)"
+                            ),
+                            GITEE_URL,
+                            false,
+                        ))
+                        .child(self.about_link(
+                            cx,
+                            "preferences-about-license",
+                            tr!("许可证", "License"),
+                            tr!("许可证（在浏览器中打开）", "License (opens in browser)"),
+                            GITHUB_LICENSE_URL,
+                            false,
+                        )),
+                ),
         )
+    }
+
+    fn about_link(
+        &self,
+        cx: &mut Context<Self>,
+        id: &'static str,
+        label: &'static str,
+        aria_label: &'static str,
+        url: &'static str,
+        primary: bool,
+    ) -> gpui::Stateful<gpui::Div> {
+        let focus = self.preference_focus_handle(cx, id.to_owned());
+        let handle = focus.handle.clone();
+        div()
+            .id(id)
+            .debug_selector(move || id.to_owned())
+            .role(Role::Link)
+            .aria_label(aria_label)
+            .flex_none()
+            .rounded(px(3.))
+            .px(px(2.))
+            .text_size(px(12.))
+            .text_color(rgb(if primary { ui_ink() } else { ui_muted() }))
+            .cursor_pointer()
+            .focusable()
+            .tab_stop(true)
+            .track_focus(&handle)
+            .hover(|link| link.text_color(rgb(ui_accent())))
+            .focus_visible(|link| link.text_color(rgb(ui_accent())))
+            .on_click(move |_, _, cx| cx.open_url(url))
+            .child(label)
+            .child(
+                canvas(
+                    move |bounds, _, _| focus.bounds.set(Some(bounds)),
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
     }
 
     fn update_check_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
@@ -717,11 +808,11 @@ impl Inkling {
                 canvas(
                     |_, _, _| (),
                     move |bounds, (), window, _| {
-                        let width = zorite_editor::icon::STROKE_14;
+                        let width = crate::editor::icon::STROKE_14;
                         let color = color.into();
                         // Clockwise circular arrow, on the same 14px grid
                         // and with the same stroke as the shell controls.
-                        zorite_editor::icon::paint_round_polyline(
+                        crate::editor::icon::paint_round_polyline(
                             window,
                             bounds,
                             &[
@@ -741,7 +832,7 @@ impl Inkling {
                             false,
                             color,
                         );
-                        zorite_editor::icon::paint_round_polyline(
+                        crate::editor::icon::paint_round_polyline(
                             window,
                             bounds,
                             &[(8.2, 5.2), (11.8, 5.2), (11.8, 1.7)],
@@ -882,13 +973,15 @@ fn save_preferences(directory: Option<&Path>, preferences: Preferences) -> io::R
 }
 
 fn write_atomic(directory: &Path, name: &str, text: &str) -> io::Result<()> {
-    fs::create_dir_all(directory)?;
-    let mut file = tempfile::NamedTempFile::new_in(directory)?;
-    file.write_all(text.as_bytes())?;
-    file.as_file().sync_all()?;
-    file.persist(directory.join(name))
-        .map_err(|error| error.error)?;
-    sync_directory(directory)
+    durability::write_atomic(
+        &directory.join(name),
+        text.as_bytes(),
+        &AtomicWriteOptions {
+            create_parent: true,
+            ..AtomicWriteOptions::default()
+        },
+    )?
+    .into_result()
 }
 
 #[cfg(test)]
