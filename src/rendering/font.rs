@@ -1013,7 +1013,7 @@ mod tests {
     #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn base_candidates_put_latin_first_for_english_and_cjk_first_otherwise() {
-        fn matches(path: &PathBuf, name: &str) -> bool {
+        fn matches(path: &Path, name: &str) -> bool {
             path.file_name()
                 .is_some_and(|file_name| file_name == std::ffi::OsStr::new(name))
         }

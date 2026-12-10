@@ -22,7 +22,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::durability::{self, AtomicWriteOptions, FileMode, StagedWrite};
+use crate::durability::{AtomicWriteOptions, FileMode, StagedWrite};
 
 use crate::i18n::Lang;
 
@@ -135,9 +135,9 @@ fn sync_desktop_name_at(path: &Path, lang: Lang) -> io::Result<bool> {
         return Ok(false);
     };
 
-    let Some(directory) = path.parent() else {
+    if path.parent().is_none() {
         return Ok(false);
-    };
+    }
     // `commit` renames the temporary file over the entry atomically, so a
     // crash or a concurrent launcher read never observes a partial file. This
     // path historically does not sync the parent directory.

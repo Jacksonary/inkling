@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.0.1-alpha.7
+
+- Fix Linux-only Clippy diagnostics so the release package job's strict lint
+  gate passes: unused imports/bindings in the Linux launcher module, the
+  shutdown-signal function cast, a macOS-only test helper's cfg, and a
+  `&PathBuf` test parameter.
+
 ## 0.0.1-alpha.6
 
 - Update `serde`, `serde_core`, and `serde_derive` to 1.0.230; the 1.0.229

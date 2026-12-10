@@ -49,7 +49,9 @@ fn install_shutdown_signal_handlers() {
     }
     const SIGINT: i32 = 2;
     const SIGTERM: i32 = 15;
-    let handler = on_shutdown_signal as usize;
+    // Cast through an explicit function pointer so the function item is not
+    // converted to an integer directly.
+    let handler = on_shutdown_signal as extern "C" fn(i32) as usize;
     // Installation failure leaves the default terminate behavior in place.
     unsafe {
         let _ = signal(SIGINT, handler);

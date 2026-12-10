@@ -13968,6 +13968,7 @@ mod tests {
         }
 
         /// Run extra test-global setup before the window exists.
+        #[cfg(all(debug_assertions, target_os = "macos"))]
         fn with_setup(setup: impl FnOnce(&mut TestAppContext)) -> Self {
             let mut test_app = TestAppContext::single();
             setup(&mut test_app);
