@@ -8262,9 +8262,9 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "zorite-markdown"
-version = "0.10.1"
+version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "59383128cff3700ff49464f1974e3c6969b5d5efe4cc2ee37bb41dcdb5feac44"
+checksum = "824f0c395e86bed87ac582a7c4817790b9eb42ef4c18adbf948b76b7f072e7a0"
 
 [[package]]
 name = "zruntime"
