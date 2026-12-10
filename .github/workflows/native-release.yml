@@ -721,7 +721,7 @@ jobs:
           echo "If any package job was re-run on its own, use 'Re-run all jobs' instead."
 
       - name: Download all three verified packages
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: target/release-inputs
           pattern: inkling-release-${{ github.run_attempt }}-*
@@ -780,7 +780,7 @@ jobs:
           echo "If sign or any package job was re-run on its own, use 'Re-run all jobs' instead."
 
       - name: Download this attempt's signed assets
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: inkling-signed-assets-${{ github.run_attempt }}
           path: target/release-assets
