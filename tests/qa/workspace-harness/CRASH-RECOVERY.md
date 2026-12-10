@@ -37,6 +37,12 @@ The driver repeats this for three deterministic drafts by default: small prose,
 Unicode/mixed-line-ending text, and the 16 MiB draft. Every round uses a
 fresh state directory below a kernel temporary directory. Child environments
 point `HOME`, `XDG_DATA_HOME`, `INKLING_DATA_DIR`, and `TMPDIR` at that round.
+`RUSTUP_HOME` and `CARGO_HOME` are not isolated: an explicit caller value is
+preserved, and otherwise they fall back to the original `HOME`'s `.rustup` and
+`.cargo` directories when those exist. GitHub Linux runners export neither
+variable, so without that fallback overriding `HOME` would hide the installed
+toolchain and `cargo build` would fail with "could not choose a version of
+cargo to run".
 
 ## Run the portable gate
 

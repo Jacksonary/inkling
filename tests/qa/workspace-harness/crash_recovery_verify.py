@@ -118,6 +118,28 @@ def run(
 
 def isolated_env(root: Path) -> dict[str, str]:
     env = os.environ.copy()
+    # Overriding HOME below must not also hide the Rust toolchain: rustup
+    # locates its toolchains through RUSTUP_HOME (defaulting to $HOME/.rustup)
+    # and offline builds read the crate cache under CARGO_HOME. A GitHub Linux
+    # runner sets neither variable explicitly, so without this fallback the
+    # child would look for toolchains under the disposable HOME and `cargo`
+    # would fail with "could not choose a version of cargo to run".
+    #
+    # The caller's explicit value always wins. Otherwise fall back to the
+    # conventional directories under the original HOME, but only when they
+    # exist: pointing rustup at a missing directory produces the same
+    # misleading "no default toolchain" error, so an absent directory is left
+    # unset rather than materialized. POSIX and Windows runners both keep the
+    # toolchain and registry at these conventions.
+    original_home = env.get("HOME")
+    if original_home:
+        original = Path(original_home)
+        rustup_home = original / ".rustup"
+        cargo_home = original / ".cargo"
+        if not env.get("RUSTUP_HOME") and rustup_home.is_dir():
+            env["RUSTUP_HOME"] = str(rustup_home)
+        if not env.get("CARGO_HOME") and cargo_home.is_dir():
+            env["CARGO_HOME"] = str(cargo_home)
     env.update(
         {
             "HOME": str(root / "home"),

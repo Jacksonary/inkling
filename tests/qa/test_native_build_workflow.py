@@ -9,6 +9,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -5898,6 +5899,62 @@ class StaticFunctionBodyTests(unittest.TestCase):
 def load_crash_verify_module():
     path = ROOT / "tests" / "qa" / "workspace-harness" / "crash_recovery_verify.py"
     return load_module("inkling_crash_recovery_verify", path)
+
+
+class CrashRecoveryIsolatedEnvTests(unittest.TestCase):
+    """The child sandbox must keep a usable Rust toolchain and crate cache."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.verify = load_crash_verify_module()
+
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.base = Path(self.temporary.name)
+        self.root = self.base / "sandbox"
+
+    def tearDown(self) -> None:
+        self.temporary.cleanup()
+
+    def test_missing_toolchain_homes_fall_back_to_the_original_home(self) -> None:
+        # A GitHub Linux runner exports neither RUSTUP_HOME nor CARGO_HOME.
+        # Overriding HOME alone would leave rustup searching the disposable
+        # sandbox for toolchains, so both must be derived from the original,
+        # pre-override HOME.
+        fake_home = self.base / "fake-home"
+        (fake_home / ".rustup").mkdir(parents=True)
+        (fake_home / ".cargo").mkdir()
+        with mock.patch.dict(os.environ, {"HOME": str(fake_home)}, clear=True):
+            env = self.verify.isolated_env(self.root)
+        self.assertEqual(env["HOME"], str(self.root / "home"))
+        self.assertEqual(env["RUSTUP_HOME"], str(fake_home / ".rustup"))
+        self.assertEqual(env["CARGO_HOME"], str(fake_home / ".cargo"))
+
+    def test_configured_toolchain_homes_are_preserved(self) -> None:
+        fake_home = self.base / "fake-home"
+        fake_home.mkdir()
+        configured = {
+            "HOME": str(fake_home),
+            "RUSTUP_HOME": str(self.base / "custom-rustup"),
+            "CARGO_HOME": str(self.base / "custom-cargo"),
+        }
+        with mock.patch.dict(os.environ, configured, clear=True):
+            env = self.verify.isolated_env(self.root)
+        self.assertEqual(env["RUSTUP_HOME"], configured["RUSTUP_HOME"])
+        self.assertEqual(env["CARGO_HOME"], configured["CARGO_HOME"])
+        # HOME itself is still isolated to the round's disposable directory.
+        self.assertEqual(env["HOME"], str(self.root / "home"))
+
+    def test_absent_original_toolchain_directories_stay_unset(self) -> None:
+        # A missing original ~/.rustup or ~/.cargo must not be turned into a
+        # bogus RUSTUP_HOME/CARGO_HOME: rustup reports the same misleading
+        # "no default toolchain" error for a nonexistent home.
+        fake_home = self.base / "fake-home"
+        fake_home.mkdir()
+        with mock.patch.dict(os.environ, {"HOME": str(fake_home)}, clear=True):
+            env = self.verify.isolated_env(self.root)
+        self.assertNotIn("RUSTUP_HOME", env)
+        self.assertNotIn("CARGO_HOME", env)
 
 
 @unittest.skipUnless(

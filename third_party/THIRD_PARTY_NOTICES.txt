@@ -1,9 +1,9 @@
 INKLING THIRD-PARTY NOTICES
 ===============================================================================
 
-Product: Inkling 0.0.1-alpha.3
+Product: Inkling 0.0.1-alpha.4
 Generated at: 1980-01-01T00:00:00Z (SOURCE_DATE_EPOCH=315532800; fixed default 1980-01-01T00:00:00Z)
-Candidate source manifest SHA-256: d4ccbe00c33e28a345d6238adba63d7930ee08848376602f358bd2ddd58fdd94
+Candidate source manifest SHA-256: b7263a67eb2a7483607df73c51d63b33e59acd1c4fc34c460effc140ba4ffd29
 Scope: Locked Cargo normal and build dependencies across all target conditions. This includes platform-specific build tools and does not imply that each component is present in every distributed binary. Dev-only packages are excluded.
 This file is generated from Cargo.lock/cargo metadata, the locked registry sources, the hand-authored zorite-editor derived-code attribution, embedded KaTeX fonts, the Mermaid attribution shipped by merman-render, and repository assets.
 
@@ -2007,7 +2007,7 @@ Each Cargo component, bundled attribution group, embedded asset, and project-own
     Cargo.lock checksum: cc4e190f5d26ca7051642629da2c52fc03bde85a03197c99408dcd291734c855
     License texts: LT-a60eea8175145316, LT-ecc269ef87fd38a1
 
-[246] Inkling project icon and logo assets 0.0.1-alpha.3
+[246] Inkling project icon and logo assets 0.0.1-alpha.4
     Kind: project-asset
     SPDX license: NOASSERTION
     Normalized SPDX: NOASSERTION

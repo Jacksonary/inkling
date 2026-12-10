@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.0.1-alpha.4
+
+- Fix the crash-recovery harness on Linux CI runners by preserving the host
+  `RUSTUP_HOME`/`CARGO_HOME` when the harness isolates `HOME`; the alpha.3
+  release run failed before packaging because rustup could not select a
+  toolchain.
+
 ## 0.0.1-alpha.3
 
 ### License and disclosures
