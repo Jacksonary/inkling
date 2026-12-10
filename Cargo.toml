@@ -38,7 +38,7 @@ url = "2.5"
 ratex-parser = { version = "0.1.16", default-features = false }
 ratex-layout = { version = "0.1.16", default-features = false }
 ratex-svg = { version = "0.1.16", default-features = false, features = ["embed-fonts"] }
-merman = { version = "0.11", default-features = false, features = [
+merman = { version = "0.12", default-features = false, features = [
     "svg",
     "layout-cytoscape",
     "diagram-flowchart",
