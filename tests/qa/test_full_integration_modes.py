@@ -1533,7 +1533,7 @@ class RootPinnedFixtureLockTests(unittest.TestCase):
     def test_fixture_seed_keeps_root_bitflags_and_passes_locked_metadata(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             crate = self.crate(Path(temporary))
-            generated = subprocess.CompletedProcess(["cargo", "generate-lockfile"], 0, stdout="")
+            generated = subprocess.CompletedProcess(["cargo", "metadata"], 0, stdout="{}")
             metadata = subprocess.CompletedProcess(["cargo", "metadata"], 0, stdout="{}")
             with mock.patch.object(self.qa, "run", side_effect=[generated, metadata]) as run:
                 proc, note = self.qa.prepare_root_pinned_harness_lock(crate, timeout=7)
@@ -1546,6 +1546,8 @@ class RootPinnedFixtureLockTests(unittest.TestCase):
             self.assertIn("network_fallback=build-only", note)
             self.assertEqual(run.call_count, 2)
             self.assertIn("--offline", run.call_args_list[0].args[0])
+            self.assertNotIn("--locked", run.call_args_list[0].args[0])
+            self.assertIn("--format-version", run.call_args_list[0].args[0])
             self.assertIn("--locked", run.call_args_list[1].args[0])
             self.assertIn("--offline", run.call_args_list[1].args[0])
 
@@ -1576,11 +1578,13 @@ class RootPinnedFixtureLockTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             crate = self.crate(Path(temporary))
             cache_miss = subprocess.CompletedProcess(
-                ["cargo", "generate-lockfile", "--offline"],
+                ["cargo", "metadata", "--offline", "--format-version", "1"],
                 101,
                 stdout="error: failed to download `bitflags v2.13.2`\nattempting to make an HTTP request\n",
             )
-            generated = subprocess.CompletedProcess(["cargo", "generate-lockfile"], 0, stdout="")
+            generated = subprocess.CompletedProcess(
+                ["cargo", "metadata", "--format-version", "1"], 0, stdout="{}"
+            )
             metadata_miss = subprocess.CompletedProcess(
                 ["cargo", "metadata", "--locked", "--offline"],
                 101,
@@ -1597,7 +1601,9 @@ class RootPinnedFixtureLockTests(unittest.TestCase):
             self.assertIn("network_fallback=build-only", note)
             self.assertEqual(run.call_count, 3)
             self.assertIn("--offline", run.call_args_list[0].args[0])
+            self.assertIn("--format-version", run.call_args_list[0].args[0])
             self.assertNotIn("--offline", run.call_args_list[1].args[0])
+            self.assertIn("--format-version", run.call_args_list[1].args[0])
 
     def test_table_and_workspace_carry_fixture_lock_provenance(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

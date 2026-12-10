@@ -127,7 +127,15 @@ fn narrow_command_palette_and_settings_keep_bilingual_language_hit_targets() {
             let header = cx
                 .debug_bounds("preferences-header")
                 .expect("settings header is painted");
-            assert_eq!(panel.size.width, px(460.));
+            // The overlay gutter is the max of the 30px design inset and the
+            // platform header height, so the panel is 520 - 2 * inset wide:
+            // 460px on macOS (28px header) and 456px on Windows/Linux (32px).
+            let inset = 30f32.max(crate::app::header::editor_header_height());
+            assert_eq!(
+                f32::from(panel.size.width),
+                520. - inset * 2.0,
+                "settings panel width must follow the platform overlay gutter"
+            );
             assert_eq!(panel.center().x, px(260.));
             assert!(panel.left() >= px(30.) && panel.right() <= px(490.));
             assert!(panel.top() >= px(30.) && panel.bottom() <= px(330.));

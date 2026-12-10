@@ -485,6 +485,14 @@ def prepare_root_pinned_harness_lock(
     then reject every package version/checksum that is absent from or differs
     from the root graph. The actual harness build keeps its existing online
     fallback; only lock selection is pinned here.
+
+    Resolution deliberately uses `cargo metadata` rather than
+    `cargo generate-lockfile`: the latter re-resolves the whole graph and
+    rejects yanked releases such as `serde_core 1.0.229`, although a yanked
+    version stays valid while it is already pinned in the lock. Without
+    `--locked`, `cargo metadata` preserves the copied root pins (yanked ones
+    included) and only adds the fixture package entries and dependencies
+    missing from the root graph.
     """
     manifest = crate / "Cargo.toml"
     lock = crate / "Cargo.lock"
@@ -492,7 +500,15 @@ def prepare_root_pinned_harness_lock(
     shutil.copy2(root_lock, lock)
     env = {"CARGO_TARGET_DIR": str(CARGO_TARGET)}
     generated = run(
-        ["cargo", "generate-lockfile", "--manifest-path", str(manifest), "--offline"],
+        [
+            "cargo",
+            "metadata",
+            "--manifest-path",
+            str(manifest),
+            "--offline",
+            "--format-version",
+            "1",
+        ],
         env=env,
         timeout=timeout,
     )
@@ -502,7 +518,14 @@ def prepare_root_pinned_harness_lock(
         # root lock is already present, so this fallback resolves from reviewed
         # pins instead of selecting arbitrary latest versions.
         generated = run(
-            ["cargo", "generate-lockfile", "--manifest-path", str(manifest)],
+            [
+                "cargo",
+                "metadata",
+                "--manifest-path",
+                str(manifest),
+                "--format-version",
+                "1",
+            ],
             env=env,
             timeout=timeout,
         )

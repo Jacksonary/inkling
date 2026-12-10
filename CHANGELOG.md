@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.0.1-alpha.5
+
+- Seed disposable QA harness locks with `cargo metadata` instead of
+  `cargo generate-lockfile`, so a crate already pinned in the reviewed root
+  lock stays valid after it is yanked upstream.
+- Derive the settings-panel width assertion from the platform header height,
+  fixing the Linux Debug suite's 456px vs 460px failure.
+
 ## 0.0.1-alpha.4
 
 - Fix the crash-recovery harness on Linux CI runners by preserving the host
