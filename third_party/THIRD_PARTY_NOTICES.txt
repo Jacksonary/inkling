@@ -1,9 +1,9 @@
 INKLING THIRD-PARTY NOTICES
 ===============================================================================
 
-Product: Inkling 0.0.1-alpha.5
+Product: Inkling 0.0.1-alpha.6
 Generated at: 1980-01-01T00:00:00Z (SOURCE_DATE_EPOCH=315532800; fixed default 1980-01-01T00:00:00Z)
-Candidate source manifest SHA-256: bbd1bd476e27211e37053d1502d1043ea79a7c613f36d81dd9a18c2718fc21ae
+Candidate source manifest SHA-256: c5f381cd159d696590d673f20df095e163df88ef91bda09fafecdb9851b4621e
 Scope: Locked Cargo normal and build dependencies across all target conditions. This includes platform-specific build tools and does not imply that each component is present in every distributed binary. Dev-only packages are excluded.
 This file is generated from Cargo.lock/cargo metadata, the locked registry sources, the hand-authored zorite-editor derived-code attribution, embedded KaTeX fonts, the Mermaid attribution shipped by merman-render, and repository assets.
 
@@ -2007,7 +2007,7 @@ Each Cargo component, bundled attribution group, embedded asset, and project-own
     Cargo.lock checksum: cc4e190f5d26ca7051642629da2c52fc03bde85a03197c99408dcd291734c855
     License texts: LT-a60eea8175145316, LT-ecc269ef87fd38a1
 
-[246] Inkling project icon and logo assets 0.0.1-alpha.5
+[246] Inkling project icon and logo assets 0.0.1-alpha.6
     Kind: project-asset
     SPDX license: NOASSERTION
     Normalized SPDX: NOASSERTION
@@ -3889,12 +3889,12 @@ Each Cargo component, bundled attribution group, embedded asset, and project-own
     Cargo.lock checksum: 8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd
     License texts: LT-23f18e03dc49df91, LT-62c7a1e35f564068
 
-[472] serde 1.0.229
+[472] serde 1.0.230
     Kind: cargo
     SPDX license: MIT OR Apache-2.0
     Normalized SPDX: MIT OR Apache-2.0
-    Source: https://crates.io/crates/serde/1.0.229
-    Cargo.lock checksum: 4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba
+    Source: https://crates.io/crates/serde/1.0.230
+    Cargo.lock checksum: 8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9
     License texts: LT-23f18e03dc49df91, LT-62c7a1e35f564068
 
 [473] serde_bytes 0.11.19
@@ -3905,20 +3905,20 @@ Each Cargo component, bundled attribution group, embedded asset, and project-own
     Cargo.lock checksum: a5d440709e79d88e51ac01c4b72fc6cb7314017bb7da9eeff678aa94c10e3ea8
     License texts: LT-23f18e03dc49df91, LT-62c7a1e35f564068
 
-[474] serde_core 1.0.229
+[474] serde_core 1.0.230
     Kind: cargo
     SPDX license: MIT OR Apache-2.0
     Normalized SPDX: MIT OR Apache-2.0
-    Source: https://crates.io/crates/serde_core/1.0.229
-    Cargo.lock checksum: 67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48
+    Source: https://crates.io/crates/serde_core/1.0.230
+    Cargo.lock checksum: 10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28
     License texts: LT-23f18e03dc49df91, LT-62c7a1e35f564068
 
-[475] serde_derive 1.0.229
+[475] serde_derive 1.0.230
     Kind: cargo
     SPDX license: MIT OR Apache-2.0
     Normalized SPDX: MIT OR Apache-2.0
-    Source: https://crates.io/crates/serde_derive/1.0.229
-    Cargo.lock checksum: e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348
+    Source: https://crates.io/crates/serde_derive/1.0.230
+    Cargo.lock checksum: b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e
     License texts: LT-23f18e03dc49df91, LT-62c7a1e35f564068
 
 [476] serde_derive_internals 0.30.0

@@ -18,8 +18,9 @@ built-in parser. Poppler is used as an independent cross-check when installed.
 the table, syntax, and workspace harnesses. Combining it with `--perf` runs the
 disposable offscreen editor, task, large-table, and performance harness without
 running the product release build or packaging graph. The disposable editor
-harness lock is built offline from reviewed root pins and validated without
-network re-resolution:
+harness lock is seeded from the reviewed root pins; offline resolution is
+preferred, and a single online retry of the same command keeps every root pin
+when the local index is stale or incomplete:
 
   python3 scripts/check-full-integration.py --quick --perf
 
@@ -493,39 +494,36 @@ def prepare_root_pinned_harness_lock(
     `--locked`, `cargo metadata` preserves the copied root pins (yanked ones
     included) and only adds the fixture package entries and dependencies
     missing from the root graph.
+
+    Any offline failure retries once with the same arguments minus `--offline`:
+    a stale or partially mirrored sparse index can reject a pinned version for
+    reasons that do not appear in Cargo's error text, so matching cache-miss
+    wording would silently turn a recoverable run into a failure.
     """
     manifest = crate / "Cargo.toml"
     lock = crate / "Cargo.lock"
     root_lock = ROOT / "Cargo.lock"
     shutil.copy2(root_lock, lock)
     env = {"CARGO_TARGET_DIR": str(CARGO_TARGET)}
-    generated = run(
-        [
-            "cargo",
-            "metadata",
-            "--manifest-path",
-            str(manifest),
-            "--offline",
-            "--format-version",
-            "1",
-        ],
-        env=env,
-        timeout=timeout,
-    )
+    offline_args = [
+        "cargo",
+        "metadata",
+        "--manifest-path",
+        str(manifest),
+        "--offline",
+        "--format-version",
+        "1",
+    ]
+    generated = run(offline_args, env=env, timeout=timeout)
     generation = "offline"
-    if generated.returncode != 0 and cargo_cache_missed(generated.stdout):
-        # Preserve normal online CI when the sparse index is not cached. The
-        # root lock is already present, so this fallback resolves from reviewed
-        # pins instead of selecting arbitrary latest versions.
+    seed_online = False
+    if generated.returncode != 0:
+        # Preserve normal online CI when the sparse index is stale or not
+        # cached. The root lock is already present, so this fallback resolves
+        # from reviewed pins instead of selecting arbitrary latest versions.
+        seed_online = True
         generated = run(
-            [
-                "cargo",
-                "metadata",
-                "--manifest-path",
-                str(manifest),
-                "--format-version",
-                "1",
-            ],
+            [argument for argument in offline_args if argument != "--offline"],
             env=env,
             timeout=timeout,
         )
@@ -533,7 +531,8 @@ def prepare_root_pinned_harness_lock(
     if generated.returncode != 0:
         note = (
             "harness lock state=FAIL; reason=root-lock-seed-generation-failed; "
-            "network_fallback=none"
+            f"generation={generation}; "
+            f"network_fallback={'lock-seed-online' if seed_online else 'none'}"
         )
         return generated, note
 
@@ -546,24 +545,35 @@ def prepare_root_pinned_harness_lock(
         )
         return failure, (
             "harness lock state=FAIL; reason=root-lock-graph-mismatch; "
-            f"generation={generation}; network_fallback=none; {problem}"
+            f"generation={generation}; "
+            f"network_fallback={'lock-seed-online' if seed_online else 'none'}; {problem}"
         )
 
-    metadata = run(
-        [
-            "cargo",
-            "metadata",
-            "--manifest-path",
-            str(manifest),
-            "--locked",
-            "--offline",
-            "--format-version",
-            "1",
-        ],
-        env=env,
-        timeout=timeout,
-    )
+    offline_metadata_args = [
+        "cargo",
+        "metadata",
+        "--manifest-path",
+        str(manifest),
+        "--locked",
+        "--offline",
+        "--format-version",
+        "1",
+    ]
+    metadata = run(offline_metadata_args, env=env, timeout=timeout)
     metadata_state = "pass"
+    metadata_online = False
+    if metadata.returncode != 0:
+        # An online seed can leave the local index (and the lock it produced)
+        # valid while a strictly offline re-read still fails; retry the locked
+        # proof once without `--offline` before declaring the lock unusable.
+        metadata_online = True
+        metadata = run(
+            [argument for argument in offline_metadata_args if argument != "--offline"],
+            env=env,
+            timeout=timeout,
+        )
+        if metadata.returncode == 0:
+            metadata_state = "online-retry"
     if metadata.returncode != 0 and cargo_cache_missed(metadata.stdout):
         # Lock identity is already proven by the exact root-pin comparison.
         # A cold source cache is handled by cargo_run's existing build fallback.
@@ -571,7 +581,8 @@ def prepare_root_pinned_harness_lock(
     elif metadata.returncode != 0:
         note = (
             "harness lock state=FAIL; reason=metadata-locked-offline-failed; "
-            f"generation={generation}; network_fallback=none\n"
+            f"generation={generation}; "
+            f"network_fallback={'lock-seed-online' if metadata_online else 'none'}\n"
             + last_lines(metadata.stdout, 12)
         )
         return metadata, note
@@ -585,7 +596,8 @@ def prepare_root_pinned_harness_lock(
         f"sha256={lock_sha}; root_sha256={root_sha}; "
         f"shared_registry_packages={len(harness_pins)}; "
         f"bitflags={','.join(bitflags)}; metadata_offline={metadata_state}; "
-        f"generation={generation}; network_fallback=build-only"
+        f"generation={generation}; network_fallback="
+        + ("lock-seed-online, build-only" if seed_online or metadata_online else "build-only")
     )
     return generated, note
 
@@ -2366,50 +2378,72 @@ def generate_harness_lockfile(
         )
 
     shutil.copy2(root_lock, lock)
-    seeded = run(
-        [
-            "cargo",
-            "metadata",
-            "--manifest-path",
-            str(manifest),
-            "--offline",
-            "--format-version",
-            "1",
-            "--filter-platform",
-            host,
-        ],
-        env=env,
-        timeout=timeout,
-    )
+    seed_args = [
+        "cargo",
+        "metadata",
+        "--manifest-path",
+        str(manifest),
+        "--offline",
+        "--format-version",
+        "1",
+        "--filter-platform",
+        host,
+    ]
+    seeded = run(seed_args, env=env, timeout=timeout)
+    generation = "offline"
+    seed_online = False
+    if seeded.returncode != 0:
+        # A stale sparse index can reject a version the root lock pins (for
+        # example a yanked-only mirror entry) without saying so in cache-miss
+        # wording. The root lock is already copied, so an online resolution
+        # still honors every reviewed pin instead of choosing new versions.
+        seed_online = True
+        seeded = run(
+            [argument for argument in seed_args if argument != "--offline"],
+            env=env,
+            timeout=timeout,
+        )
+        generation = "online-from-root-seed"
     if seeded.returncode != 0:
         return seeded, editor_lock_note(
             "FAIL",
             lock,
-            f"reason=root-lock-seed-metadata-failed; host={host}; network_fallback=none",
+            f"reason=root-lock-seed-metadata-failed; host={host}; "
+            f"generation={generation}; "
+            f"network_fallback={'lock-seed-online' if seed_online else 'none'}",
         )
 
-    validated = run(
-        [
-            "cargo",
-            "metadata",
-            "--manifest-path",
-            str(manifest),
-            "--offline",
-            "--locked",
-            "--format-version",
-            "1",
-            "--filter-platform",
-            host,
-            "--no-deps",
-        ],
-        env=env,
-        timeout=timeout,
-    )
+    validate_args = [
+        "cargo",
+        "metadata",
+        "--manifest-path",
+        str(manifest),
+        "--offline",
+        "--locked",
+        "--format-version",
+        "1",
+        "--filter-platform",
+        host,
+        "--no-deps",
+    ]
+    validated = run(validate_args, env=env, timeout=timeout)
+    validation_online = False
+    if validated.returncode != 0:
+        # The lock identity is fixed by the exact root-pin comparison above, so
+        # retry the locked proof once without `--offline` before failing.
+        validation_online = True
+        validated = run(
+            [argument for argument in validate_args if argument != "--offline"],
+            env=env,
+            timeout=timeout,
+        )
     if validated.returncode != 0:
         return validated, editor_lock_note(
             "FAIL",
             lock,
-            f"reason=root-lock-locked-metadata-failed; host={host}; network_fallback=none",
+            f"reason=root-lock-locked-metadata-failed; host={host}; "
+            f"generation={generation}; "
+            f"network_fallback={'lock-seed-online' if seed_online or validation_online else 'none'}",
         )
     mismatch = root_lock_pin_problem(lock)
     if mismatch:
@@ -2419,7 +2453,9 @@ def generate_harness_lockfile(
         return failure, editor_lock_note(
             "FAIL",
             lock,
-            f"reason=root-lock-graph-mismatch; host={host}; network_fallback=none; {mismatch}",
+            f"reason=root-lock-graph-mismatch; host={host}; generation={generation}; "
+            f"network_fallback={'lock-seed-online' if seed_online or validation_online else 'none'}; "
+            f"{mismatch}",
         )
     try:
         package_count = len(_lock_registry_pins(lock))
@@ -2428,7 +2464,9 @@ def generate_harness_lockfile(
     return validated, editor_lock_note(
         "seeded-root-metadata",
         lock,
-        f"host={host}; registry_packages={package_count}; graph=root-reviewed; network_fallback=none",
+        f"host={host}; registry_packages={package_count}; graph=root-reviewed; "
+        f"generation={generation}; "
+        f"network_fallback={'lock-seed-online' if seed_online or validation_online else 'none'}",
     )
 
 

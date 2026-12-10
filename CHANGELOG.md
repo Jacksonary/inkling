@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.0.1-alpha.6
+
+- Update `serde`, `serde_core`, and `serde_derive` to 1.0.230; the 1.0.229
+  releases were yanked upstream and blocked lock resolution in disposable QA
+  harnesses.
+- Retry disposable harness lock seeding online when the offline registry index
+  cannot resolve the reviewed root pins, for table, workspace, and editor
+  harnesses.
+- Refresh the committed table/workspace harness locks to the root resolution.
+
 ## 0.0.1-alpha.5
 
 - Seed disposable QA harness locks with `cargo metadata` instead of

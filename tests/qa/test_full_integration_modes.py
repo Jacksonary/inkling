@@ -1257,12 +1257,41 @@ class HarnessLockPinningTests(unittest.TestCase):
             self.assertIn("root_sha256=", note)
             self.assertIn("registry_packages=", note)
             self.assertIn("host=", note)
+            self.assertIn("generation=offline", note)
             self.assertIn("network_fallback=none", note)
             self.assertEqual(run.call_count, 2)
             self.assertTrue(all("--offline" in call.args[0] for call in run.call_args_list))
             self.assertTrue(all("--filter-platform" in call.args[0] for call in run.call_args_list))
 
-    def test_seed_metadata_failure_never_attempts_network(self) -> None:
+    def test_seed_metadata_retries_online_after_yanked_resolution_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            manifest = self.manifest(Path(temporary))
+            offline = subprocess.CompletedProcess(
+                ["cargo", "metadata", "--offline"],
+                101,
+                stdout=(
+                    "error: failed to select a version for the requirement `serde = \"^1.0\"` "
+                    "(locked to 1.0.230)\ncandidate versions found which didn't match: 1.0.229\n"
+                    "location searched: `ustc` index (which is replacing registry `crates-io`)\n"
+                ),
+            )
+            online = subprocess.CompletedProcess(["cargo", "metadata"], 0, stdout="{}")
+            with mock.patch.object(
+                self.qa, "run", side_effect=[offline, online, online]
+            ) as run:
+                proc, note = self.qa.generate_harness_lockfile(manifest, timeout=7)
+            self.assertEqual(proc.returncode, 0)
+            self.assertIn("state=seeded-root-metadata", note)
+            self.assertIn("generation=online-from-root-seed", note)
+            self.assertIn("network_fallback=lock-seed-online", note)
+            self.assertEqual(run.call_count, 3)
+            self.assertIn("--offline", run.call_args_list[0].args[0])
+            self.assertNotIn("--offline", run.call_args_list[1].args[0])
+            self.assertIn("--filter-platform", run.call_args_list[1].args[0])
+            self.assertIn("--offline", run.call_args_list[2].args[0])
+            self.assertIn("--locked", run.call_args_list[2].args[0])
+
+    def test_seed_metadata_failure_after_online_retry_fails(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             manifest = self.manifest(Path(temporary))
             failure = subprocess.CompletedProcess(
@@ -1276,11 +1305,13 @@ class HarnessLockPinningTests(unittest.TestCase):
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("state=FAIL", note)
             self.assertIn("reason=root-lock-seed-metadata-failed", note)
-            self.assertIn("network_fallback=none", note)
-            self.assertEqual(run.call_count, 1)
-            self.assertIn("--offline", run.call_args.args[0])
+            self.assertIn("generation=online-from-root-seed", note)
+            self.assertIn("network_fallback=lock-seed-online", note)
+            self.assertEqual(run.call_count, 2)
+            self.assertIn("--offline", run.call_args_list[0].args[0])
+            self.assertNotIn("--offline", run.call_args_list[1].args[0])
 
-    def test_locked_metadata_failure_never_attempts_network(self) -> None:
+    def test_locked_metadata_failure_retries_online_once(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             manifest = self.manifest(Path(temporary))
             metadata = subprocess.CompletedProcess(["cargo", "metadata"], 0, stdout="")
@@ -1290,15 +1321,37 @@ class HarnessLockPinningTests(unittest.TestCase):
                 stdout="error: duplicate package name\n",
             )
             with mock.patch.object(
-                self.qa, "run", side_effect=[metadata, failure]
+                self.qa, "run", side_effect=[metadata, failure, failure]
             ) as run:
                 proc, note = self.qa.generate_harness_lockfile(manifest, timeout=7)
 
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("reason=root-lock-locked-metadata-failed", note)
-            self.assertIn("network_fallback=none", note)
-            self.assertEqual(run.call_count, 2)
-            self.assertTrue(all("--offline" in call.args[0] for call in run.call_args_list))
+            self.assertIn("network_fallback=lock-seed-online", note)
+            self.assertEqual(run.call_count, 3)
+            self.assertIn("--offline", run.call_args_list[1].args[0])
+            self.assertNotIn("--offline", run.call_args_list[2].args[0])
+            self.assertIn("--locked", run.call_args_list[2].args[0])
+
+    def test_locked_metadata_offline_failure_recovers_online(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            manifest = self.manifest(Path(temporary))
+            metadata = subprocess.CompletedProcess(["cargo", "metadata"], 0, stdout="")
+            failure = subprocess.CompletedProcess(
+                ["cargo", "metadata", "--locked", "--offline"],
+                101,
+                stdout="error: failed to select a version for the requirement `serde`\n",
+            )
+            with mock.patch.object(
+                self.qa, "run", side_effect=[metadata, failure, metadata]
+            ) as run:
+                proc, note = self.qa.generate_harness_lockfile(manifest, timeout=7)
+
+            self.assertEqual(proc.returncode, 0)
+            self.assertIn("state=seeded-root-metadata", note)
+            self.assertIn("generation=offline", note)
+            self.assertIn("network_fallback=lock-seed-online", note)
+            self.assertEqual(run.call_count, 3)
 
     def test_generated_drift_rejected_after_locked_metadata(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -1574,6 +1627,66 @@ class RootPinnedFixtureLockTests(unittest.TestCase):
             self.assertIn("network_fallback=none", note)
             self.assertEqual(run.call_count, 1)
 
+    def test_offline_resolution_failure_retries_online_with_same_args(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            crate = self.crate(Path(temporary))
+            yanked = subprocess.CompletedProcess(
+                ["cargo", "metadata", "--offline", "--format-version", "1"],
+                101,
+                stdout=(
+                    "error: failed to select a version for the requirement `serde = \"^1.0\"` "
+                    "(locked to 1.0.230)\ncandidate versions found which didn't match: 1.0.229\n"
+                ),
+            )
+            generated = subprocess.CompletedProcess(
+                ["cargo", "metadata", "--format-version", "1"], 0, stdout="{}"
+            )
+            metadata = subprocess.CompletedProcess(["cargo", "metadata"], 0, stdout="{}")
+            with mock.patch.object(
+                self.qa, "run", side_effect=[yanked, generated, metadata]
+            ) as run:
+                proc, note = self.qa.prepare_root_pinned_harness_lock(crate, timeout=7)
+
+            self.assertEqual(proc.returncode, 0)
+            self.assertIn("state=root-pinned", note)
+            self.assertIn("generation=online-from-root-seed", note)
+            self.assertIn("metadata_offline=pass", note)
+            self.assertIn("network_fallback=lock-seed-online, build-only", note)
+            self.assertEqual(run.call_count, 3)
+            offline_args = run.call_args_list[0].args[0]
+            online_args = run.call_args_list[1].args[0]
+            self.assertIn("--offline", offline_args)
+            self.assertNotIn("--offline", online_args)
+            self.assertEqual(
+                [argument for argument in offline_args if argument != "--offline"],
+                online_args,
+            )
+
+    def test_locked_metadata_failure_recovers_online_and_keeps_root_pins(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            crate = self.crate(Path(temporary))
+            generated = subprocess.CompletedProcess(["cargo", "metadata"], 0, stdout="{}")
+            locked_offline_failure = subprocess.CompletedProcess(
+                ["cargo", "metadata", "--locked", "--offline"],
+                101,
+                stdout="error: failed to select a version for the requirement `serde`\n",
+            )
+            locked_online = subprocess.CompletedProcess(["cargo", "metadata"], 0, stdout="{}")
+            with mock.patch.object(
+                self.qa,
+                "run",
+                side_effect=[generated, locked_offline_failure, locked_online],
+            ) as run:
+                proc, note = self.qa.prepare_root_pinned_harness_lock(crate, timeout=7)
+
+            self.assertEqual(proc.returncode, 0)
+            self.assertIn("generation=offline", note)
+            self.assertIn("metadata_offline=online-retry", note)
+            self.assertIn("network_fallback=lock-seed-online, build-only", note)
+            self.assertEqual(run.call_count, 3)
+            self.assertIn("--locked", run.call_args_list[2].args[0])
+            self.assertNotIn("--offline", run.call_args_list[2].args[0])
+
     def test_cold_cache_falls_back_after_seed_and_defers_metadata_proof(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             crate = self.crate(Path(temporary))
@@ -1591,19 +1704,23 @@ class RootPinnedFixtureLockTests(unittest.TestCase):
                 stdout="error: failed to download `bitflags v2.13.2`\nattempting to make an HTTP request\n",
             )
             with mock.patch.object(
-                self.qa, "run", side_effect=[cache_miss, generated, metadata_miss]
+                self.qa, "run", side_effect=[cache_miss, generated, metadata_miss, metadata_miss]
             ) as run:
                 proc, note = self.qa.prepare_root_pinned_harness_lock(crate, timeout=7)
 
             self.assertEqual(proc.returncode, 0)
             self.assertIn("generation=online-from-root-seed", note)
             self.assertIn("metadata_offline=deferred-to-build-cache", note)
-            self.assertIn("network_fallback=build-only", note)
-            self.assertEqual(run.call_count, 3)
+            self.assertIn("network_fallback=lock-seed-online, build-only", note)
+            self.assertEqual(run.call_count, 4)
             self.assertIn("--offline", run.call_args_list[0].args[0])
             self.assertIn("--format-version", run.call_args_list[0].args[0])
             self.assertNotIn("--offline", run.call_args_list[1].args[0])
             self.assertIn("--format-version", run.call_args_list[1].args[0])
+            self.assertIn("--locked", run.call_args_list[2].args[0])
+            self.assertIn("--offline", run.call_args_list[2].args[0])
+            self.assertIn("--locked", run.call_args_list[3].args[0])
+            self.assertNotIn("--offline", run.call_args_list[3].args[0])
 
     def test_table_and_workspace_carry_fixture_lock_provenance(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
