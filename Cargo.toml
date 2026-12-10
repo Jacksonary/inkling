@@ -27,7 +27,7 @@ ttf-parser = "=0.25.1"
 resvg = { version = "0.46", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff", "ico"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
-base64 = "0.22"
+base64 = "0.23"
 minisign-verify = "0.3"
 semver = "1"
 serde = { version = "1", features = ["derive"] }
